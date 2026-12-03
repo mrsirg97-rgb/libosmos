@@ -7869,3 +7869,112 @@ osmos row fell in a "?" quant line: llama.cpp (`/props` file_type), Ollama (`qua
   itself. Refusing at startup was the first cut: CI fetches each model's first shard only (the tokenizer's), so every
   api test would have failed there. The engine sending the report over the protocol was the other option (one source,
   no second header read) - a protocol line, the fake engine scripting it, for no fewer failure modes.
+
+### unreleased: the R5-A loop - DeepSeek-V4.1-Flash-1017 looped (design, 2026-12-02)
+
+the operator's: sliderforthewin's [Looped-DeepSeek-V4.1-Flash](https://huggingface.co/sliderforthewin/Looped-DeepSeek-V4.1-Flash)
+(R5-A, a recurrent-depth adapter of the stock model) served by the DeepSeek family, its math jasontitus's
+[dsv41-loop-eval](https://github.com/jasontitus/dsv41-loop-eval) (MIT: `vllm_loop/DESIGN.md`, `dsv41_loop/math_ops.py`,
+`plugin.py` - the vLLM plugin this follows, op for op). nothing of the model changes; the adapter is ~141 MB of F32.
+
+**the schedule** (`ds4_loop_visit`, `fwd_visit`): the prelude (layers 0-23) once, the core (24-35) T times, the coda
+(36-39) - n_layers + (T - 1) x 12 visits, every sub-batch through a visit before the next, as through a layer.
+
+- pass 0 is the stock core. before pass p >= 1, the **WorkspaceEntry** mixes the 4 streams with the anchor (the
+  streams after layer 23: `out = a + tanh(gs) (s_hat - a) + gm ((cat(s/rms s, a/rms a) A) B)`, `s_hat = s/rms(s)
+  rms(a) / rms(s/rms s)`, eps 1e-6), its slot `min(p, trained - 1)`; zero gates the anchor itself (copied, the
+  reference's short circuit). every pass enters layer 24 with the anchor's pre mix (layer 23's FFN pre), the coda with
+  the last pass's.
+- a pass p >= 1's core layer has its own window ring (`ds4_loop_slot`: n_layers + (p - 1) 12 + l - 24) - the
+  reference's per-pass 128-token SWA caches; a sequence keeps n_layers + (T - 1) 12 rings, saved, marked and loaded
+  with the rest. the core reads the prelude's compressed KV and indexer keys (layer 20's: `loop.h` refuses a core
+  layer that is a KV source, Engram's, or reads a source in or past the core) and writes nothing else.
+- index-source layers 24, 28, 32 run their indexer again on each pass, on the pass's adapted latent (the reference's
+  "refined qr") - nothing to add: `select_rows` runs at each visit of an index source.
+- **LoRA** (rank 16, scale alpha / rank 2.0, F32: `ds4_lora_add`) at 8 sites: wq_a and wkv onto their outputs before
+  the norms (input attn_x), wq_b onto the heads' queries before RoPE (input the normed latent), wo_a a group at a time
+  onto its o_lora (input wo_a's own x16), wo_b onto the attention's output, the shared expert's w1 / w3 before the
+  SwiGLU and w2 onto its output (input the SwiGLU's). on core layers for p >= 1, on the coda when T > 1.
+- **LoopCD-Hidden** (`--loop-cd omega`, 0 off): `pushed = f + omega (f - r)`, `out = pushed rms(f) / rms(pushed)` on
+  the streams before layer 36, r the streams after pass T - 2 (`prev`) or pass 0 (`first`). T >= 2 alone.
+- **T = 1 is the stock forward**: the adapter read and checked, then dropped - `f->loop` NULL, `n_visits = n_rings =
+  n_layers`, `fwd_visit(v)` = layer v, ring v, no site adapted, `next` = l + 1 - the same launches in the same order,
+  the identity (`forward_identity`) unchanged.
+
+**what moved for every model**: the step's loop is over visits, not layers; the next layer (the decode's guess, a
+prompt's read ahead, `layer_out`'s fused next hc dot) is `f->next`, not `l + 1`; the attention's window ring is
+`f->ring`, not `ring[l]`. without a loop each is the old value.
+
+**the boundaries**: `layer_out` does not fuse the next visit's hc dot at layer 35 when looped (the entry or LoopCD
+changes the streams between). the decoder skip's reach counts the loop's visits past dec: (n_visits - 1 - dec)
+(window - 1) + 1. the expert membrane sees layer 24 visited again after 35 - a visit like any other (a different
+layer from the last), its holds released at the next; its "wanted again n_layers visits on" is a guess about reuse, not
+a correctness rule (a follow-up: n_visits there).
+
+**where the bits are not the reference's**: the streams are F32 (the reference's BF16 rounds the entry, LoopCD and
+every delta once to the anchor's dtype - osmos keeps F32 throughout, as its stock forward does); wo_a's adapter reads
+wo_a's own input (rotated back, FP8-rounded, f16 - osmos's stock path), the reference's an unquantized BF16 copy of
+it (`requires_unquantized_input`); every sum is F32 in a fixed order (`ds4_loop.hip`: a token's bits the same alone
+or batched). against `math_ops.py` in F32 on the CPU, at the adapter's own weights: the entry 9.7e-9 rel L2, LoopCD
+7.9e-8, the 8 sites 3.7e-7 .. 1.1e-6 (`tests/gpu/test_ds4_loop_gpu.hip`, cases `tools/convert/ds4_loop_cases.py`).
+
+**refused, named**: a drafter with a loop (its taps are a layer's one visit), a forward of fewer than every layer,
+passes outside 1 .. 8, a non-finite omega, `control: true` (adapters on pass 0: not implemented), any adapter
+`ds4_loop_create` does not map whole (every tensor one role, 488 of 488 on r5a-000300, r5a-000250, r5a-000225,
+r4bp-000200), and the option on any other family (`OSMOS_TAKES_LOOP`).
+
+**memory**: T = 2 adds ~141 MB of adapter, an anchor a sub-batch (step x 4 x 5120 F32: 168 MB at 2,048 tokens), the
+same again for LoopCD's reference when omega is not 0, and 12 window rings a sequence (~1.1 MB each at a 2,048-token
+step). taken before the experts' budget, as the drafter's is.
+
+**options**: `osmos-serve --loop <dir> --loop-passes T [--loop-cd omega] [--loop-cd-ref prev|first]`; osmos.json
+`"loop": {"dir": ..., "passes": T, "cd": omega, "cd_ref": "prev"|"first"}`. the adapter card recommends
+`checkpoints/r5a-000250`, T 2, omega 0.3 for a low-bit base - tuned on sushi's STQ-1.75bpw packs; on osmos-evo-1017
+it degrades into word salad (below), so the default here is `r5a-000300`, T 2, omega 0 (the card's full-precision
+recipe).
+
+**the installer**: `osmos_install.py osmos-evo-1017 --loop [r5a-000250|r5a-000300] [--loop-passes T] [--loop-cd omega]`
+(opt-in, ~141 MB). `packs.json` pins the adapter's two checkpoints file by file (`sliderforthewin/Looped-DeepSeek-V4.1-Flash`
+at commit fd4a694, SHA-256s the Hub's and `SHA256SUMS`'s); a pack names its `loop`, the manifest's `loops` give each
+checkpoint's files, passes and omega - r5a-000300, T 2, omega 0 by default; r5a-000250, T 2, omega 0.3 on request
+(the card's STQ recipe). The checkpoint is laid out as its own tree under `<pack>/loop/` and osmos.json gets
+`"loop": {"dir", "passes", "cd"}`; a run without `--loop` writes osmos.json without it. `--loop --rig` is refused until
+the release rig builds is one that runs the loop (`loops.<id>.since`); `--rig-dev` registers this checkout's own.
+
+**stage 2: on the model** (Strix Halo gfx1151, 128 GB; the osmos-evo-1017 pack; drafter off; one model loaded;
+`osmos-api` with `reasoning_effort: "high"`; the code before its rebase onto 0.22.2, which changed only the installer):
+
+- `test_ds4_loop_gpu` on the GPU: every op the same bits in place, alone and batched, and against `math_ops.py` as
+  above.
+- **gate 0, the reference's**: an adapter copy with the entry's `gs`/`gm` and every `lora_b` zeroed (so the entry is
+  the anchor and every delta 0), T = 2, temperature 0, 1,500 tokens: the token ids T = 1's (`--loop-passes 1`) one for
+  one (8,031 characters, past 512 rows). the per-pass rings, positions, the ring's wrap past 128, the indexer's re-run,
+  the entry's short circuit and the visit schedule do not move a token when the adapter adds nothing.
+- prompts of 1.2K, 6K and 20K tokens, and a 3-turn chat on held sequences, at T = 2: coherent, so not a cache,
+  position or prefix-reuse edge.
+- **checkpoints at T = 2, omega 0** (an essay at temperature 1.0, seeds 3, 4, 5, 800 tokens; "How many ways are there
+  to tile a 3x8 rectangle with 2x1 dominoes? Work it out carefully and give the final number." at temperature 0, 3,000
+  tokens; one run each):
+
+  | | essays | the domino prompt (answer 153) |
+  |---|---|---|
+  | T = 1 | clean | 153, 2,981 completion tokens (7,249 reasoning characters) |
+  | r5a-000300 | clean | 153, 2,271 completion tokens (5,745): -24% |
+  | r5a-000225 | one odd seam in seed 3's reasoning | 153, but the answer ran into the 3,000-token cap |
+  | r5a-000250 | seed 3's reasoning drifts into made-up facts | not finished (the run was stopped) |
+
+- **r5a-000250 with omega 0.3** (the card's STQ recipe; this branch's first default): an essay at temperature 1.0,
+  seed 3, turns to word salad within ~150 tokens, the same bits on a rerun; seed 4 is clean. with omega 0, or with the
+  core and coda `lora_b` zeroed, both are clean: the salad needs the LoRA and LoopCD together. every LoRA site, the
+  entry, LoopCD and the indexer's selection were checked against the vLLM plugin, the trainer
+  (`jasontitus/mlx-stq-trainer`) and [beamivalice/sushi#280](https://github.com/beamivalice/sushi/pull/280): the same
+  semantics. the card tuned that pair on another quantization (STQ 1.75 bpw); osmos-evo-1017 is IQ2_XXS / Q2_K experts with
+  Q5_K attention. why it breaks here was not found.
+
+**not measured**: T = 1 against no `--loop`, bit for bit, on the model (the argument: the adapter is dropped, `f->loop`
+NULL, the same launches); the fingerprint tests (`test_lane_gpu`, `test_drafter_gpu`, `test_model_gpu`, `test_batch_gpu`,
+`test_longctx_gpu`) and `make gpu-tests` on this code; a saved-and-loaded state's continuation and `--parallel 4` bits
+at T = 2; KL against T = 1; speed (decode and prompt tok/s at T = 1, 2, 3 - T = 2 adds 12 of 40 layers' reads, so ~0.75x
+of stock decode is the expectation, unchecked); any eval past the prompts above. one prompt at temperature 0 (the essay)
+reasons without closing at T = 2 ("Final. Ok. Let's write." to the token limit); whether T = 1 does the same on it is
+not checked. LoopCD applies to every row here; sushi applies it only to thinking requests.
