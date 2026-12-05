@@ -3,7 +3,9 @@ release asset (osmos's own GitHub release) into <models>/.releases/<tag>/ - then
 manifest's before anything uses it. a file there already and right is not fetched again; a wrong one is refused, never
 used. a file past HF_CLI_MAX (the hub's 50 GB a file without Xet, which the CLI then refuses - and Xet's own
 download holds what it fetched in memory: a 105 GB shard, a 128 GB box) is fetched over HTTPS at the same pinned
-revision, resumed from its .part where a run stopped (0.11.0: Hy4-flash's Q4_K_M shards, 105 and 63 GB)."""
+revision, resumed from a stopped run's own .part-<pid> where a run stopped (0.11.0: Hy4-flash's Q4_K_M shards, 105
+and 63 GB; each process its own .part, so two installers fetching one file - both gsq-rco packs share the Engram -
+never write the same bytes)."""
 import os
 import shutil
 import subprocess
@@ -28,34 +30,86 @@ def cache(models, entry):
     return os.path.join(models, ".hf", entry["repo"].replace("/", "--"))
 
 
+def _part(p):
+    return p + ".part-" + str(os.getpid())  # this process's own partial, beside p: never another installer's
+
+
+def _alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True  # (another user's: alive, so its part is not ours to take)
+    except (OSError, OverflowError):
+        return False
+    return True
+
+
+def _stopped(p):
+    """a stopped run's partials beside p a later run may resume from: the shared .part an older run left, or a dead
+    process's own .part-<pid> - never a live process's (it is writing there now)"""
+    d, base = os.path.split(p)
+    out = []
+    if os.path.isdir(d):
+        for name in os.listdir(d):
+            if not name.startswith(base + ".part"):
+                continue
+            pid = name[len(base + ".part"):]
+            if pid == "" or (pid.startswith("-") and pid[1:].isdigit() and not _alive(int(pid[1:]))):
+                out.append(os.path.join(d, name))
+    return out
+
+
 def on_disk(models, entry):
     """the bytes of entry a run already holds in the cache: its whole file (by size - the fetch checks its SHA), else
-    a stopped download's .part - the disk check's (0.11.2: a re-run asked for the whole pack again)"""
+    a stopped download's .part-<pid> - the disk check's (0.11.2: a re-run asked for the whole pack again)"""
     p = os.path.join(cache(models, entry), entry["path"])
     if os.path.exists(p) and os.path.getsize(p) == entry["bytes"]:
         return entry["bytes"]
-    part = p + ".part"
-    n = os.path.getsize(part) if os.path.exists(part) else 0
-    return n if n <= entry["bytes"] else 0
+    sizes = []
+    for x in [x for x in _stopped(p) if x != p + ".part"] + [_part(p)]:
+        try:
+            n = os.path.getsize(x)
+        except OSError:
+            continue  # (another run took it first)
+        if n <= entry["bytes"]:
+            sizes.append(n)
+    return max(sizes, default=0)
 
 
 def _asset(entry, d, p):
     os.makedirs(os.path.dirname(p), exist_ok=True)
     url = f"{RELEASES}/{entry['release']}/{entry['path']}"
     print(f"  fetching {url} ({entry['bytes'] / 1e6:.1f} MB)", flush=True)
+    part = _part(p)
     try:
-        with urllib.request.urlopen(url, timeout=60) as r, open(p + ".part", "wb") as f:
+        with urllib.request.urlopen(url, timeout=60) as r, open(part, "wb") as f:
             shutil.copyfileobj(r, f)
     except OSError as x:
         raise FetchError(f"{entry['path']}: the download failed ({x})")
-    os.replace(p + ".part", p)
+    os.replace(part, p)
 
 
 def _direct(entry, d, p, opener=None):
-    """the file over HTTPS at its revision into p, a run's .part resumed (a Range from its size)"""
+    """the file over HTTPS at its revision into p, a stopped run's .part resumed as this process's own (a Range from its size)"""
     os.makedirs(os.path.dirname(p), exist_ok=True)  # (its own folder: a path under one, as DeepSeek's engram/)
     url = f"{HUB}/{entry['repo']}/resolve/{entry['revision']}/{entry['path']}"
-    part = p + ".part"
+    part = _part(p)
+    if not os.path.exists(part):  # resume a stopped run's partial, taken over as our own (a live one's is its own)
+        stopped = []
+        for x in [y for y in _stopped(p) if y != p + ".part"]:
+            try:
+                n = os.path.getsize(x)
+            except OSError:
+                continue  # (another run took it first)
+            if n <= entry["bytes"]:
+                stopped.append((n, x))
+        if stopped:
+            try:
+                os.replace(max(stopped)[1], part)
+            except OSError:
+                pass  # (another run took it first: start whole, beside theirs)
     have = os.path.getsize(part) if os.path.exists(part) else 0
     if have > entry["bytes"]:
         os.remove(part)

@@ -69,7 +69,7 @@ class Manifest(unittest.TestCase):
     def test_real(self):
         m = manifest.load(REAL)
         self.assertRegex(m["rig"]["version"], r"^v[0-9]+\.[0-9]+\.[0-9]+$")
-        self.assertEqual(set(m["packs"]), {"osmos-evo-1017", "ud-iq1_s", "ud-iq1_m", "ud-iq2_xxs", "qwen38-ud-iq3_xxs",
+        self.assertEqual(set(m["packs"]), {"osmos-evo-1017", "ud-iq1_s", "ud-iq1_m", "ud-iq2_xxs", "gsq-rco-coder", "gsq-rco-coder-uncensored", "qwen38-ud-iq3_xxs",
                                            "qwen38-ud-q4_k_xl", "osmos-evo-inkling", "osmos1.7b", "osmos-evo-hy4", "hy4-flash",
                                            "inkling-2-mini", "inkling-2-mini-liberated",
                                            "inkling-2-mini-liberated-s", "minicpm5", "qwen4-35b-a3b"})  # 0.6.10: one Qwen context, 512K - no 1M pack
@@ -101,7 +101,8 @@ class Manifest(unittest.TestCase):
         # DeepSeek (kept it); greedy where it did not and drafts faster - Qwen, Hy4-flash; osmos1.7b its card's (free:
         # no drafter). Inkling-2-Small's states none: Mini's 1.0, its family's
         release = {"osmos-evo-1017": (1.0, 1.0, None), "ud-iq1_s": (1.0, 1.0, None), "ud-iq1_m": (1.0, 1.0, None),
-                   "ud-iq2_xxs": (1.0, 1.0, None), "qwen38-ud-iq3_xxs": (None, None, None),
+                   "ud-iq2_xxs": (1.0, 1.0, None), "gsq-rco-coder": (1.0, 1.0, None),
+                   "gsq-rco-coder-uncensored": (1.0, 1.0, None), "qwen38-ud-iq3_xxs": (None, None, None),
                    "qwen38-ud-q4_k_xl": (None, None, None), "osmos-evo-inkling": (1.0, None, None),
                    "osmos1.7b": (0.1, None, 50), "hy4-flash": (None, None, None), "osmos-evo-hy4": (None, None, None),
                    "inkling-2-mini": (1.0, None, None),
@@ -178,6 +179,22 @@ class Manifest(unittest.TestCase):
         self.assertEqual(x["settings"], {"no_guess": True, "max_context": 1048576, "max_tokens": 4096,  # 0.5.7: off is
                                          "temperature": 1.0, "top_p": 1.0})  # fastest (DESIGN.md); 0.15.2 its release's
         self.assertEqual((x["overlay"], x["drafter"]), ("abl-ud-iq2_xxs", ["drafter-bin", "drafter-json"]))
+        for pid, rid, alias in (("gsq-rco-coder", "deepseek-1017-coder", "ds-coder"),
+                                ("gsq-rco-coder-uncensored", "deepseek-1017-coder-uncensored",
+                                 "ds-coder-uncensored")):
+            g = m["packs"][pid]  # GSQ-RCO Coder: 5 shards, the IQ4_NL Engram 6 of 6
+            self.assertEqual(len(g["shards"]), 5)
+            self.assertEqual(g["table"], {"file": "engram-iq4_nl", "slot": [6, 6]})
+            self.assertEqual((g["picks"], g["overlay"]), (None, None))
+            self.assertEqual((g["drafter"], g["npu"]), (["drafter-bin", "drafter-json"], "npu-ds"))
+            self.assertEqual((g["rig"]["id"], g["rig"]["efforts"], g["rig"]["effort"], g["rig"]["aliases"]),
+                             (rid, ["low", "high", "max"], "max", [alias]))
+            self.assertEqual(g["settings"], {"no_guess": True, "max_context": 1048576, "max_tokens": 4096,
+                                             "temperature": 1.0, "top_p": 1.0})
+        self.assertTrue(m["files"]["engram-iq4_nl"]["bytes"] > 50 * 10 ** 9)
+        self.assertEqual(m["files"]["engram-iq4_nl"]["stamp"], [6, 6])
+        self.assertEqual(osmos_install.needed(m, ["gsq-rco-coder", "gsq-rco-coder-uncensored"],
+                                              False).count("engram-iq4_nl"), 1)  # the shared Engram: fetched once
         q = m["packs"]["qwen38-ud-iq3_xxs"]
         self.assertEqual(q["drafter_kind"], "mtp")                            # its MTP head: one GGUF
         self.assertEqual((q["table"], q["picks"]), (None, None))                 # resident: no table, no picks
@@ -372,7 +389,7 @@ class Fetch(unittest.TestCase):
     def test_resumed(self):
         import fetch
         with tempfile.TemporaryDirectory() as d:
-            part = os.path.join(fetch.cache(d, self.entry()), "big.gguf.part")
+            part = os.path.join(fetch.cache(d, self.entry()), f"big.gguf.part-{os.getpid() + 999999}")  # this run's own left-over, pid-collision-proof
             os.makedirs(os.path.dirname(part))
             open(part, "wb").write(self.BODY[:3000])
             s = self.Server(self.BODY)
@@ -399,10 +416,46 @@ class Fetch(unittest.TestCase):
                 self.run_fetch(d, self.Server(self.BODY, cut=5000))
             p = os.path.join(fetch.cache(d, self.entry()), "big.gguf")
             self.assertFalse(os.path.exists(p))
-            self.assertEqual(os.path.getsize(p + ".part"), 5000)   # (kept: the next run resumes it)
+            kept = [f for f in os.listdir(os.path.dirname(p)) if f.startswith("big.gguf.part-")]
+            self.assertEqual([os.path.getsize(os.path.join(os.path.dirname(p), f)) for f in kept], [5000])
+            # (kept: the next run resumes it - this process's own .part-<pid>, beside another installer's)
             with self.assertRaisesRegex(fetch.FetchError, "not the manifest's"):
                 self.run_fetch(d, self.Server(self.BODY), self.entry(b"another file"))
             self.assertFalse(os.path.exists(p))
+
+    def test_a_live_processs_part_is_never_taken(self):
+        """two installers fetching one file (both gsq-rco packs share the Engram): each writes its own .part-<pid>;
+        a live process's partial is never resumed from, nor touched - fetched whole beside it"""
+        import fetch
+        child = subprocess.Popen(["sleep", "60"])
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                c = fetch.cache(d, self.entry())
+                os.makedirs(c)
+                live = os.path.join(c, f"big.gguf.part-{child.pid}")  # a live other process: alive, and not this process
+                open(live, "wb").write(self.BODY[:3000])
+                s = self.Server(self.BODY)
+                self.assertEqual(open(self.run_fetch(d, s), "rb").read(), self.BODY)
+                self.assertIsNone(s.asked[0][1])  # no Range: fetched whole
+                self.assertEqual(open(live, "rb").read(), self.BODY[:3000])  # untouched
+        finally:
+            child.terminate()
+            child.wait()
+
+    def test_a_dead_processs_part_is_resumed(self):
+        """a stopped run's .part-<pid> (its process gone) is taken over as this run's own and resumed by a Range"""
+        import fetch
+        with tempfile.TemporaryDirectory() as d:
+            proc = subprocess.Popen(["true"])
+            proc.wait()
+            c = fetch.cache(d, self.entry())
+            os.makedirs(c)
+            dead = os.path.join(c, f"big.gguf.part-{proc.pid}")
+            open(dead, "wb").write(self.BODY[:3000])
+            s = self.Server(self.BODY)
+            self.assertEqual(open(self.run_fetch(d, s), "rb").read(), self.BODY)
+            self.assertEqual(s.asked[0][1], "bytes=3000-")
+            self.assertFalse(os.path.exists(dead))  # taken over, not left beside ours
 
 
 class Layout(unittest.TestCase):
@@ -445,6 +498,33 @@ class Layout(unittest.TestCase):
             self.assertEqual(layout.read_config(out)["max_context"], 1 << 20)
             row = rig.register(os.path.join(d, "rig"), layout.read_config(out), "/b/osmos-api", out, default=False, row=ROW)
             self.assertEqual(row["window"], 1 << 20)
+
+    def test_66_stamped_table_zero_copy(self):
+        with tempfile.TemporaryDirectory() as d:  # a table already stamped [6, 6]: linked as
+            have, models = os.path.join(d, "have"), os.path.join(d, "models")  # -00006-of-00006, no engram/ copy
+            os.makedirs(have)
+            shards = []
+            for i in (1, 2, 3, 4, 5):
+                p = os.path.join(have, f"M-0000{i}-of-00006.gguf")
+                gguf(p, i, 6, b"w%d" % i * 500)
+                shards.append(p)
+            table = os.path.join(have, "engram.gguf_file")
+            gguf(table, 6, 6, b"t" * 3000)
+            files = {f"s{i}": entry(p) for i, p in enumerate(shards, 1)}
+            files["tab"] = entry(table, stamp=[6, 6])
+            m = {"version": 1, "rig": RIG_PIN, "files": files,
+                 "packs": {"p": {"title": "t", "shards": [f"s{i}" for i in (1, 2, 3, 4, 5)],
+                                 "table": {"file": "tab", "slot": [6, 6]},
+                                 "picks": None, "drafter": [], "overlay": None, "rig": ROW,
+                                 "settings": {"max_context": 1048576}}}}
+            manifest.check(m)
+            layout.lay(m, "p", models, [have], trust_size=False, abliterated=False, fetch=None)
+            pack = os.path.join(models, "p")
+            t6 = os.path.join(pack, "M-00006-of-00006.gguf")
+            self.assertTrue(os.path.islink(t6))
+            self.assertEqual(stamp.read(t6), (6, 6))
+            self.assertEqual(os.path.realpath(t6), os.path.realpath(table))
+            self.assertFalse(os.path.exists(os.path.join(models, "engram")))
 
     def test_ctx_length(self):  # the installer's --ctx: osmos-api's bounds and forms
         for v, n in (("512k", 524288), ("1m", 1 << 20), ("1M", 1 << 20), ("524288", 524288), ("4096", 4096)):
@@ -1417,7 +1497,9 @@ class Rig(unittest.TestCase):
         ids = {pid: p["rig"]["id"] for pid, p in self.PACKS.items()}
         self.assertEqual(ids, {"osmos-evo-1017": "deepseek-1017-evo", "ud-iq1_s": "deepseek-1017-ud-s",
                                "ud-iq1_m": "deepseek-1017-ud-m",
-                               "ud-iq2_xxs": "deepseek-1017-ud-l", "qwen38-ud-iq3_xxs": "qwen3.8-flash-next",
+                               "ud-iq2_xxs": "deepseek-1017-ud-l", "gsq-rco-coder": "deepseek-1017-coder",
+                               "gsq-rco-coder-uncensored": "deepseek-1017-coder-uncensored",
+                               "qwen38-ud-iq3_xxs": "qwen3.8-flash-next",
                                "qwen38-ud-q4_k_xl": "qwen3.8-flash-next-l",
                            "osmos-evo-inkling": "inkling-2-small-evo", "osmos1.7b": "osmos1.7b",
                        "osmos-evo-hy4": "hy4-flash-evo", "hy4-flash": "hy4-flash", "inkling-2-mini": "inkling-2-mini",
@@ -1510,7 +1592,7 @@ class DiskNeed(unittest.TestCase):
             c = fetch.cache(d, m["files"]["a"])
             os.makedirs(c)
             put(os.path.join(c, "a.gguf"), b"x" * 100)    # the first whole
-            put(os.path.join(c, "b.gguf.part"), b"x" * 120)  # the second stopped at 120
+            put(os.path.join(c, "b.gguf.part-" + str(os.getpid())), b"x" * 120)  # the second stopped at 120
             self.assertEqual(osmos_install.fetch_bytes(m, ["a", "b"], d), 180)
             put(os.path.join(c, "a.gguf"), b"x" * 99)     # not its size: asked for whole
             self.assertEqual(osmos_install.fetch_bytes(m, ["a", "b"], d), 280)
