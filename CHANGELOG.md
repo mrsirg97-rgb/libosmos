@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.27.2]: Qwen4-35B-A3B-FP8 `kl2` liberation overlay (`--abliterated` / `--liberated`)
+
+- **Qwen4-35B-A3B-FP8 `kl2` BF16 overlay (`tools/install/packs.json`, `osmos_install.py`):**
+  - Wired `mrsirg97-rgb/Qwen4-35B-A3B-FP8-liberated-kl2` (`Qwen4-35B-A3B-FP8-liberated-kl2-overlay.gguf`, `1.61 GiB` pure-BF16 overlay of the 150 modified upper-layer `L16–39` dense projections, pinned at commit `1d7840e2` and SHA-256) as the opt-in overlay on `qwen4-35b-a3b-fp8` — matching DeepSeek and Qwen3.8's `--abliterated` workflow with zero modification or duplication of the `39.8 GB` base GGUF, zero extra GPU VRAM (shadowed base tensors skipped and overlay tensors `BF16R`-repacked in `q4x_upload`), and automatically preserving Qwen's `2026-12-07` fixed MTP drafter (`blk.40.*`).
+  - Added `--liberated` as an alias for `--abliterated` in `osmos_install.py` (`python3 tools/install/osmos_install.py qwen4-35b-a3b-fp8 --liberated` or `--abliterated`).
+  - Live-verified on Strix Halo (`gfx1151`): `decode_bench` (`S=1/4`, `2K/128`, `32K` ctx) `29.6 / 85.7 tok/s` plain and **`78.3 / 159.2 tok/s`** drafted (`98.0% / 93.2%` MTP acceptance, `drafted == plain` bit-exact), plus direct caveat-free live chat verification via `osmos-api`.
+
 ## [0.27.1]: Qwen4 2026-12-07 MTP head (`Q4X_MTP_BLOCK=8`), osmos-api `served_name`/`ignore_fields`, and `api`/`serve` audit & hot-path streamlining
 
 Includes [@aiordanescu](https://github.com/aiordanescu)'s PR [#116](https://github.com/mrsirg97-rgb/libosmos/pull/116) (Qwen4 Q4 `2026-12-07` MTP pin) and PR [#117](https://github.com/mrsirg97-rgb/libosmos/pull/117) (`osmos-api` `served_name` and `ignore_fields`).
