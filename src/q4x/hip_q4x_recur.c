@@ -3,7 +3,9 @@
    rows. h is the module's whole: the layer before's MoE output, still pending in b.out and b.inj (its combine fused
    into the next mixer's norm), is combined first where a bridge reads h - the same bits as the fused launch's
    (q4x_ops.h: combine-then-norm). without an adapter (or at T = 1) nothing here runs: every visit its layer, every
-   slot its layer's, the stock forward's launches */
+   slot its layer's, the stock forward's launches. a drafter's taps beside a looped core: a tapped layer's last visit
+   (RecurVisit.later false: pass T - 1 in the core, the one visit outside it), whatever the feature (layer() and
+   layer_part, docs/recur-q4x-notes.md section 4) */
 #include "osmos/q4x/recur.h"
 #include "q4x_impl.h"
 #include "osmos/err.h"
@@ -14,8 +16,6 @@ bool q4x_recur_make(Q4xForward *f, const RecurOptions *o, char err[OSMOS_ERR])
   f->n_slots = g->n_layers, f->core_start = 0, f->core = 0;
   if (!o->path && !o->passes)
     return true;
-  if (o->path && o->passes > 1 && f->n_taps)
-    return osmos_fail(err, "recur: no DFlash2 drafter (its taps a layer's one visit; a looped core visits it T times)");
   Q4xRecurModel qm;
   q4x_recur_model(g, &qm);
   const RecurBuild b = {f->max_tokens, 1, f->max_tokens, 0, f->ledger};
@@ -26,6 +26,11 @@ bool q4x_recur_make(Q4xForward *f, const RecurOptions *o, char err[OSMOS_ERR])
     return osmos_fail(err, "recur: %d state slots past Q4X_MAX_STATES (%d)", s->n_slots, Q4X_MAX_STATES);
   if (s)
     f->n_slots = s->n_slots, f->core_start = s->core_start, f->core = s->core_end - s->core_start;
+  /* a drafter's taps beside an adapter holding dflash_bridges.* (the Qwen3.8-Flash-Next adapters': a correction trained
+     for the drafter's taps, 25 inside their core): refused until the bridges are wired - not a drafter that ignores them */
+  if (f->recur && f->n_taps && recur_unused(f->recur))
+    return osmos_fail(err, "recur: no DFlash2 drafter beside this adapter: its drafter bridges (%s) are not wired in "
+                      "this build", recur_unused(f->recur));
   return true;
 }
 

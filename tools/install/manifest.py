@@ -5,11 +5,17 @@ a file: repo, revision (a commit, 40 hex - or null: ours, not yet published), pa
 NPU kernels): release (its tag, vX.Y.Z), path (the asset's name), bytes, sha256 - no repo nor revision. a pack: title, shards (file ids, in order), table
 (null, or {file, slot: [no, count]}), picks, drafter (file ids), drafter_kind (dspark: a directory of its files - the
 default; mtp: one GGUF, the model's MTP head; dfly: one safetensors, Hy4-flash's DFly2 as its release ships it; dflash:
-one GGUF, a block drafter (llama.cpp's architecture dflash: MiniCPM5's DSpark)), overlay (a file id or null), lsa (optional: a file id - latent sparse
+one GGUF, a block drafter (llama.cpp's architecture dflash: MiniCPM5's DSpark); dflash2: one GGUF, the q4x family's
+DFlash2 block drafter (llama.cpp's architecture dflash with its candidate selector, or dflash2_gguf.py's dflash2)), overlay (a file id or null), lsa (optional: a file id - latent sparse
 attention's maps, osmos.json's "lsa"), npu (optional: a release asset's id,
 a tarball of the NPU's kernels - a directory a format and kind), mmproj (optional: a file id - the model's vision
-projector, laid out with --vision: osmos.json's vision.mmproj, osmos-serve's --vision), rig (its row's: max_tokens, reserve, efforts, effort -
-one of them - and aliases), settings, gpu_gib (optional: its engine's smallest build - every expert streamed,
+projector, laid out with --vision: osmos.json's vision.mmproj, osmos-serve's --vision), dflash2 (optional: a file id - a
+DFlash2 block drafter's one GGUF, llama.cpp's architecture dflash with its candidate selector (Qwen4-35B-A3B's), laid out
+with --dflash2 as the pack's drafter, drafter_kind dflash2, in place of its own; the default stays the pack's),
+dflash2_feature (optional, beside dflash2: mean or hc_mixed - the drafter's taps' feature where its file records none,
+osmos.json's drafter_feature with --dflash2: the published Qwen4 Q8_0 has no target_feature, its checkpoint trained on
+hc_mixed), rig (its
+row's: max_tokens, reserve, efforts, effort - one of them - and aliases), settings, gpu_gib (optional: its engine's smallest build - every expert streamed,
 before a conversation, measured - the installer's need; without, host.GPU_GIB_MEASURED). aliases (optional): {an old pack id: the pack it names now} - osmos-evo-a,
 osmos-evo since 0.7.6.
 
@@ -34,7 +40,8 @@ import overlay_q4x
 from host import GPU_GIB_MEASURED
 
 VERSION = 1
-DRAFTER_KINDS = ("dspark", "mtp", "dfly", "dflash", "inline")
+DRAFTER_KINDS = ("dspark", "mtp", "dfly", "dflash", "dflash2", "inline")
+DFLASH2_FEATURES = ("mean", "hc_mixed")  # a DFlash2 drafter's taps' feature (osmos.json's drafter_feature)
 _HEX40 = re.compile(r"^[0-9a-f]{40}$")
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 
@@ -193,14 +200,24 @@ def recur_checkpoint(adapter, c, m):
 
 
 # the drafter kinds this build runs beside a looped adapter (osmos-serve refuses the others by name): DeepSeek's DSpark
-# (its taps outside R5-A's core, recur_taps_ok), and the q4x family's MTP head, inline (Qwen4) or its own file (Qwen3.8)
-RECUR_DRAFTERS = ("dspark", "inline", "mtp")
+# (its taps outside R5-A's core, recur_taps_ok), the q4x family's MTP head, inline (Qwen4) or its own file (Qwen3.8),
+# and the q4x family's DFlash2 drafter (Qwen4's, --dflash2: a tap on a core layer reads its last pass,
+# docs/recur-q4x-notes.md section 4). MiniCPM5's DSpark ("dflash") has no adapter
+RECUR_DRAFTERS = ("dspark", "inline", "mtp", "dflash2")
 
 
 def drafter_beside(pack, recur):
     """whether a pack's drafter is laid out and fetched: always without --recur (recur None); with it, a kind this build
     runs beside a looped adapter"""
     return recur is None or pack.get("drafter_kind", "dspark") in RECUR_DRAFTERS
+
+
+def with_dflash2(pid, pack):
+    """the pack as --dflash2 lays it out: its DFlash2 drafter (one GGUF, drafter_kind dflash2) in place of its own drafter
+    (Qwen4's inline MTP head) - ManifestError for a pack without one"""
+    if not pack.get("dflash2"):
+        raise ManifestError(f"pack {pid} has no DFlash2 drafter (dflash2)")
+    return dict(pack, drafter=[pack["dflash2"]], drafter_kind="dflash2")
 
 
 def recur_choice(m, pack, want):
@@ -290,9 +307,14 @@ def check(m):
                 raise ManifestError(f"pack {pid}: table slot {t.get('slot')!r} is not [no, count] with no <= count")
             if "stamp" not in m["files"][t["file"]]:
                 raise ManifestError(f"pack {pid}: table {t['file']} has no published stamp")
-        for k in ("picks", "overlay", "lsa", "engram", "mmproj"):
+        for k in ("picks", "overlay", "lsa", "engram", "mmproj", "dflash2"):
             if p.get(k) is not None:
                 _ref(m, pid, k, p[k])
+        if "dflash2_feature" in p:
+            if p["dflash2_feature"] not in DFLASH2_FEATURES:
+                raise ManifestError(f"pack {pid}: dflash2_feature {p['dflash2_feature']!r}: mean or hc_mixed")
+            if not p.get("dflash2"):
+                raise ManifestError(f"pack {pid}: dflash2_feature without a DFlash2 drafter (dflash2)")
         if p.get("table") is not None and p.get("engram") is not None:
             raise ManifestError(f"pack {pid}: table and engram cannot both be set")
         r = p.get("recur")
@@ -315,7 +337,7 @@ def check(m):
         kind = p.get("drafter_kind", "dspark")
         if kind not in DRAFTER_KINDS:
             raise ManifestError(f"pack {pid}: drafter_kind {kind!r} is not one of {DRAFTER_KINDS}")
-        if kind in ("mtp", "dfly", "dflash") and len(p.get("drafter") or []) != 1:
+        if kind in ("mtp", "dfly", "dflash", "dflash2") and len(p.get("drafter") or []) != 1:
             raise ManifestError(f"pack {pid}: an {kind} drafter is one file (the head's GGUF; DFly2's safetensors)")
         if kind == "inline" and (p.get("drafter") or []):
             raise ManifestError(f"pack {pid}: an inline drafter lives in the model's shard (drafter must be empty)")
