@@ -81,10 +81,14 @@ static bool host_ours(const Api *a, const char *host)
       continue;
     if (!host[n])
       return true;
+    /* any port: a reverse proxy keeps its client's Host; a rebinding page's Host carries its own name */
     char *e = NULL;
-    if (host[n] == ':' && host[n + 1] >= '0' && host[n + 1] <= '9' && strtol(host + n + 1, &e, 10) == a->port_bound &&
-        !*e)
-      return true;
+    if (host[n] == ':' && host[n + 1] >= '0' && host[n + 1] <= '9')
+    {
+      const long port = strtol(host + n + 1, &e, 10);
+      if (port > 0 && port <= UINT16_MAX && !*e)
+        return true;
+    }
   }
   return false;
 }
@@ -164,7 +168,7 @@ void server_handle_conn(Api *a, Http *h)
     return refuse_early(h, &rd, 400, "no Host header (HTTP/1.1 requires one)", NULL, NULL, NULL);
   if (a->loopback && !host_ours(a, h->host))
     return refuse_early(h, &rd, 403,
-                        "a Host not this server's (localhost, 127.0.0.1 or [::1], its port): refused", NULL, NULL, NULL);
+                        "a Host not this server's (localhost, 127.0.0.1 or [::1], any port): refused", NULL, NULL, NULL);
   if (h->origin[0] || h->origin_invalid)
   {
     bool allowed = false;

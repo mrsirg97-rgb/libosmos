@@ -1165,7 +1165,9 @@ class Browser(Served, unittest.TestCase):
     def test_2_a_rebinding_host_refused(self):
         self.ready()
         before = self.gens()
-        for host in ("evil.example", f"evil.example:{self.port}", "127.0.0.1.evil.example", "localhost.evil.example"):
+        for host in ("evil.example", f"evil.example:{self.port}", "127.0.0.1.evil.example", "localhost.evil.example",
+                     f"localhost.evil.example:{self.port}", "127.0.0.1:", "127.0.0.1:x", "localhost:80x", "localhost:-1",
+                     "127.0.0.1:65536", "localhost:0"):
             st, b = self.send({"Host": host, "Content-Type": "application/json"})
             self.assertEqual(st, 403, host)
             self.assertIn(b"Host", b)
@@ -1173,8 +1175,9 @@ class Browser(Served, unittest.TestCase):
 
     def test_3_local_clients_served(self):
         self.ready()
+        proxy = self.port % 65535 + 1  # never the server's own: a proxy's port, its Host kept
         for host in ("localhost", f"localhost:{self.port}", f"127.0.0.1:{self.port}", "127.0.0.1", f"[::1]:{self.port}",
-                     f"LOCALHOST:{self.port}"):
+                     f"LOCALHOST:{self.port}", f"127.0.0.1:{proxy}", f"localhost:{proxy}"):
             self.reply("</think>Fine." + EOS)
             st, _ = self.send({"Host": host, "Content-Type": "application/json"})
             self.assertEqual(st, 200, host)
