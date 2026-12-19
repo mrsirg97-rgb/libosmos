@@ -366,6 +366,9 @@ bool q4x_df_select(const float *val, const int32_t *idx, uint32_t rows, uint32_t
 bool q4x_df_select_lanes(const float *val, const int32_t *idx, uint32_t lanes, uint32_t rows_per_lane, uint32_t k,
                          const float *hp, uint32_t rank, const void *pred, const void *succ, uint32_t vocab,
                          const int32_t *anchors, float post_softcap, int32_t *path, void *stream);
+bool q4x_df_select_lanes_typed(const float *val, const int32_t *idx, uint32_t lanes, uint32_t rows_per_lane, uint32_t k,
+                               const float *hp, uint32_t rank, uint32_t cb_type, const void *pred, const void *succ,
+                               uint32_t vocab, const int32_t *anchors, float post_softcap, int32_t *path, void *stream);
 
 #endif
 

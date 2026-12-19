@@ -39,6 +39,7 @@ struct Osmos
   bool fail_batch_dead_gpu;
   bool inject_rejected_draft_nan;
   bool cut_stdout_on_drafted_batch; /* the first drafted batch points stdout at /dev/full: the round's flush fails */
+  uint32_t read_delay_us;           /* optional mock prefill piece latency so stdin_reader queues sibling GENs */
   int32_t next_tok;
   int32_t draft_toks[2];
   int draft_cnt;
@@ -200,6 +201,12 @@ bool osmos_read(Osmos *e, OsmosSeq *const *seqs, const int32_t *tokens, uint32_t
   e->kv_full = false;
   if (!mock_reserve(seqs[0], (uint64_t)seqs[0]->pos + n, err))
     return false;
+  if (e->read_delay_us)
+  {
+    struct timespec ts = {e->read_delay_us / 1000000u, (long)(e->read_delay_us % 1000000u) * 1000L};
+    while (nanosleep(&ts, &ts) < 0 && errno == EINTR)
+      ;
+  }
   seqs[0]->pos += (int32_t)n;
   e->last_n = n;
   return true;
@@ -671,13 +678,27 @@ static char *run_session_ex(Osmos *eng, int lanes, bool framed, const char *rows
 
   int in_pipe[2], out_pipe[2];
   assert(pipe(in_pipe) == 0 && pipe(out_pipe) == 0);
+  /* pre-fill kernel pipe buffer synchronously so short multi-line batches are already readable at t=0 */
+  const int wfl = fcntl(in_pipe[1], F_GETFL, 0);
+  assert(wfl >= 0 && fcntl(in_pipe[1], F_SETFL, wfl | O_NONBLOCK) == 0);
+  size_t pre = 0;
+  while (pre < in_len)
+  {
+    const ssize_t w = write(in_pipe[1], in_bytes + pre, in_len - pre);
+    if (w > 0)
+      pre += (size_t)w;
+    else if (w < 0 && errno == EINTR)
+      continue;
+    else
+      break;
+  }
 
   fflush(stdout);
   const int saved_out = dup(STDOUT_FILENO);
   assert(saved_out >= 0 && dup2(out_pipe[1], STDOUT_FILENO) >= 0);
   close(out_pipe[1]);
 
-  PipeDriver drv = {in_pipe[1], out_pipe[0], in_bytes, in_len, want_dones, want_errs, NULL, 0};
+  PipeDriver drv = {in_pipe[1], out_pipe[0], in_bytes + pre, in_len - pre, want_dones, want_errs, NULL, 0};
   pthread_t dth;
   assert(pthread_create(&dth, NULL, pipe_driver_thread, &drv) == 0);
 
@@ -858,7 +879,7 @@ static void test_multi_and_round(void)
         pn += (size_t)snprintf(p2500[r] + pn, 12000 - pn, ",%d", (i % 9) + 2);
       off += (size_t)snprintf(in_s + off, cap - off, "GEN 1 rid=%d %s\n", r + 1, p2500[r]);
     }
-    Osmos eng = {.apart = true, .block = 0, .kv_pages = 32, .kv_page_tokens = 512, .next_tok = 1};
+    Osmos eng = {.apart = true, .block = 0, .kv_pages = 32, .kv_page_tokens = 512, .read_delay_us = 5000, .next_tok = 1};
     int rc = -1;
     char *out_s = run_session(&eng, 4, true, in_s, off, 4, 0, &rc);
     assert(rc == 0 && strstr(out_s, "ERR ") == NULL);
@@ -889,7 +910,7 @@ static void test_multi_and_round(void)
         l5 += (size_t)snprintf(p500 + l5, 3000 - l5, ",%d", (i % 9) + 2);
       mo += (size_t)snprintf(mix + mo, 48000 - mo, "GEN 1 rid=%d %s\n", r, p500);
     }
-    Osmos eng2 = {.apart = true, .block = 0, .kv_pages = 32, .kv_page_tokens = 512, .next_tok = 1};
+    Osmos eng2 = {.apart = true, .block = 0, .kv_pages = 32, .kv_page_tokens = 512, .read_delay_us = 5000, .next_tok = 1};
     out_s = run_session(&eng2, 7, true, mix, mo, 7, 0, &rc);
     assert(rc == 0 && strstr(out_s, "ERR ") == NULL);
     /* verify short lanes finish before rid=1's final piece AND rid=1 is never starved past 4 consecutive deferrals */

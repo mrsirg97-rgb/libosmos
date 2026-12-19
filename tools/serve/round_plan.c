@@ -158,10 +158,16 @@ int round_plan_lanes(Multi *m, Lane **go, int32_t (*dr)[OSMOS_MAX_BLOCK], float 
   }
   int cnt[MAX_LANES];
   char err[OSMOS_ERR] = "";
-  const float cum_min = m->sv->draft_cum > 0.0f
-                            ? m->sv->draft_cum
-                            : draft_lane_cum_min((uint32_t)n, m->sv->whole, m->sv->resident_frac, OSMOS_DRAFT_CUM_MIN);
-  if (nd && !oseq_draft_all(ds, ys, (uint32_t)nd, OSMOS_DRAFT_CONF_MIN, cum_min, dr, cf, cnt, err))
+  /* B=16 whole-resident drafters (Muse-Glimmer DFlash-2): S=1 (16 rows) and S=2 (~14 rows at 1e-3) fit inside a single
+     16-row WMMA tile for free; S>=3 spill into multiple tiles where draft_lane_cum_min (0.30) peaks */
+  const float cum_min = m->sv->draft_cum > 0.0f ? m->sv->draft_cum
+                        : (block >= 15u && m->sv->whole && n == 1) ? 0.0f
+                        : (block >= 15u && m->sv->whole && n == 2) ? 0.001f
+                                                                   : draft_lane_cum_min((uint32_t)n, m->sv->whole,
+                                                                                        m->sv->resident_frac,
+                                                                                        OSMOS_DRAFT_CUM_MIN);
+  const float conf_min = cum_min < OSMOS_DRAFT_CONF_MIN ? cum_min : OSMOS_DRAFT_CONF_MIN;
+  if (nd && !oseq_draft_all(ds, ys, (uint32_t)nd, conf_min, cum_min, dr, cf, cnt, err))
   {
     if (osmos_kv_full(m->sv->e))
       return *need1_out = need1, n; /* drafting is optional: skip drafts on KV pressure, keep every lane alive */
@@ -174,7 +180,7 @@ int round_plan_lanes(Multi *m, Lane **go, int32_t (*dr)[OSMOS_MAX_BLOCK], float 
     else
       for (int d = 0; d < nd; d++)
       {
-        cnt[d] = oseq_draft(ds[d], ys[d], OSMOS_DRAFT_CONF_MIN, cum_min, dr[d], cf[d], go[at[d]]->c->err);
+        cnt[d] = oseq_draft(ds[d], ys[d], conf_min, cum_min, dr[d], cf[d], go[at[d]]->c->err);
         if (cnt[d] < 0)
         {
           if (osmos_kv_full(m->sv->e))

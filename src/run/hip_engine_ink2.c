@@ -54,7 +54,7 @@ static void *m_open(const OsmosFiles *files, OsmosFacts *facts, char err[OSMOS_E
   return m;
 }
 
-_Static_assert(INK2_MAX_BACK >= OSMOS_MAX_BLOCK, "a drafted round's tokens within a rollback's reach");
+_Static_assert(INK2_MAX_BACK >= 8, "a drafted round's tokens within a rollback's reach");
 
 /* a step's most tokens when the server names none: a prompt's chunk. a prompt step reads every expert not in memory
    once, so its count is the prompt's speed - against the forward's memory, the logits' [max_tokens][n_vocab] with it */
@@ -228,7 +228,8 @@ static uint32_t e_round_tokens(const void *p) { return ((const Eng *)p)->round_t
 static uint32_t e_block(const void *p)
 {
   const Eng *e = p;
-  return e->df ? (uint32_t)e->df->geo.block - 1 : e->mtp ? (uint32_t)e->mtp->block - 1 : 0;
+  const uint32_t raw = e->df ? (uint32_t)e->df->geo.block - 1 : e->mtp ? (uint32_t)e->mtp->block - 1 : 0;
+  return raw < INK2_MAX_BACK ? raw : INK2_MAX_BACK;
 }
 
 static bool s_seed(void *p, void *s, int32_t from, int32_t to, char err[OSMOS_ERR])

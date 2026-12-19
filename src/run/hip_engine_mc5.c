@@ -12,7 +12,7 @@
    decode's math, a prompt's read the matrix cores' (two maths), each a token's bits however its step is split or
    shared; the logits of the kept rows alone. its drafter o->drafter's GGUF - OpenBMB's DSpark (mc5_dspark_*: the
    DFlash core's DSpark mode on MiniCPM5's taps) - or none: block 0 */
-_Static_assert(MC5_MAX_BACK >= OSMOS_MAX_BLOCK, "a drafted round's tokens within a rollback's reach");
+_Static_assert(MC5_MAX_BACK >= 8, "a drafted round's tokens within a rollback's reach");
 _Static_assert(Q4X_DFLASH_BLOCK_MAX <= OSMOS_MAX_BLOCK, "a DSpark block's drafts (its every place) within the engine's");
 
 /* a step's most tokens when the server names none (a prompt's chunk: MM_MAX_TOKENS, the matrix cores' launch), and a

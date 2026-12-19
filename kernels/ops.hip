@@ -623,7 +623,7 @@ extern "C" bool ops_embed(uint32_t type, const void* table, uint32_t dim, const 
 // ops_rms_add_rms: a row a block - when POST is true, norms y (w_post), adds to h, then norms h (w_next) into xn.
 // When POST is false (w_post == NULL: MiniCPM5 / DSpark), drops v[REGS] and the first block_sum (-24 VGPRs -> ~2x
 // occupancy), and specializes REGS=8 when dim <= 2048 (8 VGPRs total instead of 48!). 0-ULP identical.
-constexpr uint32_t kRmsAddRegs = 24;   // widest row: 6,144 (24 values/thread of 256)
+constexpr uint32_t kRmsAddRegs = 28;   // widest row: 7,168 (28 values/thread of 256; covers Muse D=6,656)
 constexpr uint32_t kRmsAddNarrow = 8;  // narrow row: <= 2,048 (8 values/thread of 256)
 static_assert(kRmsAddRegs * kThreads == OPS_RMS_ADD_MAX_DIM, "ops.h's widest row the kernel's");
 template <bool POST, bool X16, bool Q8, uint32_t REGS>
@@ -1439,9 +1439,12 @@ __global__ __launch_bounds__(kThreads) void gather_sum_add_rms_kernel(
       for (uint32_t j = 0; j < REGS; j++) sum[j] += v0[j];
     }
   } else {
+    constexpr uint32_t kFull = (REGS / kRmsRun) * kRmsRun;
+    constexpr uint32_t kTail = REGS - kFull;
     for (uint32_t e = 0; e < m; e++) {
       const float* sr = src + (uint64_t) sidx[e] * dim;
-      for (uint32_t j0 = 0; j0 < REGS; j0 += kRmsRun) {
+#pragma unroll
+      for (uint32_t j0 = 0; j0 < kFull; j0 += kRmsRun) {
         float v[kRmsRun];
 #pragma unroll
         for (uint32_t u = 0; u < kRmsRun; u++) {
@@ -1450,6 +1453,16 @@ __global__ __launch_bounds__(kThreads) void gather_sum_add_rms_kernel(
         }
 #pragma unroll
         for (uint32_t u = 0; u < kRmsRun; u++) sum[j0 + u] += v[u];
+      }
+      if constexpr (kTail > 0) {
+        float v[kTail];
+#pragma unroll
+        for (uint32_t u = 0; u < kTail; u++) {
+          const uint32_t i = threadIdx.x + (kFull + u) * kThreads;
+          v[u] = i < dim ? sr[i] : 0.0f;
+        }
+#pragma unroll
+        for (uint32_t u = 0; u < kTail; u++) sum[kFull + u] += v[u];
       }
     }
   }

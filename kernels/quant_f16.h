@@ -281,6 +281,16 @@ template <> __device__ inline h8 decode_h<kQ4_0>(const uint8_t* b, int k) {
   return q4_0_pair_h(((uint32_t) q >> sh) & 0x0F0F0F0Fu, ((uint32_t) (q >> 32) >> sh) & 0x0F0F0F0Fu, d2);
 }
 
+// Q4_1 as f16, decode<kQ4_1>'s exact bits rounded to f16
+template <> __device__ inline h8 decode_h<kQ4_1>(const uint8_t* b, int k) {
+  float v[kChunk];
+  decode<kQ4_1>(b, k, v);
+  h8 h;
+#pragma unroll
+  for (int j = 0; j < kChunk; j++) h[j] = (_Float16) v[j];
+  return h;
+}
+
 // BF16 as f16, decode<kBF16>'s bits with one 128-bit coalesced vector load instead of 8 scalar 16-bit loads
 template <> __device__ inline h8 decode_h<kBF16>(const uint8_t* b, int k) {
   const uint4 w = *(const uint4*) (b + 16 * k);

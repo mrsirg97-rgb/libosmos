@@ -10,6 +10,7 @@
 #include "osmos/text/chat_lfm3.h"
 #include "osmos/text/chat_m5.h"
 #include "osmos/text/chat_mc5.h"
+#include "osmos/text/chat_muse.h"
 #include "osmos/text/chat_qwen.h"
 #include "osmos/text/chat_qwen4.h"
 
@@ -144,6 +145,32 @@ static long m5_header(const char *p, size_t n, DialectField *field)
   return h;
 }
 
+static bool muse_render(const Dialect *d, const Request *r, JsonBuf *out, char err[OSMOS_ERR])
+{
+  (void)d;
+  return musechat_render_with(r->messages, r->branch ? r->branch : r->messages, r->tools, r->response_format,
+                              r->level[0] ? r->level : NULL, out, err);
+}
+
+static bool muse_parse(const Dialect *d, const Request *r, const char *text, const char *shape, size_t n, JsonBuf *out,
+                       char err[OSMOS_ERR])
+{
+  (void)d;
+  return musechat_parse_shaped(text, shape, n, r->tools, out, err);
+}
+
+static long muse_header(const char *p, size_t n, DialectField *field)
+{
+  MuseBlock kind;
+  const long h = musechat_header(p, n, &kind);
+  if (h < 0)
+    return h;
+  *field = kind == MUSE_BLOCK_SELF                                         ? DIALECT_REASONING
+         : (kind == MUSE_BLOCK_COMMENTARY || kind == MUSE_BLOCK_USER) ? DIALECT_CONTENT
+                                                                      : DIALECT_DONE;
+  return h;
+}
+
 static const char *hy4_effort(const Request *r)
 {
   return r->mode == CHAT_PLAIN ? "no_think" : r->level[0] ? r->level : NULL;
@@ -229,6 +256,9 @@ static const Dialect kDialects[] = {
      NULL, NULL, ink2_header, ICHAT_END, ichat_loose, false, false, false, NULL, NULL},
     {"mistral5", M5CHAT_EOS, M5CHAT_THINK_END, M5CHAT_CALLS, false, m5chat_refused, request_m5, m5_render, m5_parse,
      NULL, M5CHAT_THINK_END, m5_header, NULL, m5chat_loose, false, false, false, M5CHAT_IMAGE_PAD, NULL},
+    {"muse-glimmer", MUSECHAT_EOT, MUSECHAT_EOM, MUSECHAT_CALLS_OPEN, false, musechat_refused, request_muse,
+     muse_render, muse_parse, NULL, NULL, muse_header, MUSECHAT_EOM, musechat_loose, false, false, true,
+     MUSECHAT_IMAGE_PAD, NULL},
 };
 
 static const Dialect kQwen4Dialect = {"qwen4exp",  QCHAT_EOS, QCHAT_THINK_END, QCHAT_CALL_OPEN, true, qchat_refused,

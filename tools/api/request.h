@@ -36,6 +36,7 @@ typedef struct Request
   bool preserve_default;  /* the pack's preserve_thinking (else template default) */
   bool preserve_set;      /* true when osmos.json explicitly set preserve_thinking (honored by Hy4 too) */
   Json *effort_value;     /* Inkling's reasoning effort as asked - a name or a number (owned; NULL: template default) */
+  Json *response_format;  /* Muse-Glimmer's response_format schema wrapper (owned; NULL: none) */
   unsigned max_tokens;    /* 0: as many as the context leaves */
   double temperature, top_p, min_p; /* as asked, else the pack's (temperature 0 greedy; min_p 0 off) */
   unsigned top_k;                   /* as asked (0 or -1 every token), else the pack's */

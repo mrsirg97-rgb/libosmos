@@ -7,7 +7,7 @@
 #include "osmos/err.h"
 #include "osmos/model/state_io.h"
 
-#define OSMOS_MAX_BLOCK 8 /* a drafter's most drafts a round, any family's */
+#define OSMOS_MAX_BLOCK 16 /* a drafter's most drafts a round, any family's */
 #define OSMOS_MAX_LANES 64 /* a round's most sequences at once (osmos-serve's round.c) */
 #define OSMOS_MAX_RUNS 64  /* a step's most sequences, every family's (osmos_batch refuses more, whole: a step's logits
                               one step's) */

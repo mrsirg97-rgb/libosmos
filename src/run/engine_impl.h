@@ -141,7 +141,8 @@ static inline bool engine_draft_each(void *eng, EngineDraftOne one, OsmosSeq *co
    their count in *runs, the tokens they take returned (n - at when every run fit). a family's step its own: refused
    past its runs, or split over several steps (q4x's). osmos_gpu_room: hipMemGetInfo's free bytes */
 #define OSMOS_FAMILY_RUNS OSMOS_MAX_RUNS /* every family's step's sequences at most (LFM3_MAX_RUNS, Q4X_MAX_RUNS, ...) */
-#define OSMOS_LOGIT_ROWS (OSMOS_MAX_LANES * (OSMOS_MAX_BLOCK + 1)) /* a round's most kept rows across lanes */
+#define OSMOS_LOGIT_ROWS_FOR(blk) (OSMOS_MAX_LANES * ((blk) + 1u)) /* kept rows for a family's max draft block */
+#define OSMOS_LOGIT_ROWS OSMOS_LOGIT_ROWS_FOR(8u) /* legacy default (8-draft families; zero VRAM bloat) */
 bool osmos_runs_consecutive(OsmosSeq *const *seqs, uint32_t n, char err[OSMOS_ERR]);
 
 /* uniform OsmosFamily sequence wrappers for families whose Eng holds `f` and whose sequence API uses <pfx><op> */
@@ -209,7 +210,7 @@ uint32_t osmos_runs(OsmosSeq *const *seqs, uint32_t n, uint32_t at, uint32_t fir
 bool osmos_gpu_room(uint64_t *bytes);
 uint64_t *osmos_read_picks(const char *path, size_t n, char err[OSMOS_ERR]);
 
-extern const OsmosFamily osmos_ds4, osmos_q4x, osmos_ink2, osmos_lfm3, osmos_hy4, osmos_mc5, osmos_m5;
+extern const OsmosFamily osmos_ds4, osmos_q4x, osmos_ink2, osmos_lfm3, osmos_hy4, osmos_mc5, osmos_m5, osmos_mg;
 
 
 /* the engine's handles (hip_engine.c the engine's calls, hip_engine_seq.c a sequence's) */

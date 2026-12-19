@@ -202,3 +202,41 @@ bool request_m5(const Dialect *d, const Json *body, Request *r, char err[OSMOS_E
     snprintf(r->level, sizeof r->level, "none");
   return finish_family(body, r, err);
 }
+
+bool request_muse(const Dialect *d, const Json *body, Request *r, char err[OSMOS_ERR])
+{
+  (void)d;
+  if (r->mode == CHAT_PLAIN)
+    return osmos_fail(err, "muse-glimmer always reasons; set reasoning_effort to low, medium, high, or xhigh");
+  const Json *eff = request_effort(body);
+  if (eff && eff->type != JSON_NULL)
+  {
+    if (!effort_short_str(eff, sizeof r->level) ||
+        (!json_eq(eff->s, eff->len, "low") && !json_eq(eff->s, eff->len, "medium") &&
+         !json_eq(eff->s, eff->len, "high") && !json_eq(eff->s, eff->len, "xhigh")))
+      return osmos_fail(err, "reasoning_effort: low, medium, high, or xhigh");
+    memcpy(r->level, eff->s, eff->len + 1);
+  }
+  JsonBuf rf = {0};
+  if (!request_format(body, &rf, err))
+    return free(rf.p), false;
+  if (rf.n > 0)
+  {
+    JsonBuf wrap = {0};
+    json_puts(&wrap, "{\"type\": \"json_schema\", \"json_schema\": {\"schema\": ");
+    json_put(&wrap, rf.p, rf.n);
+    json_puts(&wrap, "}}");
+    free(rf.p);
+    if (wrap.oom)
+      return free(wrap.p), osmos_fail(err, "out of memory");
+    const size_t budget = r->tree_budget ? r->tree_budget : API_TREE_MAX;
+    char jerr[OSMOS_ERR] = "";
+    r->response_format = json_parse_within(wrap.p, wrap.n, budget, NULL, jerr);
+    free(wrap.p);
+    if (!r->response_format)
+      return osmos_fail(err, "%s", jerr[0] ? jerr : "out of memory");
+  }
+  else
+    free(rf.p);
+  return finish_family(body, r, err);
+}

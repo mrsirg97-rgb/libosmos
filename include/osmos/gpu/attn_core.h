@@ -36,6 +36,7 @@ typedef enum AttnRows
   ATTN_ROWS_KV8,  /* Inkling's Q8 records (ink2_to_kv8's): a head's int8s, then a f16 scale a 32 */
   ATTN_ROWS_KV5,  /* Inkling's Q5 records (ink2_to_kv5's), values alone */
   ATTN_ROWS_Q8_0, /* ggml's Q8_0 blocks (q4x_kv_put's) */
+  ATTN_ROWS_Q4_1, /* ggml's Q4_1 blocks (20 B / 32 vals: f16 d, f16 m, 16 B nibbles; Muse-Glimmer global KV) */
   ATTN_ROWS_MLA_F32, /* an MLA row (hy4_mla_kv's): the latent then the rope part, F32 - keys the whole row (dk), values
                         its latent (dv); keys and values the same rows */
   ATTN_ROWS_MLA_Q8,  /* an MLA row, its latent Q8_0 blocks then its rope part F32 */

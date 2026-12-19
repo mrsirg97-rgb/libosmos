@@ -20,7 +20,7 @@
 
 _Static_assert(Q4X_MTP_BLOCK <= OSMOS_MAX_BLOCK, "the head's drafts within the engine's");
 _Static_assert(Q4X_DFLASH_BLOCK_MAX - 1 <= OSMOS_MAX_BLOCK, "a DFlash block's drafts within the engine's");
-_Static_assert(Q4X_MAX_BACK >= OSMOS_MAX_BLOCK, "a drafted round's tokens within a rollback's reach");
+_Static_assert(Q4X_MAX_BACK >= Q4X_MTP_BLOCK, "a drafted round's tokens within a rollback's reach");
 
 typedef struct Model
 {
@@ -223,7 +223,8 @@ static uint32_t e_seed_window(const void *p) { return ((const Eng *)p)->seed_win
 static uint32_t e_block(const void *p)
 {
   const Eng *e = p;
-  return e->df ? (uint32_t)e->df->geo.block - 1 : e->mtp ? Q4X_MTP_BLOCK : 0;
+  const uint32_t raw = e->df ? (uint32_t)e->df->geo.block - 1 : e->mtp ? Q4X_MTP_BLOCK : 0;
+  return raw < Q4X_MAX_BACK ? raw : Q4X_MAX_BACK;
 }
 static bool e_kv_full(const void *p) { return q4x_forward_kv_full(((const Eng *)p)->f); }
 

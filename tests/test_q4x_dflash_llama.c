@@ -182,7 +182,7 @@ static void refusals(void)
   key("dflash.conv_group_size", 7, "divide");
   key("dflash.selector_rank", 200, "multiple of 32");
   key("dflash.selector_top_k", 17, "candidates");
-  key("dflash.block_size", 9, "block");
+  key("dflash.block_size", Q4X_DFLASH_BLOCK_MAX + 1, "block");
   key("tokenizer.ggml.mask_token_id", (uint64_t)tgt->n_vocab, "vocabulary");
   key("dflash.attention.sliding_window", Q4X_DFLASH_WINDOW_MAX + 1, "window");
   key("dflash.attention.sliding_window", 3, "below the block");
@@ -276,9 +276,18 @@ static void refusals(void)
     GgufTensor *cb = tensor(books[i]);
     const uint64_t cbytes = cb->bytes;
     char want[96];
-    snprintf(want, sizeof want, "%s: not Q8_0", books[i]);
+    snprintf(want, sizeof want, "%s: not matching Q8_0 or BF16", books[i]);
     cb->type = T_Q4_K, cb->bytes = gguf_bytes(T_Q4_K, cb->dims[0] * cb->dims[1]);
     refused(books[i], want), cb->type = T_Q8_0, cb->bytes = cbytes;
+  }
+  { /* matching BF16 codebooks accepted (Muse DFlash-2); mismatched BF16 + Q8_0 refused */
+    GgufTensor *cp = tensor(books[0]), *cs = tensor(books[1]);
+    const uint64_t pb = cp->bytes, sb = cs->bytes;
+    cp->type = T_BF16, cp->bytes = gguf_bytes(T_BF16, cp->dims[0] * cp->dims[1]);
+    refused("mismatched selector codebooks", "not matching Q8_0 or BF16");
+    cs->type = T_BF16, cs->bytes = gguf_bytes(T_BF16, cs->dims[0] * cs->dims[1]);
+    q4x_dflash_destroy(accepted());
+    cp->type = T_Q8_0, cp->bytes = pb, cs->type = T_Q8_0, cs->bytes = sb;
   }
   q4x_dflash_destroy(accepted());
   printf("  each refused, its cause named; the file as it was accepted again\n");

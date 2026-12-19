@@ -81,6 +81,20 @@ bool vit_qkv_rope_2d(const float *qkv, const float *b, uint32_t n, uint32_t n_pa
                      const float *sin_w, void *q16, void *k16, void *vt16, int32_t *overflow, void *stream);
 /* y[t][c] += b[c] */
 bool vit_bias(float *y, const float *b, uint32_t n, uint32_t dim, void *stream);
+/* Muse-Glimmer-1.5 separate Q/K/V + biases + adjacent-pair 2-D RoPE (first half W from rpos_w, second half H from
+   rpos_h, 1-indexed into cos_t/sin_t [pos][head_dim / 4]) -> dual-part tiled q16/k16 and transposed vt16 */
+bool vit_qkv_rope_muse(const float *q, const float *k, const float *v, const float *qb, const float *kb,
+                       const float *vb, uint32_t n, uint32_t n_pad, uint32_t heads, uint32_t head_dim,
+                       const int32_t *rpos_w, const int32_t *rpos_h, const float *cos_t, const float *sin_t, void *q16,
+                       void *k16, void *vt16, int32_t *overflow, void *stream);
+/* vit_attn restricted to contiguous monotonic key windows [win_lo[t], win_hi[t]) per query token t */
+bool vit_attn_windows(const void *q16, const void *k16, const void *vt16, uint32_t n, uint32_t n_pad, uint32_t heads,
+                      uint32_t head_dim, float scale, const int32_t *win_lo, const int32_t *win_hi, void *x16,
+                      int32_t *overflow, void *stream);
+/* Muse-Glimmer-1.5 un-permute (inv_perm) + merge x merge channel-outer pixel shuffle [n, dim] -> tiled f16
+   x16 [(gh/merge)*(gw/merge), dim * merge * merge], rows padded to VIT_TILE with zeros */
+bool vit_muse_shuffle(const float *x, const int32_t *inv_perm, uint32_t gh, uint32_t gw, uint32_t merge, uint32_t dim,
+                      void *x16, int32_t *overflow, void *stream);
 
 /* the bytes a part of vit_qkv_rope's q16 takes for n_pad rows (q16 and k16 two parts, vt16 one) */
 static inline uint64_t vit_head_bytes(uint32_t n_pad, uint32_t heads, uint32_t head_dim)

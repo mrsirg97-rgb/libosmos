@@ -467,8 +467,9 @@ static bool dflash_heads(const DfHost *h, const Q4xDflash *df, DfBuf *d, uint32_
     ok = ops_softcap(d->logits, (uint64_t)total_d * Vh, g->softcap, s);
   const float post_cap = g->softcap_after && g->softcap > 0.0f ? g->softcap : 0.0f;
   ok = ok && q4x_df_topk_fast(d->logits, total_d, Vh, K, d->val, d->idx, d->top_part, s) &&
-       q4x_df_select_lanes(d->val, d->idx, lanes, rows_per_lane, K, d->hp, R, h->dev(h->ctx, df->sel_pred),
-                           h->dev(h->ctx, df->sel_succ), (uint32_t)g->n_vocab, d->yl, post_cap, d->path, s) &&
+       q4x_df_select_lanes_typed(d->val, d->idx, lanes, rows_per_lane, K, d->hp, R, ty(h, df->sel_pred),
+                                 h->dev(h->ctx, df->sel_pred), h->dev(h->ctx, df->sel_succ), (uint32_t)g->n_vocab,
+                                 d->yl, post_cap, d->path, s) &&
        q4x_top_sum_given_max(d->logits, Vh, total_d, Vh, d->val, K, post_cap, d->top_p, d->top_part, s) &&
        (!h->before_sync || h->before_sync(h->ctx)) && gpu_stream_wait(d->wait_ev, s, true);
   if (!ok)

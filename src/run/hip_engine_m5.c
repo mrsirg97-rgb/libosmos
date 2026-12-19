@@ -10,7 +10,7 @@
 #define M5_STEP_TOKENS 4096
 
 _Static_assert(M5_MTP_BLOCK <= OSMOS_MAX_BLOCK, "M5 MTP depth within engine max block");
-_Static_assert(M5_MAX_BACK >= OSMOS_MAX_BLOCK, "M5 rollback depth covers drafted round");
+_Static_assert(M5_MAX_BACK >= M5_MTP_BLOCK, "M5 rollback depth covers drafted round");
 _Static_assert(M5_MAX_RUNS == OSMOS_FAMILY_RUNS, "M5 max runs matches engine runs");
 
 typedef struct Model

@@ -371,7 +371,7 @@ int main(void)
   key("dflash2.conv.kernel", 3, "taps");
   key("dflash2.conv.group", 7, "divide");
   key("dflash2.selector.top_k", 17, "candidates");
-  key("dflash2.block_size", 9, "block");
+  key("dflash2.block_size", Q4X_DFLASH_BLOCK_MAX + 1, "block");
   key("dflash2.mask_token_id", 248320, "vocabulary");
   key("dflash2.attention.sliding_window", Q4X_DFLASH_WINDOW_MAX + 1, "window");
   key("dflash2.block_count", Q4X_DFLASH_MAX_LAYERS + 1, "layers");

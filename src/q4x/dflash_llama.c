@@ -12,33 +12,34 @@
 
 #define SP(s) "dflash." s
 #define in df_meta_in
+#define DF_LLAMA_MAT (QTYPE_MV | QTYPE_DECODE) /* every quantized matrix type + BF16 (excludes F32/F16) */
 
 /* llama.cpp's name -> the role (dflash2_gguf.py's name) */
 static const DfRole tops[] = {
-    {"fc.weight", DF_TOP(fc), DF_MAT, {DF_D_TAPS, DF_D_EMBD}},
+    {"fc.weight", DF_TOP(fc), DF_LLAMA_MAT, {DF_D_TAPS, DF_D_EMBD}},
     {"enc.output_norm.weight", DF_TOP(hidden_norm), DF_F32, {DF_D_EMBD}},
     {"output_norm.weight", DF_TOP(output_norm), DF_F32, {DF_D_EMBD}},
-    {"selector_hidden.weight", DF_TOP(sel_proj), DF_MAT, {DF_D_EMBD, DF_D_RANK}},
+    {"selector_hidden.weight", DF_TOP(sel_proj), DF_LLAMA_MAT, {DF_D_EMBD, DF_D_RANK}},
     {"selector_predecessor.weight", DF_TOP(sel_pred), DF_ROWS, {DF_D_RANK, DF_D_VOCAB}},
     {"selector_successor.weight", DF_TOP(sel_succ), DF_ROWS, {DF_D_RANK, DF_D_VOCAB}},
 };
 
 static const DfRole layers[] = {
     {"attn_norm.weight", DF_LAY(attn_norm), DF_F32, {DF_D_EMBD}},
-    {"attn_q.weight", DF_LAY(q), DF_MAT, {DF_D_EMBD, DF_D_Q}},
-    {"attn_k.weight", DF_LAY(k), DF_MAT, {DF_D_EMBD, DF_D_KV}},
-    {"attn_v.weight", DF_LAY(v), DF_MAT, {DF_D_EMBD, DF_D_KV}},
-    {"attn_output.weight", DF_LAY(out), DF_MAT, {DF_D_Q, DF_D_EMBD}},
+    {"attn_q.weight", DF_LAY(q), DF_LLAMA_MAT, {DF_D_EMBD, DF_D_Q}},
+    {"attn_k.weight", DF_LAY(k), DF_LLAMA_MAT, {DF_D_EMBD, DF_D_KV}},
+    {"attn_v.weight", DF_LAY(v), DF_LLAMA_MAT, {DF_D_EMBD, DF_D_KV}},
+    {"attn_output.weight", DF_LAY(out), DF_LLAMA_MAT, {DF_D_Q, DF_D_EMBD}},
     {"attn_q_norm.weight", DF_LAY(q_norm), DF_F32, {DF_D_HEAD}},
     {"attn_k_norm.weight", DF_LAY(k_norm), DF_F32, {DF_D_HEAD}},
     {"ffn_norm.weight", DF_LAY(ffn_norm), DF_F32, {DF_D_EMBD}},
-    {"ffn_gate.weight", DF_LAY(gate), DF_MAT, {DF_D_EMBD, DF_D_FF}},
-    {"ffn_up.weight", DF_LAY(up), DF_MAT, {DF_D_EMBD, DF_D_FF}},
-    {"ffn_down.weight", DF_LAY(down), DF_MAT, {DF_D_FF, DF_D_EMBD}},
+    {"ffn_gate.weight", DF_LAY(gate), DF_LLAMA_MAT, {DF_D_EMBD, DF_D_FF}},
+    {"ffn_up.weight", DF_LAY(up), DF_LLAMA_MAT, {DF_D_EMBD, DF_D_FF}},
+    {"ffn_down.weight", DF_LAY(down), DF_LLAMA_MAT, {DF_D_FF, DF_D_EMBD}},
     {"attn_conv_base", DF_LAY(attn_conv), DF_F32, {DF_D_EMBD, DF_D_CONV, DF_D_TWO}},
-    {"attn_conv_proj.weight", DF_LAY(attn_conv_proj), DF_MAT, {DF_D_EMBD, DF_D_CONV_PROJ}},
+    {"attn_conv_proj.weight", DF_LAY(attn_conv_proj), DF_LLAMA_MAT, {DF_D_EMBD, DF_D_CONV_PROJ}},
     {"ffn_conv_base", DF_LAY(ffn_conv), DF_F32, {DF_D_EMBD, DF_D_CONV, DF_D_TWO}},
-    {"ffn_conv_proj.weight", DF_LAY(ffn_conv_proj), DF_MAT, {DF_D_EMBD, DF_D_CONV_PROJ}},
+    {"ffn_conv_proj.weight", DF_LAY(ffn_conv_proj), DF_LLAMA_MAT, {DF_D_EMBD, DF_D_CONV_PROJ}},
 };
 
 /* a float key, if present, equal to want (a scale the kernels do not apply) */

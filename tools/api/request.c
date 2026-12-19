@@ -106,8 +106,8 @@ bool request_format(const Json *body, JsonBuf *out, char err[OSMOS_ERR])
 
 void request_free(Request *r)
 {
-  json_free(r->messages), json_free(r->tools), json_free(r->effort_value);
-  r->messages = r->tools = r->effort_value = NULL;
+  json_free(r->messages), json_free(r->tools), json_free(r->effort_value), json_free(r->response_format);
+  r->messages = r->tools = r->effort_value = r->response_format = NULL;
 }
 
 static bool sampled(const Json *v, double greedy)

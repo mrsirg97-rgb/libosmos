@@ -14,6 +14,7 @@ extern "C" {
 #include "osmos/gpu/q4x_ops.h"
 #include "osmos/model/fnv.h"
 #include "osmos/gpu/q8.h"
+#include "osmos/q4x/forward.h"
 #include "osmos/run/engine.h"
 }
 
@@ -176,7 +177,7 @@ int main() {
     OsmosSeq* ref = oseq_create(e, err);
     CHECK(r && ref && oseq_reach(r) == 0 && oseq_rollback(r, 0) && !oseq_rollback(r, 1));
     std::vector<OsmosSeq*> sr(kA, r), sref(kA + 4, ref);
-    CHECK(osmos_batch(e, sr.data(), ids.data(), kA, err) && oseq_reach(r) == OSMOS_MAX_BLOCK);
+    CHECK(osmos_batch(e, sr.data(), ids.data(), kA, err) && oseq_reach(r) == Q4X_MAX_BACK);
     CHECK(osmos_batch(e, sref.data(), ids.data(), kA, err) && osmos_batch(e, sref.data(), &ids[kA], 4, err));
     const std::vector<float> want = rows(e, 0, 4, V);  // positions kA .. kA + 3
     // a 5-token step dropped whole, then the right 4 as one step
@@ -194,7 +195,7 @@ int main() {
     for (int i = 0; i < 3; i++) CHECK(osmos_batch(e, sr.data(), &wrong[i], 1, err));
     CHECK(oseq_rollback(r, 3) && osmos_batch(e, sr.data(), &ids[kA + 3], 1, err) &&
           rows(e, 0, 1, V) == std::vector<float>(want.begin() + 3 * (size_t) V, want.end()));
-    // a step longer than the ring (OSMOS_MAX_BLOCK + 1 tokens: a whole round of drafts and its y), all but its first
+    // a step longer than the ring (Q4X_MAX_BACK + 1 tokens: a whole round of drafts and its y), all but its first
     // dropped - the reach's whole, the oldest state the step itself wrote - then the right ones on. its step past a
     // decode's takes the prompt's path: held on the f16 path (OSMOS_Q8=0), there against its one step of kA + 4
     {
@@ -208,16 +209,16 @@ int main() {
       CHECK(d);
       std::vector<OsmosSeq*> sd(kA, d);
       CHECK(osmos_batch(e, sd.data(), ids.data(), kA, err));
-      std::vector<int32_t> long_step(OSMOS_MAX_BLOCK + 1, wrong[0]);
+      std::vector<int32_t> long_step(Q4X_MAX_BACK + 1, wrong[0]);
       long_step[0] = ids[kA];
-      CHECK(osmos_batch(e, sd.data(), long_step.data(), OSMOS_MAX_BLOCK + 1, err) && oseq_reach(d) == OSMOS_MAX_BLOCK);
-      CHECK(oseq_rollback(d, OSMOS_MAX_BLOCK) && oseq_position(d) == (int32_t) kA + 1);
+      CHECK(osmos_batch(e, sd.data(), long_step.data(), Q4X_MAX_BACK + 1, err) && oseq_reach(d) == Q4X_MAX_BACK);
+      CHECK(oseq_rollback(d, Q4X_MAX_BACK) && oseq_position(d) == (int32_t) kA + 1);
       CHECK(osmos_batch(e, sd.data(), &ids[kA + 1], 3, err) &&
             rows(e, 0, 3, V) == std::vector<float>(want16.begin() + (size_t) V, want16.end()));
       oseq_destroy(d);
     }
     // past the reach: refused, nothing moved. the reach: the states kept behind - a rollback of r leaves r fewer, a
-    // step of n n more, to OSMOS_MAX_BLOCK (here 8, then 3 / 7 / 3 / 8 / 5 / 6 / 8 / 5 / 6)
+    // step of n n more, to Q4X_MAX_BACK (here 8, then 3 / 7 / 3 / 8 / 5 / 6 / 8 / 5 / 6)
     const uint32_t reach = oseq_reach(r);
     CHECK(reach == 6 && !oseq_rollback(r, reach + 1) && oseq_position(r) == (int32_t) kA + 4);
     oseq_destroy(r), oseq_destroy(ref);

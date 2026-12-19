@@ -93,7 +93,7 @@ int main(int argc, char** argv) {
   const double tp = now(), e1 = epoch(); /* the prompt's end: its time and its energy's window the same (not the step
                                            sweep's) */
   if (getenv("Q4X_STEP_SWEEP")) /* a step's time by its tokens: 1 .. 8, each step rolled back */
-    for (uint32_t n = 1; n <= OSMOS_MAX_BLOCK; n++) {
+    for (uint32_t n = 1; n <= Q4X_MAX_BACK; n++) {
       const int reps = 12;
       const double a = now();
       for (int r = 0; r < reps; r++)
@@ -106,7 +106,8 @@ int main(int argc, char** argv) {
   const float cum_min = getenv("Q4X_BENCH_CUM") ? (float) atof(getenv("Q4X_BENCH_CUM")) : OSMOS_DRAFT_CUM_MIN;
   const uint32_t most = df ? (uint32_t) df->geo.block - 1 : Q4X_MTP_BLOCK;
   const uint32_t block = getenv("Q4X_BENCH_BLOCK") ? (uint32_t) atoi(getenv("Q4X_BENCH_BLOCK")) : most;
-  if (!block || block > OSMOS_MAX_BLOCK) return std::fprintf(stderr, "q4x_bench: Q4X_BENCH_BLOCK 1 .. 8\n"), 2;
+  if (!block || block > Q4X_MAX_BACK)
+    return std::fprintf(stderr, "q4x_bench: Q4X_BENCH_BLOCK 1 .. %u\n", (unsigned) Q4X_MAX_BACK), 2;
   const double t1 = now(), e2 = epoch();
   uint64_t h = FNV_SEED;
   std::vector<int32_t> decoded;  // Q4X_BENCH_IDS: the decoded ids written there (two runs' tokens compared)

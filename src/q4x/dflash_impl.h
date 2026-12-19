@@ -110,13 +110,16 @@ static inline bool df_claim_all(const Gguf *g, Q4xDflash *d, const DfRole *top, 
                 df_claim_one(g, taken, &d->geo, &lay[i], name, err)) != NULL;
     }
   const bool sp = d->geo.confidence;
-  if (ok && !sp && (d->sel_pred->type != QTYPE_Q8_0 || d->sel_succ->type != QTYPE_Q8_0))
-    ok = osmos_fail(err, "%s: not Q8_0 (DFlash2 selector codebooks require Q8_0)",
-                    d->sel_pred->type != QTYPE_Q8_0 ? d->sel_pred->name : d->sel_succ->name);
+  if (ok && !sp &&
+      !((d->sel_pred->type == QTYPE_Q8_0 && d->sel_succ->type == QTYPE_Q8_0) ||
+        (d->sel_pred->type == QTYPE_BF16 && d->sel_succ->type == QTYPE_BF16)))
+    ok = osmos_fail(err, "%s: not matching Q8_0 or BF16 (DFlash2 selector codebooks require matching Q8_0 or BF16)",
+                    (d->sel_pred->type != QTYPE_Q8_0 && d->sel_pred->type != QTYPE_BF16) ? d->sel_pred->name
+                                                                                         : d->sel_succ->name);
   if (ok && sp && d->conf_proj->type != QTYPE_BF16 && d->conf_proj->type != QTYPE_F32)
     ok = osmos_fail(err, "conf_proj.weight: not BF16 or F32 (the confidence head's dots read it by value)");
   if (ok && !d->geo.conv_group && d->geo.n_embd > OPS_RMS_ADD_MAX_DIM)
-    ok = osmos_fail(err, "embedding_length: past the 6,144 a drafter's fused norms take");
+    ok = osmos_fail(err, "embedding_length: past OPS_RMS_ADD_MAX_DIM");
   ok = ok && gguf_check_unclaimed(g, taken, NULL, NULL, "a tensor no role of the drafter takes", err);
   free(taken);
   return ok;

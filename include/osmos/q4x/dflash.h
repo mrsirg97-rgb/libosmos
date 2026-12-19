@@ -13,7 +13,7 @@
 #define Q4X_DFLASH_MAX_LAYERS 8    /* its layers at most */
 #define Q4X_DFLASH_HEAD_DIM 128    /* its attention's head dim: the kernel's */
 #define Q4X_DFLASH_CONV 2          /* its dynamic convolutions' taps: the kernel's (the token and the one before) */
-#define Q4X_DFLASH_BLOCK_MAX 8     /* a block's tokens at most: the anchor and its drafts */
+#define Q4X_DFLASH_BLOCK_MAX 16    /* a block's tokens at most: the anchor and its drafts */
 #define Q4X_DFLASH_TOPK_MAX 16     /* the selector's candidates a position at most */
 #define Q4X_DFLASH_WINDOW_MAX 8192 /* its sliding window at most: a sequence's context ring */
 

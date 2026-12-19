@@ -241,7 +241,7 @@ int main(int argc, char **argv)
   if (g && !api.d)
     snprintf(err, sizeof err,
              "the model: no chat dialect for its architecture %.64s "
-             "(deepseek41, qwen4exp, lfm3, minicpm5_moe, inkling2, inkling2_loop, hy_v4_flash, mistral5)",
+             "(deepseek41, qwen4exp, lfm3, minicpm5_moe, inkling2, inkling2_loop, hy_v4_flash, mistral5, muse-glimmer)",
              arch ? arch : "(none)");
   gguf_destroy(g);
   if (!api.tok)

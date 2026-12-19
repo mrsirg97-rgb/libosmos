@@ -815,17 +815,137 @@ __global__ __launch_bounds__(kThreads) void qkv_rope_tile_kernel(const float* __
   }
 }
 
+// ---- Muse-Glimmer-1.5 separate Q/K/V + adjacent-pair 2-D RoPE (W first half, H second half, 1-indexed) ----
+
+__global__ __launch_bounds__(kThreads) void qkv_rope_muse_tile_kernel(
+    const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
+    const float* __restrict__ qb, const float* __restrict__ kb, const float* __restrict__ vb, uint32_t n,
+    uint32_t n_pad, uint32_t heads, uint32_t hd, const int32_t* __restrict__ rpos_w, const int32_t* __restrict__ rpos_h,
+    const float* __restrict__ cos_t, const float* __restrict__ sin_t, _Float16* __restrict__ q16,
+    _Float16* __restrict__ k16, _Float16* __restrict__ vt16, int32_t* overflow) {
+  __shared__ __attribute__((aligned(16))) _Float16 s_qh[kTile][VIT_HEAD_MAX];
+  __shared__ __attribute__((aligned(16))) _Float16 s_ql[kTile][VIT_HEAD_MAX];
+  __shared__ __attribute__((aligned(16))) _Float16 s_kh[kTile][VIT_HEAD_MAX];
+  __shared__ __attribute__((aligned(16))) _Float16 s_kl[kTile][VIT_HEAD_MAX];
+  __shared__ __attribute__((aligned(16))) _Float16 s_v[kTile][kQrVStride];
+
+  const uint32_t h = blockIdx.x, rt = blockIdx.y;
+  const uint32_t hdp = whole(hd, kTile), DT = hdp / kTile, RT = n_pad / kTile;
+  const uint32_t r = threadIdx.x / 16, lane = threadIdx.x % 16;
+  const uint32_t t = rt * kTile + r;
+  const uint32_t dim = heads * hd, half = hd / 2, quarter = hd / 4;
+
+  bool bad = false;
+  if (t < n) {
+    const uint32_t pw = (uint32_t) rpos_w[t], ph = (uint32_t) rpos_h[t];
+    const uint32_t hbase = h * hd;
+    const float* qr = q + (uint64_t) t * dim + hbase;
+    const float* kr = k + (uint64_t) t * dim + hbase;
+    const float* vr = v + (uint64_t) t * dim + hbase;
+    for (uint32_t p = lane; p < half; p += 16) {
+      const uint32_t d0 = 2 * p, d1 = d0 + 1;
+      const uint32_t pos = p < quarter ? pw : ph;
+      const uint32_t f = p < quarter ? p : p - quarter;
+      const float c = cos_t[(uint64_t) pos * quarter + f];
+      const float s = sin_t[(uint64_t) pos * quarter + f];
+      const float q0 = qb ? (qr[d0] + qb[hbase + d0]) : qr[d0];
+      const float q1 = qb ? (qr[d1] + qb[hbase + d1]) : qr[d1];
+      const float k0 = kb ? (kr[d0] + kb[hbase + d0]) : kr[d0];
+      const float k1 = kb ? (kr[d1] + kb[hbase + d1]) : kr[d1];
+      const float v0 = vb ? (vr[d0] + vb[hbase + d0]) : vr[d0];
+      const float v1 = vb ? (vr[d1] + vb[hbase + d1]) : vr[d1];
+      const float qa = q0 * c + (-q1) * s, qb_ = q1 * c + q0 * s;
+      const float ka = k0 * c + (-k1) * s, kb_ = k1 * c + k0 * s;
+      bad |= !(fabsf(qa) <= mm::kF16Max && fabsf(qb_) <= mm::kF16Max && fabsf(ka) <= mm::kF16Max &&
+               fabsf(kb_) <= mm::kF16Max && fabsf(v0) <= mm::kF16Max && fabsf(v1) <= mm::kF16Max);
+      const _Float16 qah = (_Float16) qa, qbh = (_Float16) qb_;
+      const _Float16 kah = (_Float16) ka, kbh = (_Float16) kb_;
+      s_qh[r][d0] = qah, s_ql[r][d0] = (_Float16) (qa - (float) qah);
+      s_qh[r][d1] = qbh, s_ql[r][d1] = (_Float16) (qb_ - (float) qbh);
+      s_kh[r][d0] = kah, s_kl[r][d0] = (_Float16) (ka - (float) kah);
+      s_kh[r][d1] = kbh, s_kl[r][d1] = (_Float16) (kb_ - (float) kbh);
+      s_v[r][d0] = (_Float16) v0;
+      s_v[r][d1] = (_Float16) v1;
+    }
+    for (uint32_t d = hd + lane; d < hdp; d += 16) {
+      s_qh[r][d] = (_Float16) 0.0f;
+      s_ql[r][d] = (_Float16) 0.0f;
+      s_kh[r][d] = (_Float16) 0.0f;
+      s_kl[r][d] = (_Float16) 0.0f;
+      s_v[r][d] = (_Float16) 0.0f;
+    }
+  } else {
+    for (uint32_t d = lane; d < hdp; d += 16) {
+      s_qh[r][d] = (_Float16) 0.0f;
+      s_ql[r][d] = (_Float16) 0.0f;
+      s_kh[r][d] = (_Float16) 0.0f;
+      s_kl[r][d] = (_Float16) 0.0f;
+      s_v[r][d] = (_Float16) 0.0f;
+    }
+  }
+  if (bad) atomicOr(overflow, 1);
+  __syncthreads();
+
+  const uint64_t part = (uint64_t) n_pad * heads * hdp;
+  const uint64_t base0 = tile_at(h, rt, 0, RT, DT);
+  const uint32_t total_u4 = DT * (kFrag / 8);
+  for (uint32_t idx = threadIdx.x; idx < total_u4; idx += kThreads) {
+    const uint32_t dt = idx / (kFrag / 8), in_u4 = idx % (kFrag / 8);
+    const uint32_t rr = in_u4 / 2, dc0 = (in_u4 % 2) * 8;
+    const uint64_t dst = base0 + (uint64_t) dt * kFrag + rr * kTile + dc0;
+    *(uint4*) (q16 + dst) = *(const uint4*) (&s_qh[rr][dt * kTile + dc0]);
+    *(uint4*) (q16 + part + dst) = *(const uint4*) (&s_ql[rr][dt * kTile + dc0]);
+    *(uint4*) (k16 + dst) = *(const uint4*) (&s_kh[rr][dt * kTile + dc0]);
+    *(uint4*) (k16 + part + dst) = *(const uint4*) (&s_kl[rr][dt * kTile + dc0]);
+    __attribute__((aligned(16))) _Float16 v8[8];
+    const uint32_t col = dt * kTile + rr;
+#pragma unroll
+    for (uint32_t e = 0; e < 8; e++) v8[e] = s_v[dc0 + e][col];
+    *(uint4*) (vt16 + dst) = *(const uint4*) v8;
+  }
+}
+
+// ---- Muse-Glimmer-1.5 un-permute + merge x merge channel-outer pixel shuffle -> tiled f16 x16 ----
+
+__global__ void muse_shuffle_kernel(const float* __restrict__ x, const int32_t* __restrict__ inv_perm, uint32_t gh,
+                                    uint32_t gw, uint32_t merge, uint32_t dim, _Float16* __restrict__ x16,
+                                    int32_t* overflow) {
+  const uint32_t c = blockIdx.x * kThreads + threadIdx.x;
+  const uint32_t o = blockIdx.y;
+  if (c >= dim) return;
+  const uint32_t hm = gh / merge, wm = gw / merge, m = hm * wm, m2 = merge * merge, wide = dim * m2;
+  if (o >= m) {
+    for (uint32_t s = 0; s < m2; s++) x16[mm::x16_at(o, c * m2 + s, wide)] = (_Float16) 0.0f;
+    return;
+  }
+  const uint32_t oy = o / wm, ox = o % wm;
+  bool bad = false;
+  for (uint32_t ry = 0; ry < merge; ry++) {
+    for (uint32_t rx = 0; rx < merge; rx++) {
+      const uint32_t s = ry * merge + rx;
+      const uint32_t orig = (oy * merge + ry) * gw + (ox * merge + rx);
+      const uint32_t t = (uint32_t) inv_perm[orig];
+      const float val = x[(uint64_t) t * dim + c];
+      bad |= !(fabsf(val) <= mm::kF16Max);
+      x16[mm::x16_at(o, c * m2 + s, wide)] = (_Float16) val;
+    }
+  }
+  if (bad) atomicOr(overflow, 1);
+}
+
 // ---- the attention: 8 waves (128 queries) a block, 64 keys a chunk (VIT_QUERIES), 30.7 KB LDS (2 WG/CU) ----
 // ks[2] (20.5 KB) overlaps wave-private ps[8][4] (16 KB) beside vs (10.2 KB) -> 30.7 KB total (< 32 KB -> 16 waves/CU),
 // 3 barriers/chunk, zero scratch spills (2-tile QK^T split), 4-way interleaved WMMA chains, bit-exact with 4-wave attn
 
 constexpr int kAttnWaves = 8, kChunkTiles = VIT_QUERIES / kTile;
 
-template <int DT>
+template <int DT, bool Windowed = false>
 __global__ __launch_bounds__(kAttnWaves * 32) void attn_kernel(const _Float16* __restrict__ q16,
                                                                const _Float16* __restrict__ k16,
                                                                const _Float16* __restrict__ vt16, uint32_t n,
                                                                uint32_t n_pad, uint32_t hd, float scale_log2,
+                                                               const int32_t* __restrict__ win_lo,
+                                                               const int32_t* __restrict__ win_hi,
                                                                _Float16* __restrict__ x16, uint32_t xts,
                                                                int32_t* overflow) {
   constexpr uint32_t kChunkHalves = kChunkTiles * DT * kFrag;
@@ -853,6 +973,28 @@ __global__ __launch_bounds__(kAttnWaves * 32) void attn_kernel(const _Float16* _
   }
   osmos_f8 o[DT];
   float m[osmos_slots], l[osmos_slots];
+  int32_t q_lo[osmos_slots], q_hi[osmos_slots];
+  uint32_t c_start = 0, c_end = n_pad;
+  if constexpr (Windowed) {
+    const uint32_t bq0 = blockIdx.x * kAttnWaves * kTile;
+    const uint32_t bq1 = bq0 + kAttnWaves * kTile - 1u;
+    if (bq0 >= n) {
+      c_start = n_pad, c_end = n_pad;
+    } else {
+      const uint32_t last = bq1 < n ? bq1 : n - 1u;
+      c_start = ((uint32_t) win_lo[bq0] / VIT_QUERIES) * VIT_QUERIES;
+      c_end = whole((uint32_t) win_hi[last], VIT_QUERIES);
+      if (c_end > n_pad) c_end = n_pad;
+    }
+    if (active) {
+#pragma unroll
+      for (int s = 0; s < osmos_slots; s++) {
+        const uint32_t row = qt * kTile + osmos_slot_row(s);
+        q_lo[s] = row < n ? win_lo[row] : 0;
+        q_hi[s] = row < n ? win_hi[row] : 0;
+      }
+    }
+  }
 #pragma unroll
   for (int dt = 0; dt < DT; dt++)
 #pragma unroll
@@ -860,7 +1002,7 @@ __global__ __launch_bounds__(kAttnWaves * 32) void attn_kernel(const _Float16* _
 #pragma unroll
   for (int s = 0; s < osmos_slots; s++) m[s] = -INFINITY, l[s] = 0.0f;
 
-  for (uint32_t c0 = 0; c0 < n_pad; c0 += VIT_QUERIES) {
+  for (uint32_t c0 = c_start; c0 < c_end; c0 += VIT_QUERIES) {
     const uint64_t cbase = tile_at(head, c0 / kTile, 0, RT, DT);
     const uint4* kg = (const uint4*) (k16 + cbase);
     const uint4* kl = (const uint4*) (k16 + part + cbase);
@@ -896,8 +1038,16 @@ __global__ __launch_bounds__(kAttnWaves * 32) void attn_kernel(const _Float16* _
         for (int j = 0; j < 8; j++) {
           const uint32_t col = osmos_acc_col(j);
           const uint32_t k0_ = c0 + (kt0 + 0) * kTile + col, k1_ = c0 + (kt0 + 1) * kTile + col;
-          sc[kt0 + 0][j] = k0_ < n ? (hh0[j] + acc0[j]) * scale_log2 : -INFINITY;
-          sc[kt0 + 1][j] = k1_ < n ? (hh1[j] + acc1[j]) * scale_log2 : -INFINITY;
+          if constexpr (Windowed) {
+            const int s = osmos_slot(j);
+            const bool v0 = (int32_t) k0_ >= q_lo[s] && (int32_t) k0_ < q_hi[s];
+            const bool v1 = (int32_t) k1_ >= q_lo[s] && (int32_t) k1_ < q_hi[s];
+            sc[kt0 + 0][j] = v0 ? (hh0[j] + acc0[j]) * scale_log2 : -INFINITY;
+            sc[kt0 + 1][j] = v1 ? (hh1[j] + acc1[j]) * scale_log2 : -INFINITY;
+          } else {
+            sc[kt0 + 0][j] = k0_ < n ? (hh0[j] + acc0[j]) * scale_log2 : -INFINITY;
+            sc[kt0 + 1][j] = k1_ < n ? (hh1[j] + acc1[j]) * scale_log2 : -INFINITY;
+          }
         }
       }
     }
@@ -919,7 +1069,11 @@ __global__ __launch_bounds__(kAttnWaves * 32) void attn_kernel(const _Float16* _
 #pragma unroll
       for (int s = 0; s < osmos_slots; s++) {
         mn[s] = fmaxf(m[s], osmos_row_max(mx[s]));
-        alpha[s] = osmos_exp2f(m[s] - mn[s]);
+        if constexpr (Windowed) {
+          alpha[s] = m[s] > -INFINITY ? osmos_exp2f(m[s] - mn[s]) : 0.0f;
+        } else {
+          alpha[s] = osmos_exp2f(m[s] - mn[s]);
+        }
       }
 #pragma unroll
       for (int j = 0; j < 8; j++) {
@@ -927,7 +1081,8 @@ __global__ __launch_bounds__(kAttnWaves * 32) void attn_kernel(const _Float16* _
         const uint32_t roff = osmos_acc_row(j) * kTile + osmos_acc_col(j);
 #pragma unroll
         for (int kt = 0; kt < kChunkTiles; kt++) {
-          const float p = osmos_exp2f(sc[kt][j] - mn[s]);
+          const float p = Windowed ? (sc[kt][j] > -INFINITY ? osmos_exp2f(sc[kt][j] - mn[s]) : 0.0f)
+                                   : osmos_exp2f(sc[kt][j] - mn[s]);
           sum[s] += p;
           pw[kt * kFrag + roff] = (_Float16) p;
         }
@@ -989,13 +1144,14 @@ __global__ __launch_bounds__(kAttnWaves * 32) void attn_kernel(const _Float16* _
   if (bad) atomicOr(overflow, 1);
 }
 
-template <int DT>
+template <int DT, bool Windowed = false>
 bool attn_launch(const void* q16, const void* k16, const void* vt16, uint32_t n, uint32_t n_pad, uint32_t heads,
-                 uint32_t hd, float scale, void* x16, int32_t* overflow, hipStream_t s) {
+                 uint32_t hd, float scale, const int32_t* win_lo, const int32_t* win_hi, void* x16, int32_t* overflow,
+                 hipStream_t s) {
   const float scale_log2 = scale * (float) M_LOG2E;
   const uint32_t qblocks = (n_pad / kTile + kAttnWaves - 1) / kAttnWaves;
-  attn_kernel<DT><<<dim3(qblocks, heads), kAttnWaves * 32, 0, s>>>(
-      (const _Float16*) q16, (const _Float16*) k16, (const _Float16*) vt16, n, n_pad, hd, scale_log2,
+  attn_kernel<DT, Windowed><<<dim3(qblocks, heads), kAttnWaves * 32, 0, s>>>(
+      (const _Float16*) q16, (const _Float16*) k16, (const _Float16*) vt16, n, n_pad, hd, scale_log2, win_lo, win_hi,
       (_Float16*) x16, heads * hd, overflow);
   return ok();
 }
@@ -1147,9 +1303,50 @@ extern "C" bool vit_attn(const void* q16, const void* k16, const void* vt16, uin
   const hipStream_t s = st(stream);
   switch (whole(head_dim, kTile) / kTile) {
 #define DT_CASE(d) \
-  case d: return attn_launch<d>(q16, k16, vt16, n, n_pad, heads, head_dim, scale, x16, overflow, s);
+  case d: return attn_launch<d, false>(q16, k16, vt16, n, n_pad, heads, head_dim, scale, nullptr, nullptr, x16, overflow, s);
     DT_CASE(1) DT_CASE(2) DT_CASE(3) DT_CASE(4) DT_CASE(5) DT_CASE(6) DT_CASE(7) DT_CASE(8)
 #undef DT_CASE
     default: return false;
   }
+}
+
+extern "C" bool vit_attn_windows(const void* q16, const void* k16, const void* vt16, uint32_t n, uint32_t n_pad,
+                                 uint32_t heads, uint32_t head_dim, float scale, const int32_t* win_lo,
+                                 const int32_t* win_hi, void* x16, int32_t* overflow, void* stream) {
+  if (!q16 || !k16 || !vt16 || !n || n_pad < n || n_pad % VIT_QUERIES || !heads || heads > launches::kMaxGridY ||
+      !head_dim || head_dim > VIT_HEAD_MAX || (heads * head_dim) % kTile || !std::isfinite(scale) || !(scale > 0.0f) ||
+      !win_lo || !win_hi || !x16 || !overflow)
+    return false;
+  const hipStream_t s = st(stream);
+  switch (whole(head_dim, kTile) / kTile) {
+#define DT_CASE(d) \
+  case d: return attn_launch<d, true>(q16, k16, vt16, n, n_pad, heads, head_dim, scale, win_lo, win_hi, x16, overflow, s);
+    DT_CASE(1) DT_CASE(2) DT_CASE(3) DT_CASE(4) DT_CASE(5) DT_CASE(6) DT_CASE(7) DT_CASE(8)
+#undef DT_CASE
+    default: return false;
+  }
+}
+
+extern "C" bool vit_qkv_rope_muse(const float* q, const float* k, const float* v, const float* qb, const float* kb,
+                                  const float* vb, uint32_t n, uint32_t n_pad, uint32_t heads, uint32_t head_dim,
+                                  const int32_t* rpos_w, const int32_t* rpos_h, const float* cos_t, const float* sin_t,
+                                  void* q16, void* k16, void* vt16, int32_t* overflow, void* stream) {
+  if (!q || !k || !v || !n || n_pad < n || n_pad % VIT_QUERIES || n_pad / kTile > launches::kMaxGridY || !heads ||
+      !head_dim || head_dim % 4 || head_dim > VIT_HEAD_MAX || !rpos_w || !rpos_h || !cos_t || !sin_t || !q16 || !k16 ||
+      !vt16 || !overflow)
+    return false;
+  qkv_rope_muse_tile_kernel<<<dim3(heads, n_pad / kTile), kThreads, 0, st(stream)>>>(
+      q, k, v, qb, kb, vb, n, n_pad, heads, head_dim, rpos_w, rpos_h, cos_t, sin_t, (_Float16*) q16, (_Float16*) k16,
+      (_Float16*) vt16, overflow);
+  return ok();
+}
+
+extern "C" bool vit_muse_shuffle(const float* x, const int32_t* inv_perm, uint32_t gh, uint32_t gw, uint32_t merge,
+                                 uint32_t dim, void* x16, int32_t* overflow, void* stream) {
+  if (!x || !inv_perm || !gh || !gw || !merge || gh % merge || gw % merge || !dim || !x16 || !overflow) return false;
+  const uint32_t m = (gh / merge) * (gw / merge), m16 = whole(m, kTile);
+  if ((dim * merge * merge) % kTile || m16 > launches::kMaxGridY) return false;
+  muse_shuffle_kernel<<<dim3((dim + kThreads - 1) / kThreads, m16), kThreads, 0, st(stream)>>>(
+      x, inv_perm, gh, gw, merge, dim, (_Float16*) x16, overflow);
+  return ok();
 }

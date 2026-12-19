@@ -22,7 +22,7 @@ enum Type : uint32_t {
   kIQ2_XS = QTYPE_IQ2_XS, kIQ1_S = QTYPE_IQ1_S, kIQ4_NL = QTYPE_IQ4_NL, kIQ2_S = QTYPE_IQ2_S, kIQ1_M = QTYPE_IQ1_M,
   kBF16 = QTYPE_BF16, kMXFP4 = QTYPE_MXFP4, kMXFP8 = QTYPE_MXFP8, kFP8_128 = QTYPE_FP8_128, kIQ3_XXS = QTYPE_IQ3_XXS,
   kIQ3_S = QTYPE_IQ3_S,
-  kIQ4_XS = QTYPE_IQ4_XS, kQ4_0 = QTYPE_Q4_0, kQ2_0 = QTYPE_Q2_0, kQ2_K = QTYPE_Q2_K, kQ4_K = QTYPE_Q4_K,
+  kIQ4_XS = QTYPE_IQ4_XS, kQ4_0 = QTYPE_Q4_0, kQ4_1 = QTYPE_Q4_1, kQ2_0 = QTYPE_Q2_0, kQ2_K = QTYPE_Q2_K, kQ4_K = QTYPE_Q4_K,
   kQ3_K = QTYPE_Q3_K, kQ5_1 = QTYPE_Q5_1, kNVFP4 = QTYPE_NVFP4, kF8_E4M3 = QTYPE_F8_E4M3,
   kQ5_KR = 0x100 | kQ5_K,  // Q5_K repacked a 16-row tile at a time (below; not a GGUF's: the forward's, at load)
   kBF16R = 0x100 | kBF16,  // BF16 row-rotated (row r left by (r & 15) * 128 vals): mm's, breaks 4/8/16 KB channel camping
@@ -42,7 +42,7 @@ template <Type T> struct Block;
   template <> struct Block<k##name> { static constexpr int values = QTYPE_##name##_VALUES, bytes = QTYPE_##name##_BYTES; };
 QUANT_BLOCK(Q8_0) QUANT_BLOCK(Q5_K) QUANT_BLOCK(Q6_K) QUANT_BLOCK(IQ2_XXS) QUANT_BLOCK(IQ2_XS) QUANT_BLOCK(IQ4_NL)
 QUANT_BLOCK(IQ1_M) QUANT_BLOCK(MXFP4) QUANT_BLOCK(MXFP8) QUANT_BLOCK(FP8_128) QUANT_BLOCK(IQ1_S) QUANT_BLOCK(IQ2_S)
-QUANT_BLOCK(IQ3_XXS) QUANT_BLOCK(IQ4_XS) QUANT_BLOCK(Q4_0) QUANT_BLOCK(Q2_0) QUANT_BLOCK(Q2_K) QUANT_BLOCK(Q3_K)
+QUANT_BLOCK(IQ3_XXS) QUANT_BLOCK(IQ4_XS) QUANT_BLOCK(Q4_0) QUANT_BLOCK(Q4_1) QUANT_BLOCK(Q2_0) QUANT_BLOCK(Q2_K) QUANT_BLOCK(Q3_K)
 QUANT_BLOCK(Q4_K) QUANT_BLOCK(Q5_1) QUANT_BLOCK(NVFP4) QUANT_BLOCK(IQ3_S)
 #undef QUANT_BLOCK
 template <> struct Block<kQ5_KR> { static constexpr int values = kQK, bytes = 180; };  // a row's share of a tile's
@@ -58,7 +58,7 @@ static_assert(Block<kQ8_0>::values == kQ32 && Block<kIQ4_NL>::values == kQ32 && 
                   Block<kQ5_K>::values == kQK && Block<kQ6_K>::values == kQK && Block<kIQ1_M>::values == kQK &&
                   Block<kIQ2_XXS>::values == kQK && Block<kIQ2_XS>::values == kQK && Block<kIQ1_S>::values == kQK &&
                   Block<kIQ2_S>::values == kQK && Block<kIQ3_XXS>::values == kQK && Block<kIQ3_S>::values == kQK &&
-                  Block<kIQ4_XS>::values == kQK && Block<kQ4_0>::values == kQ32 && Block<kQ2_0>::values == kQ64 && Block<kQ2_K>::values == kQK && Block<kQ3_K>::values == kQK &&
+                  Block<kIQ4_XS>::values == kQK && Block<kQ4_0>::values == kQ32 && Block<kQ4_1>::values == kQ32 && Block<kQ2_0>::values == kQ64 && Block<kQ2_K>::values == kQK && Block<kQ3_K>::values == kQK &&
                   Block<kQ4_K>::values == kQK && Block<kQ5_1>::values == kQ32 && Block<kNVFP4>::values == kQ64,
               "the decoders' block lengths");
 
@@ -304,6 +304,19 @@ template <> __device__ inline void decode<kQ4_0>(const uint8_t* b, int k, float*
   for (int j = 0; j < 4; j++) v[j] = mul(d, (float) ((int) ((w0 >> (8 * j)) & 0x0Fu) - 8));
 #pragma unroll
   for (int j = 0; j < 4; j++) v[4 + j] = mul(d, (float) ((int) ((w1 >> (8 * j)) & 0x0Fu) - 8));
+}
+
+// d * q + m: 32 values, f16 d, f16 m, 16 bytes of 4-bit codes (values 0-15 low nibbles, 16-31 high), 20 bytes/block
+template <> __device__ inline void decode<kQ4_1>(const uint8_t* b, int k, float* v) {
+  const float d = f16(ld16(b)), m = f16(ld16(b + 2));
+  const uint64_t q = ld64_u(b + 4 + (k % 2) * kChunk);
+  const uint32_t sh = 4 * (k / 2);
+  const uint32_t w0 = ((uint32_t) q >> sh) & 0x0F0F0F0Fu;
+  const uint32_t w1 = ((uint32_t) (q >> 32) >> sh) & 0x0F0F0F0Fu;
+#pragma unroll
+  for (int j = 0; j < 4; j++) v[j] = __fadd_rn(mul(d, (float) ((w0 >> (8 * j)) & 0x0Fu)), m);
+#pragma unroll
+  for (int j = 0; j < 4; j++) v[4 + j] = __fadd_rn(mul(d, (float) ((w1 >> (8 * j)) & 0x0Fu)), m);
 }
 
 // d * (code - 1): 64 values, an f16 then 2-bit codes, value i bits 2 (i % 4) of byte i / 4

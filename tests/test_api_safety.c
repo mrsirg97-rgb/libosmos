@@ -880,6 +880,41 @@ static void test_0313_prompt_defuse_mark_and_cow(void)
     CHECK(jm && !request_read(jm, dm5, false, false, 1.0, 1.0, 0, NULL, &rm, err));
     json_free(jm);
   }
+  /* 6. muse-glimmer ATEM Harmony dialect request/render/parse validation */
+  {
+    const Dialect *dmg = dialect_of("muse-glimmer", "llama-bpe", NULL);
+    CHECK(dmg != NULL && !strcmp(dmg->arch, "muse-glimmer") && !strcmp(dmg->eos, "<|eot|>") &&
+          dmg->header != NULL && dmg->block_end != NULL && dmg->has_format &&
+          dmg->image_pad && !strcmp(dmg->image_pad, "<|patch|>"));
+    const char *mg_ok =
+        "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"reasoning_effort\":\"medium\","
+        "\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"r\","
+        "\"schema\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"}}}}}}";
+    Json *jm = json_parse(mg_ok, strlen(mg_ok), err);
+    Request rm;
+    CHECK(jm && request_read(jm, dmg, false, false, 1.0, 1.0, 0, NULL, &rm, err));
+    CHECK(!strcmp(rm.level, "medium") && rm.response_format != NULL);
+    JsonBuf prompt = {0};
+    CHECK(dmg->render(dmg, &rm, &prompt, err));
+    CHECK(strstr(prompt.p, "Reasoning strength: 32.") != NULL);
+    CHECK(strstr(prompt.p, "adhere to the following json schema:") != NULL);
+    free(prompt.p);
+    const char *comp = " to=self<|message|>Plan.<|eom|><|start|>assistant to=user<|message|>{\"a\":1}<|eot|>";
+    JsonBuf parsed = {0};
+    CHECK(dmg->parse(dmg, &rm, comp, comp, strlen(comp), &parsed, err));
+    CHECK(strstr(parsed.p, "\"reasoning_content\": \"Plan.\"") != NULL &&
+          strstr(parsed.p, "\"content\": \"{\\\"a\\\":1}\"") != NULL);
+    free(parsed.p), request_free(&rm), json_free(jm);
+
+    const char *mg_bad_eff = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"reasoning_effort\":\"none\"}";
+    jm = json_parse(mg_bad_eff, strlen(mg_bad_eff), err);
+    CHECK(jm && !request_read(jm, dmg, false, false, 1.0, 1.0, 0, NULL, &rm, err));
+    json_free(jm);
+    const char *mg_bad_dis = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"thinking\":{\"type\":\"disabled\"}}";
+    jm = json_parse(mg_bad_dis, strlen(mg_bad_dis), err);
+    CHECK(jm && !request_read(jm, dmg, false, false, 1.0, 1.0, 0, NULL, &rm, err));
+    json_free(jm);
+  }
   CHECK(memcmp(ans.text.p + 1, "<think>", 7) == 0);  /* preserved in text */
   answer_free(&ans);
 

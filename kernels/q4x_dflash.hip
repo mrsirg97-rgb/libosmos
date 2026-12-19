@@ -121,7 +121,7 @@ __global__ __launch_bounds__(kThreads) void conv_lanes_x16_kernel(const float* _
 // Matches q4x_df_conv_lanes + ops_rms_add_rms[_x16] bit-for-bit (0-ULP). When SKIP_ANCHOR is true, row t == 0 of each
 // lane still updates h in place and is omitted from compacted xn / x16 outputs (out_rows = lanes * (block - 1)).
 constexpr uint32_t kConvRmsNarrow = 8;  // dim <= 2048
-constexpr uint32_t kConvRmsWide = 24;   // dim <= OPS_RMS_ADD_MAX_DIM (6144)
+constexpr uint32_t kConvRmsWide = 28;   // dim <= OPS_RMS_ADD_MAX_DIM (7168)
 static_assert(kConvRmsWide * kThreads == OPS_RMS_ADD_MAX_DIM, "conv_add_rms width matches ops_rms_add_rms");
 
 template <bool X16, bool SKIP_ANCHOR, uint32_t REGS>
@@ -671,6 +671,7 @@ __global__ __launch_bounds__(32) void topk_merge_kernel(const TopkRowScratch* sc
 constexpr uint32_t kSelWave = 32;
 constexpr uint32_t kSelStage = 256;  // 8 Q8_0 blocks = 1 KB LDS
 
+template <bool BF16>
 __global__ __launch_bounds__(kSelWave) void select_lanes_kernel(
     const float* __restrict__ val, const int32_t* __restrict__ idx, uint32_t rows, uint32_t k,
     const float* __restrict__ hp, uint32_t rank, const uint8_t* __restrict__ pred, const uint8_t* __restrict__ succ,
@@ -678,7 +679,7 @@ __global__ __launch_bounds__(kSelWave) void select_lanes_kernel(
     int32_t* __restrict__ path) {
   __shared__ float ph[kSelStage];
   const uint32_t ln = blockIdx.x, lane = threadIdx.x;
-  const uint64_t rb = (uint64_t) (rank / Q4X_KV_BLOCK) * Q4X_KV_BLOCK_BYTES;
+  const uint64_t rb = BF16 ? (uint64_t) rank * 2u : (uint64_t) (rank / Q4X_KV_BLOCK) * Q4X_KV_BLOCK_BYTES;
   const uint64_t row_off = (uint64_t) ln * rows;
   const float* lval = val + row_off * k;
   const int32_t* lidx = idx + row_off * k;
@@ -699,18 +700,29 @@ __global__ __launch_bounds__(kSelWave) void select_lanes_kernel(
         const uint32_t nblk = chunk / Q4X_KV_BLOCK;
         for (uint32_t b = 0; b < nblk; b++) {
           const uint32_t off = b * Q4X_KV_BLOCK;
-          const uint8_t* pb = p_row + (uint64_t) ((r0 + off) / Q4X_KV_BLOCK) * Q4X_KV_BLOCK_BYTES;
-          const float ps = __half2float(*(const __half*) pb);
-          ph[off + lane] = (ps * (float) (int8_t) pb[2 + lane]) * hp_j[r0 + off + lane];
+          if constexpr (BF16) {
+            const float pv = __uint_as_float((uint32_t) ((const uint16_t*) p_row)[r0 + off + lane] << 16);
+            ph[off + lane] = pv * hp_j[r0 + off + lane];
+          } else {
+            const uint8_t* pb = p_row + (uint64_t) ((r0 + off) / Q4X_KV_BLOCK) * Q4X_KV_BLOCK_BYTES;
+            const float ps = __half2float(*(const __half*) pb);
+            ph[off + lane] = (ps * (float) (int8_t) pb[2 + lane]) * hp_j[r0 + off + lane];
+          }
         }
         __syncthreads();
         if (cand_ok) {
           for (uint32_t b = 0; b < nblk; b++) {
             const uint32_t off = b * Q4X_KV_BLOCK;
-            const uint8_t* sb = s_row + (uint64_t) ((r0 + off) / Q4X_KV_BLOCK) * Q4X_KV_BLOCK_BYTES;
-            const float ss = __half2float(*(const __half*) sb);
+            if constexpr (BF16) {
+              const uint16_t* sb = (const uint16_t*) s_row + r0 + off;
 #pragma unroll 8
-            for (uint32_t i = 0; i < Q4X_KV_BLOCK; i++) s = s + ph[off + i] * (ss * (float) (int8_t) sb[2 + i]);
+              for (uint32_t i = 0; i < Q4X_KV_BLOCK; i++) s = s + ph[off + i] * __uint_as_float((uint32_t) sb[i] << 16);
+            } else {
+              const uint8_t* sb = s_row + (uint64_t) ((r0 + off) / Q4X_KV_BLOCK) * Q4X_KV_BLOCK_BYTES;
+              const float ss = __half2float(*(const __half*) sb);
+#pragma unroll 8
+              for (uint32_t i = 0; i < Q4X_KV_BLOCK; i++) s = s + ph[off + i] * (ss * (float) (int8_t) sb[2 + i]);
+            }
           }
         }
         __syncthreads();
@@ -1003,9 +1015,30 @@ extern "C" bool q4x_df_select(const float* val, const int32_t* idx, uint32_t row
       rank % Q4X_KV_BLOCK || !vocab || anchor < 0 || (uint32_t) anchor >= vocab || !std::isfinite(post_softcap) ||
       !(post_softcap >= 0.0f))
     return false;
-  select_lanes_kernel<<<1, kSelWave, 0, st(stream)>>>(val, idx, rows, k, hp, rank, (const uint8_t*) pred,
-                                                      (const uint8_t*) succ, vocab, nullptr, anchor, post_softcap,
-                                                      path);
+  select_lanes_kernel<false><<<1, kSelWave, 0, st(stream)>>>(val, idx, rows, k, hp, rank, (const uint8_t*) pred,
+                                                             (const uint8_t*) succ, vocab, nullptr, anchor,
+                                                             post_softcap, path);
+  return ok();
+}
+
+extern "C" bool q4x_df_select_lanes_typed(const float* val, const int32_t* idx, uint32_t lanes, uint32_t rows_per_lane,
+                                          uint32_t k, const float* hp, uint32_t rank, uint32_t cb_type,
+                                          const void* pred, const void* succ, uint32_t vocab, const int32_t* anchors,
+                                          float post_softcap, int32_t* path, void* stream) {
+  if (!val || !idx || !hp || !pred || !succ || !anchors || !path || !lanes || !rows_per_lane || !k ||
+      k > Q4X_DF_TOPK || !rank || rank % Q4X_KV_BLOCK || !vocab || !std::isfinite(post_softcap) ||
+      !(post_softcap >= 0.0f))
+    return false;
+  if (cb_type == QTYPE_Q8_0)
+    select_lanes_kernel<false><<<lanes, kSelWave, 0, st(stream)>>>(val, idx, rows_per_lane, k, hp, rank,
+                                                                   (const uint8_t*) pred, (const uint8_t*) succ, vocab,
+                                                                   anchors, -1, post_softcap, path);
+  else if (cb_type == QTYPE_BF16)
+    select_lanes_kernel<true><<<lanes, kSelWave, 0, st(stream)>>>(val, idx, rows_per_lane, k, hp, rank,
+                                                                  (const uint8_t*) pred, (const uint8_t*) succ, vocab,
+                                                                  anchors, -1, post_softcap, path);
+  else
+    return false;
   return ok();
 }
 
@@ -1013,12 +1046,6 @@ extern "C" bool q4x_df_select_lanes(const float* val, const int32_t* idx, uint32
                                     uint32_t k, const float* hp, uint32_t rank, const void* pred, const void* succ,
                                     uint32_t vocab, const int32_t* anchors, float post_softcap, int32_t* path,
                                     void* stream) {
-  if (!val || !idx || !hp || !pred || !succ || !anchors || !path || !lanes || !rows_per_lane || !k ||
-      k > Q4X_DF_TOPK || !rank || rank % Q4X_KV_BLOCK || !vocab || !std::isfinite(post_softcap) ||
-      !(post_softcap >= 0.0f))
-    return false;
-  select_lanes_kernel<<<lanes, kSelWave, 0, st(stream)>>>(val, idx, rows_per_lane, k, hp, rank, (const uint8_t*) pred,
-                                                          (const uint8_t*) succ, vocab, anchors, -1, post_softcap,
-                                                          path);
-  return ok();
+  return q4x_df_select_lanes_typed(val, idx, lanes, rows_per_lane, k, hp, rank, QTYPE_Q8_0, pred, succ, vocab, anchors,
+                                   post_softcap, path, stream);
 }

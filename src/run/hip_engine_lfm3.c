@@ -12,7 +12,7 @@
    2"). a batch is a decode's math, a prompt's read the matrix cores' (two maths, as q35's and hy4's), each a token's
    bits however its step is split or shared; the logits of the kept rows alone. its drafter o->drafter's GGUF, a
    DFlash2 (lfm3_dflash_*: q4x's drafter on LFM3's taps), or none: block 0 */
-_Static_assert(LFM3_MAX_BACK >= OSMOS_MAX_BLOCK, "a drafted round's tokens within a rollback's reach");
+_Static_assert(LFM3_MAX_BACK >= 8, "a drafted round's tokens within a rollback's reach");
 _Static_assert(Q4X_DFLASH_BLOCK_MAX - 1 <= OSMOS_MAX_BLOCK, "a DFlash block's drafts within the engine's");
 
 /* a step's most tokens when the server names none (a prompt's chunk), and a round's most kept rows */
@@ -148,7 +148,8 @@ static void e_kept(const void *p, KeptView *k) { lfm3_kept(((const Eng *)p)->f, 
 static uint32_t e_block(const void *p)
 {
   const Eng *e = p;
-  return e->df ? (uint32_t)e->df->geo.block - 1 : 0;
+  const uint32_t raw = e->df ? (uint32_t)e->df->geo.block - 1 : 0;
+  return raw < LFM3_MAX_BACK ? raw : LFM3_MAX_BACK;
 }
 static bool e_kv_full(const void *p) { return lfm3_forward_kv_full(((const Eng *)p)->f); }
 

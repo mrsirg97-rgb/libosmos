@@ -13,6 +13,7 @@
 #include "attn_core_draft_g16.h"
 #include "attn_core_heads.h"
 #include "attn_core_latent.h"
+#include "attn_core_mg16.h"
 #include "attn_core_mla.h"
 #include "attn_core_q35.h"
 #include "attn_core_kernel.h"
@@ -326,6 +327,25 @@ bool draft_launch(const AttnCore& c, const AttnStep& s, hipStream_t stream) {
                       (int32_t) k.key0, d.heads, d.kv_heads, d.window, d.scaling, s.out, stream, d.causal);
 }
 
+// Muse-Glimmer hybrid GQA-16 HD=128 attention (F16 or Q4_1 rows, SWA ring or paged global, ATTN_GATE_VALUE/HEAD)
+bool is_mg16(const AttnCoreDesc& d) {
+  return !osmos_cuda && d.block == ATTN_BLOCK_HEADS && d.dk == Q4X_QK_HEAD_NARROW && d.dv == Q4X_QK_HEAD_NARROW &&
+         d.kv_heads && !(d.heads % d.kv_heads) && d.heads / d.kv_heads == (uint32_t) attn_mg16::kTile &&
+         d.v_rows == d.k_rows && (d.k_rows == ATTN_ROWS_F16 || d.k_rows == ATTN_ROWS_Q4_1) &&
+         d.gate != ATTN_GATE_NONE && d.term == ATTN_TERM_NONE && d.sink == ATTN_SINK_NONE && !d.apart && !d.ratio;
+}
+
+const char* mg16_bad(const AttnCoreDesc& d) {
+  return d.slots && (!d.window || (uint64_t) d.slots < (uint64_t) d.window + d.max_tokens - 1u)
+             ? "slots: a ring of the window and a step past it"
+         : d.page_size && (!pow2(d.page_size) || d.page_size < attn_mg16::kSmallChunk)
+               ? "page_size: a power of two, at least 128"
+         : d.page_size && d.slots ? "page_size: not with a ring's slots"
+         : d.unit != attn_mg16::kSmallChunk ? "unit: 128"
+         : d.max_keys > OPS_ATTN_MAX_KEYS ? "max_keys: past OPS_ATTN_MAX_KEYS"
+                                          : nullptr;
+}
+
 // a heads block's desc (Qwen's; osmos1.7b's and q35's, apart): its refusal, or nullptr
 const char* heads_bad(const AttnCoreDesc& d) {
   const uint32_t G = d.kv_heads && !(d.heads % d.kv_heads) ? d.heads / d.kv_heads : 0;
@@ -368,6 +388,7 @@ bool is_dec16_step(const AttnCoreDesc& d, const AttnStep& s) {
 // q35_attn_read's a token at a time) - each as its caller had it, its bits
 bool heads_launch(const AttnCore& c, const AttnStep& s, hipStream_t stream) {
   const AttnCoreDesc& d = c.d;
+  if (is_mg16(d)) return !s.keys.lists && !s.keys.sel && attn_mg16::run_many(d, &s, 1, c.part, c.scratch_bytes, stream);
   if (is_dec16_step(d, s)) return attn_dec16::run_many(d, &s, 1, c.part, c.scratch_bytes, stream);
   const AttnKeys& k = s.keys;
   const uint32_t span = d.gate == ATTN_GATE_HEAD ? d.dv : 1, gstride = d.heads * d.dv / span;  // a token's gates
@@ -423,6 +444,8 @@ extern "C" uint64_t attn_core_scratch(const AttnCoreDesc* d) {
     return attn_hy4::scratch_floats(d->heads, d->dv, d->max_keys, d->window) * sizeof(float);
   if (d->block == ATTN_BLOCK_HEADS && is_latent(*d))
     return OPS_ATTN_SCRATCH(d->max_tokens, d->heads, (uint64_t) d->window + d->max_sel) * sizeof(float);
+  if (d->block == ATTN_BLOCK_HEADS && is_mg16(*d))
+    return attn_mg16::scratch_bytes(d->max_tokens, d->heads, d->max_keys, d->window);
   if (d->block == ATTN_BLOCK_HEADS) {  // the prompt's (q4x_attn's) and, apart, the decode's (q35_attn's): one at a time
     const uint64_t p = attn_q4x::scratch_floats(d->heads, d->kv_heads, d->dk, d->max_keys),
                    q = d->apart ? attn_q35::scratch_floats(d->heads, Q35_ATTN_DECODE_MAX) : 0;
@@ -447,7 +470,7 @@ extern "C" AttnCore* attn_core_create(const AttnCoreDesc* d, void* scratch, uint
     return c;
   }
   if (d->block == ATTN_BLOCK_HEADS) {
-    const char* bad = is_mla(*d) ? mla_bad(*d) : is_latent(*d) ? latent_bad(*d) : heads_bad(*d);
+    const char* bad = is_mla(*d) ? mla_bad(*d) : is_latent(*d) ? latent_bad(*d) : is_mg16(*d) ? mg16_bad(*d) : heads_bad(*d);
     if (!bad && !d->max_tokens) bad = "max_tokens: 0";
     if (!bad && !d->max_keys) bad = "max_keys: 0";
     if (!bad && (!scratch || scratch_bytes < attn_core_scratch(d))) bad = "max_keys: past the scratch given";
@@ -581,6 +604,12 @@ extern "C" bool attn_core_run_many(const AttnCore* c, const AttnStep* steps, uin
     if (same_sink) return attn_ds4::run_many(d, steps, n_steps, c->part, c->scratch_bytes, (hipStream_t) stream);
   }
   if (d.block == ATTN_BLOCK_HEADS && !is_mla(d) && !is_latent(d)) {
+    if (is_mg16(d)) {
+      bool all_mg = true;
+      for (uint32_t i = 0; i < n_steps; i++)
+        if (steps[i].keys.lists || steps[i].keys.sel) all_mg = false;
+      if (all_mg) return attn_mg16::run_many(d, steps, n_steps, c->part, c->scratch_bytes, (hipStream_t) stream);
+    }
     if (is_dec16_desc(d)) {
       bool all_dec16 = true;
       for (uint32_t i = 0; i < n_steps; i++)

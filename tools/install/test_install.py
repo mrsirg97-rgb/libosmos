@@ -74,7 +74,7 @@ class Manifest(unittest.TestCase):
                                            "inkling-2-mini", "inkling-2-mini-liberated",
                                            "inkling-2-mini-liberated-s", "minicpm5", "qwen4-35b-a3b-q4",
                                            "qwen4-35b-a3b-fp8", "qwen4-35b-a3b-gsq-iq3xxs", "osmos35b",
-                                           "nemochonk-nano", "nemochonk-flash"})  # 0.6.10: one Qwen context, 512K - no 1M pack
+                                           "nemochonk-nano", "nemochonk-flash", "muse-glimmer-1.5"})  # 0.6.10: one Qwen context, 512K - no 1M pack
         for nid in ("npu-ds", "npu-qwen", "npu-lfm3"):
             self.assertEqual(m["files"][nid]["release"], "v0.21.0", nid)
         o17_settings = {"max_context": 524288, "max_tokens": 4096, "preserve_thinking": True, "temperature": 0.1,
@@ -124,7 +124,8 @@ class Manifest(unittest.TestCase):
                    "qwen4-35b-a3b-gsq-iq3xxs": (1.0, 0.95, 20),  # (ISTA-DASLab's GSQ-RCO: Qwen4's card's sampling)
                    "osmos35b": (1.0, 0.95, 20),  # (0.29.2: Q2_0-QAT-Q8_0 post-trained Qwen4-35B-A3B, Qwen4's sampling)
                    "nemochonk-nano": (1.0, 1.0, None),  # (0.32.0: Mistral 5 NemoChonk-Nano-95B, T=1.0, top_p=1.0, min_p=0.005)
-                   "nemochonk-flash": (1.0, 1.0, None)}  # (0.32.1: Mistral 5 NemoChonk-Flash-422B, T=1.0, top_p=1.0, min_p=0.005)
+                   "nemochonk-flash": (1.0, 1.0, None),  # (0.32.1: Mistral 5 NemoChonk-Flash-422B, T=1.0, top_p=1.0, min_p=0.005)
+                   "muse-glimmer-1.5": (1.0, 0.95, 64)}  # (0.33.0: Meta Muse-Glimmer-1.5-30B, T=1.0, top_p=0.95, top_k=64)
         for pid, (t, p, k) in release.items():
             st = m["packs"][pid]["settings"]
             self.assertEqual((st.get("temperature"), st.get("top_p"), st.get("top_k")), (t, p, k), pid)
@@ -171,7 +172,8 @@ class Manifest(unittest.TestCase):
                          {"qwen4-35b-a3b-q4": "qwen4-35b-mmproj-bf16", "qwen4-35b-a3b-fp8": "qwen4-35b-mmproj-bf16",
                           "qwen4-35b-a3b-gsq-iq3xxs": "qwen4-35b-mmproj-bf16", "osmos35b": "qwen4-35b-mmproj-bf16",
                           "qwen38-ud-iq3_xxs": "qwen38-mmproj-bf16", "qwen38-ud-q4_k_xl": "qwen38-mmproj-bf16",
-                          "nemochonk-nano": "m5-nano-mmproj-bf16", "nemochonk-flash": "m5-flash-mmproj-bf16"})
+                          "nemochonk-nano": "m5-nano-mmproj-bf16", "nemochonk-flash": "m5-flash-mmproj-bf16",
+                          "muse-glimmer-1.5": "muse-glimmer-1.5-mmproj"})
         gsq = m["packs"]["qwen4-35b-a3b-gsq-iq3xxs"]  # ISTA-DASLab's GSQ-RCO IQ3_XXS: IQ1_M .. IQ3_S experts, the same Engram
         self.assertEqual((gsq["shards"], gsq["gpu_gib"], gsq["engram"], gsq["table"], gsq["drafter"], gsq["drafter_kind"], gsq["overlay"]),
                          (["qwen4-35b-gsq-iq3xxs-1"], 22, "qwen4-35b-engram-bf16", None, [], "inline", None))
@@ -243,6 +245,23 @@ class Manifest(unittest.TestCase):
                          [f"m5-flash-{i}" for i in range(1, 9)] + ["picks-m5-flash"])
         self.assertEqual(osmos_install.needed(m, ["nemochonk-flash"], False, q5k_dense=True, vision=True),
                          [f"m5-flash-{i}" for i in range(1, 9)] + ["picks-m5-flash", "m5-flash-dense-q5k", "m5-flash-mmproj-bf16"])
+        mg = m["packs"]["muse-glimmer-1.5"]  # 0.33.0: Meta Muse-Glimmer-1.5-30B INT4-QAT + DFlash-2 (B=16) & ViT-G/14
+        self.assertEqual((mg["shards"], mg["gpu_gib"], mg["table"], mg["picks"], mg["drafter"], mg["drafter_kind"],
+                          mg["overlay"], mg["mmproj"]),
+                         (["muse-glimmer-1.5-q4k"], 25, None, None, ["muse-glimmer-1.5-dflash2"], "dflash2", None,
+                          "muse-glimmer-1.5-mmproj"))
+        self.assertEqual(mg["settings"], {"max_context": 1048576, "max_tokens": 4096, "temperature": 1.0,
+                                          "top_p": 0.95, "top_k": 64})
+        self.assertEqual((mg["rig"]["efforts"], mg["rig"]["effort"], mg["rig"]["aliases"]),
+                         (["low", "medium", "high", "xhigh"], "high", ["muse", "muse-glimmer", "glimmer"]))
+        self.assertEqual({m["files"][f]["repo"] for f in mg["shards"] + mg["drafter"] + [mg["mmproj"]]},
+                         {"meta-models/Muse-Glimmer-1.5-30B-GGUF"})
+        self.assertEqual({m["files"][f]["revision"] for f in mg["shards"] + mg["drafter"] + [mg["mmproj"]]},
+                         {"916bf4e6737f6e99751310a7d4c569f21da516aa"})
+        self.assertEqual(osmos_install.needed(m, ["muse-glimmer-1.5"], False),
+                         ["muse-glimmer-1.5-q4k", "muse-glimmer-1.5-dflash2"])
+        self.assertEqual(osmos_install.needed(m, ["muse-glimmer-1.5"], False, vision=True),
+                         ["muse-glimmer-1.5-q4k", "muse-glimmer-1.5-dflash2", "muse-glimmer-1.5-mmproj"])
         g1 = m["files"]["qwen4-35b-gsq-iq3xxs-1"]
         self.assertEqual((g1["repo"], g1["revision"], g1["sha256"]), ("ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
                          "5ad37d0645bfce69cab202c1077fad1243e25bed",
@@ -2501,7 +2520,8 @@ class Rig(unittest.TestCase):
                        "inkling-2-mini-liberated-s": "inkling-2-mini-liberated-s",
                        "minicpm5": "minicpm5", "qwen4-35b-a3b-q4": "qwen4-35b-a3b-q4",
                        "qwen4-35b-a3b-fp8": "qwen4-35b-a3b-fp8", "qwen4-35b-a3b-gsq-iq3xxs": "qwen4-35b-a3b-gsq-iq3xxs",
-                       "osmos35b": "osmos35b", "nemochonk-nano": "nemochonk-nano", "nemochonk-flash": "nemochonk-flash"})
+                       "osmos35b": "osmos35b", "nemochonk-nano": "nemochonk-nano", "nemochonk-flash": "nemochonk-flash",
+                       "muse-glimmer-1.5": "muse-glimmer-1.5"})
         aliases = [a for p in self.PACKS.values() for a in p["rig"]["aliases"]]
         self.assertEqual(len(aliases), len(set(aliases)))  # no alias two rows'
 

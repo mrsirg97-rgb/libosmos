@@ -43,8 +43,13 @@ __device__ inline uint64_t osmos_wall_clock() { return wall_clock64(); }
 
 typedef _Float16 osmos_h16 __attribute__((ext_vector_type(16)));
 typedef float osmos_f8 __attribute__((ext_vector_type(8)));
+typedef int osmos_i4 __attribute__((ext_vector_type(4)));
+typedef int osmos_i8 __attribute__((ext_vector_type(8)));
 __device__ inline osmos_f8 osmos_wmma_f16(osmos_h16 a, osmos_h16 b, osmos_f8 c) {
   return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+}
+__device__ inline osmos_i8 osmos_wmma_iu8(osmos_i4 a, osmos_i4 b, osmos_i8 c) {
+  return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(false, a, true, b, c, false);
 }
 
 // a 16 x 16 x 16 f16 tile in the backend's own fragments (mm.h): A's 16 rows at `rows` (row r at rows + r stride, 16
@@ -172,6 +177,22 @@ __device__ inline uint64_t osmos_wall_clock() {  // ns (the host's hipDeviceAttr
 
 typedef _Float16 osmos_h16 __attribute__((ext_vector_type(16)));
 typedef float osmos_f8 __attribute__((ext_vector_type(8)));
+typedef int osmos_i4 __attribute__((ext_vector_type(4)));
+typedef int osmos_i8 __attribute__((ext_vector_type(8)));
+
+__device__ inline osmos_i8 osmos_wmma_iu8(osmos_i4 a, osmos_i4 b, osmos_i8 c) {
+  const int lane = threadIdx.x & 31, half = lane >> 4;
+  osmos_i8 d = c;
+#pragma unroll
+  for (int j = 0; j < 8; j++) {
+    const int m = 2 * j + half;
+    int acc = d[j];
+#pragma unroll
+    for (int w = 0; w < 4; w++) acc = __dp4a(__shfl_sync(0xFFFFFFFFu, a[w], m), b[w], acc);
+    d[j] = acc;
+  }
+  return d;
+}
 
 // RDNA's tile, lane for lane: lane l's D[j] = C[j] + sum_k A[2j + l/16][k] B[k][l % 16], k ascending, each product
 // fused. A's row m lives in lane m; B's column l % 16 in lane l itself (lanes 16 .. 31 repeat 0 .. 15)

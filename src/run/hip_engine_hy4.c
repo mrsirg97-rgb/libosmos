@@ -8,7 +8,7 @@
 #include "osmos/hy4/forward.h"
 #include "osmos/model/gguf.h"
 
-_Static_assert(HY4_MAX_BACK >= OSMOS_MAX_BLOCK, "a drafted round's tokens within a rollback's reach");
+_Static_assert(HY4_MAX_BACK >= HY4_DFLY_DRAFTS, "a drafted round's tokens within a rollback's reach");
 
 #define HY4_STEP_TOKENS 2048
 #define HY4_LOGIT_ROWS OSMOS_LOGIT_ROWS
