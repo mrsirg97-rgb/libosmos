@@ -14,7 +14,7 @@
 
 _Static_assert(HY4_MAX_BACK >= HY4_DFLY_MAX_DRAFTS, "a drafted round's tokens within a rollback's reach");
 
-#define HY4_STEP_TOKENS 2048
+#define HY4_STEP_TOKENS 4096
 #define HY4_LOGIT_ROWS OSMOS_LOGIT_ROWS
 #define HY4_DRAFT_CUM_MIN 0.45f
 
@@ -131,7 +131,7 @@ static uint64_t hy4_total_need_est(const Hy4Weights *w, const OsmosOptions *o)
   if (o->drafter)
     b += (osmos_file_bytes(o->drafter) * 3ull) / 5ull + (512ull << 20);
   const uint32_t nl = o->lanes ? o->lanes : 1u;
-  b += (uint64_t)nl * (128ull << 20) + (1536ull << 20);
+  b += (uint64_t)nl * (128ull << 20) + (2048ull << 20);
   return b;
 }
 
@@ -188,7 +188,7 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
     return e_destroy(e), NULL;
   e->drafts = hy4_dfly_max_drafts(e->f);
   const Hy4Geometry *g = &m->w->geo;
-  e->round_tokens = osmos_round_tokens_for(hy4_forward_whole(e->f), g->n_experts, g->n_used, HY4_LOGIT_ROWS, 0);
+  e->round_tokens = osmos_round_tokens_for(hy4_forward_whole(e->f), g->n_experts, g->n_used, HY4_LOGIT_ROWS, steps);
   return e;
 }
 

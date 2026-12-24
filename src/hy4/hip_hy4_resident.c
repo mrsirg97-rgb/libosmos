@@ -203,13 +203,14 @@ static void build_ram_batches(Hy4Forward *f, uint32_t ML, uint32_t E)
         ok_layer = false;
         break;
       }
-      spans[ns++] = (Hy4RamBatch){lo, hi};
+      spans[ns++] = (Hy4RamBatch){lo, hi, 1u};
     }
     if (!ok_layer || !ns)
       continue;
     qsort(spans, ns, sizeof *spans, ram_span_cmp);
     uint32_t nb = 0;
     uint64_t cur_lo = spans[0].lo, cur_hi = spans[0].hi;
+    uint32_t cur_n = spans[0].n_exp;
     for (uint32_t i = 1; i < ns; i++)
     {
       const uint64_t next_hi = spans[i].hi > cur_hi ? spans[i].hi : cur_hi;
@@ -217,11 +218,12 @@ static void build_ram_batches(Hy4Forward *f, uint32_t ML, uint32_t E)
       if (next_hi - cur_lo <= cap && gap <= (16ull << 20))
       {
         cur_hi = next_hi;
+        cur_n += spans[i].n_exp;
       }
       else if (spans[i].lo >= cur_hi)
       {
-        layer_b[nb++] = (Hy4RamBatch){cur_lo, cur_hi};
-        cur_lo = spans[i].lo, cur_hi = spans[i].hi;
+        layer_b[nb++] = (Hy4RamBatch){cur_lo, cur_hi, cur_n};
+        cur_lo = spans[i].lo, cur_hi = spans[i].hi, cur_n = spans[i].n_exp;
       }
       else
       {
@@ -231,7 +233,7 @@ static void build_ram_batches(Hy4Forward *f, uint32_t ML, uint32_t E)
     }
     if (!ok_layer)
       continue;
-    layer_b[nb++] = (Hy4RamBatch){cur_lo, cur_hi};
+    layer_b[nb++] = (Hy4RamBatch){cur_lo, cur_hi, cur_n};
 
     /* Verify every RAM expert in layer ml lands in exactly one batch with all 3 parts fully contained */
     for (uint32_t e = 0; e < E && ok_layer; e++)
@@ -265,6 +267,7 @@ static void build_ram_batches(Hy4Forward *f, uint32_t ML, uint32_t E)
     }
     f->ram_batch_off[ml] = all_n;
     f->ram_batch_cnt[ml] = nb;
+    f->ram_vram_cnt[ml] = nv;
     f->ram_has_vram[ml] = nv > 0u;
     memcpy(all_b + all_n, layer_b, (size_t)nb * sizeof *layer_b);
     all_n += nb;
@@ -276,7 +279,7 @@ static void build_ram_batches(Hy4Forward *f, uint32_t ML, uint32_t E)
     return;
   }
   Q4xExpertBounds max_bd;
-  q4x_expert_bounds(f->max_tokens * K, E, &max_bd);
+  q4x_expert_bounds(f->chunk_tokens * K, E, &max_bd);
   const uint32_t ent = max_bd.entries;
   bool sync_ok = ent > 0u &&
                  hipStreamCreateWithFlags((hipStream_t *)&f->copy_st, hipStreamNonBlocking) == hipSuccess &&
@@ -287,11 +290,16 @@ static void build_ram_batches(Hy4Forward *f, uint32_t ML, uint32_t E)
   if (!sync_ok || !hy4_alloc(&f->bufs, &f->stage_ptr_d[0], (uint64_t)ent * sizeof(void *)) ||
       !hy4_alloc(&f->bufs, &f->stage_ptr_d[1], (uint64_t)ent * sizeof(void *)) ||
       !hy4_alloc(&f->bufs, &f->stage_ptr_d[2], (uint64_t)ent * sizeof(void *)) ||
-      !hy4_alloc(&f->bufs, &f->stage_cnt_d, (uint64_t)ent * sizeof(int32_t)))
+      !hy4_alloc(&f->bufs, &f->stage_cnt_d, (uint64_t)ent * sizeof(int32_t)) ||
+      !hy4_alloc(&f->bufs, &f->stage_xg_d, (uint64_t)ent * sizeof(uint32_t)) ||
+      !hy4_alloc(&f->bufs, &f->stage_yg_d, (uint64_t)ent * sizeof(uint32_t)) ||
+      !hy4_alloc(&f->bufs, &f->stage_xd_d, (uint64_t)ent * sizeof(uint32_t)) ||
+      !hy4_alloc(&f->bufs, &f->stage_yd_d, (uint64_t)ent * sizeof(uint32_t)))
   {
     destroy_stage_sync(f);
     free(all_b);
     memset(f->ram_batch_cnt, 0, sizeof f->ram_batch_cnt);
+    memset(f->ram_vram_cnt, 0, sizeof f->ram_vram_cnt);
     return;
   }
   f->ram_batches = all_b;

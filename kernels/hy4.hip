@@ -326,42 +326,58 @@ __global__ __launch_bounds__(kThreads) void scatter_f32_kernel(float* dst, const
   }
 }
 
-// Remap MoE grouped-GEMM pointer & count tables for one Tier-1 RAM -> VRAM bulk-DMA staging batch (0-ULP exact):
-// entries whose gate pointer lies in [b_lo, b_hi) have all 3 part pointers shifted into dst_vram; Tier-0 VRAM entries
-// (outside [ram_lo, ram_hi)) are kept on pass 0 (include_vram); all other entries are masked out with cnt = 0.
+// Compact and remap MoE grouped-GEMM tables for one Tier-1 RAM -> VRAM bulk-DMA staging batch (or Tier-0 VRAM pass):
+// 1 block per tile-run bucket compacts matching live entries into dense [first[r] .. first[r] + live) slots and zeroes
+// [live .. cap[r]) so grouped GEMM launches shrink grid.y from E (512) to min(count[r], batch_n_exp) with zero host sync.
+// Every expert writes to disjoint output slices, so compacted order is strictly 0-ULP identical.
 __global__ __launch_bounds__(kThreads) void moe_stage_remap_kernel(
     const void* const* __restrict__ in0, const void* const* __restrict__ in1, const void* const* __restrict__ in2,
-    const int32_t* __restrict__ in_cnt, uint32_t entries, uint64_t b_lo, uint64_t b_hi, uint64_t dst_vram,
-    bool include_vram, uint64_t ram_lo, uint64_t ram_hi, const void** __restrict__ out0,
-    const void** __restrict__ out1, const void** __restrict__ out2, int32_t* __restrict__ out_cnt) {
-  const uint32_t i = blockIdx.x * kThreads + threadIdx.x;
-  if (i >= entries) return;
-  const int32_t c = in_cnt[i];
-  if (c <= 0) {
-    out_cnt[i] = 0;
-    return;
+    const int32_t* __restrict__ in_cnt, const uint32_t* __restrict__ in_xg, const uint32_t* __restrict__ in_yg,
+    const uint32_t* __restrict__ in_xd, const uint32_t* __restrict__ in_yd, Hy4StageRuns runs, uint64_t b_lo,
+    uint64_t b_hi, uint64_t dst_vram, bool include_vram, uint64_t ram_lo, uint64_t ram_hi,
+    const void** __restrict__ out0, const void** __restrict__ out1, const void** __restrict__ out2,
+    int32_t* __restrict__ out_cnt, uint32_t* __restrict__ out_xg, uint32_t* __restrict__ out_yg,
+    uint32_t* __restrict__ out_xd, uint32_t* __restrict__ out_yd) {
+  const uint32_t r = blockIdx.x;
+  if (r >= runs.n_runs) return;
+  const uint32_t base = runs.first[r], in_n = runs.count[r], lim = runs.cap[r];
+  if (!lim) return;
+  __shared__ uint32_t s_cnt;
+  if (threadIdx.x == 0u) s_cnt = 0u;
+  __syncthreads();
+  for (uint32_t i = threadIdx.x; i < in_n; i += kThreads) {
+    const uint32_t src = base + i;
+    const int32_t c = in_cnt[src];
+    if (c <= 0) continue;
+    const void *vp0 = in0[src], *vp1 = in1[src], *vp2 = in2[src];
+    if (!vp0 || !vp1 || !vp2) continue;
+    const uint64_t p0 = (uint64_t) (uintptr_t) vp0;
+    const bool in_batch = p0 >= b_lo && p0 < b_hi;
+    const bool in_vram = !in_batch && include_vram && (p0 < ram_lo || p0 >= ram_hi);
+    if (!in_batch && !in_vram) continue;
+    const uint32_t d = atomicAdd(&s_cnt, 1u);
+    if (d >= lim) continue;
+    const uint32_t dst = base + d;
+    if (in_batch) {
+      const uint64_t p1 = (uint64_t) (uintptr_t) vp1;
+      const uint64_t p2 = (uint64_t) (uintptr_t) vp2;
+      out0[dst] = (const void*) (uintptr_t) (dst_vram + (p0 - b_lo));
+      out1[dst] = (const void*) (uintptr_t) (dst_vram + (p1 - b_lo));
+      out2[dst] = (const void*) (uintptr_t) (dst_vram + (p2 - b_lo));
+    } else {
+      out0[dst] = vp0;
+      out1[dst] = vp1;
+      out2[dst] = vp2;
+    }
+    out_cnt[dst] = c;
+    out_xg[dst] = in_xg[src];
+    out_yg[dst] = in_yg[src];
+    out_xd[dst] = in_xd[src];
+    out_yd[dst] = in_yd[src];
   }
-  const void *vp0 = in0[i], *vp1 = in1[i], *vp2 = in2[i];
-  if (!vp0 || !vp1 || !vp2) {
-    out_cnt[i] = 0;
-    return;
-  }
-  const uint64_t p0 = (uint64_t) (uintptr_t) vp0;
-  const uint64_t p1 = (uint64_t) (uintptr_t) vp1;
-  const uint64_t p2 = (uint64_t) (uintptr_t) vp2;
-  if (p0 >= b_lo && p0 < b_hi) {
-    out0[i] = (const void*) (uintptr_t) (dst_vram + (p0 - b_lo));
-    out1[i] = (const void*) (uintptr_t) (dst_vram + (p1 - b_lo));
-    out2[i] = (const void*) (uintptr_t) (dst_vram + (p2 - b_lo));
-    out_cnt[i] = c;
-  } else if (include_vram && (p0 < ram_lo || p0 >= ram_hi)) {
-    out0[i] = vp0;
-    out1[i] = vp1;
-    out2[i] = vp2;
-    out_cnt[i] = c;
-  } else {
-    out_cnt[i] = 0;
-  }
+  __syncthreads();
+  const uint32_t live = s_cnt < lim ? s_cnt : lim;
+  for (uint32_t i = live + threadIdx.x; i < lim; i += kThreads) out_cnt[base + i] = 0;
 }
 
 // a row a block: the fp8 round trip (its amax a fixed tree), then its head's RMSNorm
@@ -2586,16 +2602,19 @@ extern "C" bool hy4_dfly_cat_rms(const float* a, uint32_t a_stride, const float*
 }
 
 extern "C" bool hy4_moe_stage_remap(const void* const* in0, const void* const* in1, const void* const* in2,
-                                    const int32_t* in_cnt, uint32_t entries, uint64_t b_lo, uint64_t b_hi,
-                                    void* dst_vram, bool include_vram, uint64_t ram_lo, uint64_t ram_hi,
-                                    const void** out0, const void** out1, const void** out2, int32_t* out_cnt,
-                                    void* stream) {
+                                    const int32_t* in_cnt, const uint32_t* in_xg, const uint32_t* in_yg,
+                                    const uint32_t* in_xd, const uint32_t* in_yd, const Hy4StageRuns* runs,
+                                    uint64_t b_lo, uint64_t b_hi, void* dst_vram, bool include_vram, uint64_t ram_lo,
+                                    uint64_t ram_hi, const void** out0, const void** out1, const void** out2,
+                                    int32_t* out_cnt, uint32_t* out_xg, uint32_t* out_yg, uint32_t* out_xd,
+                                    uint32_t* out_yd, void* stream) {
   const bool vram_only = (b_lo == 0 && b_hi == 0 && include_vram);
-  if (!in0 || !in1 || !in2 || !in_cnt || !entries || (!vram_only && (b_lo >= b_hi || !dst_vram)) || !out0 || !out1 ||
-      !out2 || !out_cnt || !launches::grid_ok(entries))
+  if (!in0 || !in1 || !in2 || !in_cnt || !in_xg || !in_yg || !in_xd || !in_yd || !runs || !runs->n_runs ||
+      runs->n_runs > 4u || (!vram_only && (b_lo >= b_hi || !dst_vram)) || !out0 || !out1 || !out2 || !out_cnt ||
+      !out_xg || !out_yg || !out_xd || !out_yd)
     return false;
-  moe_stage_remap_kernel<<<(entries + kThreads - 1u) / kThreads, kThreads, 0, st(stream)>>>(
-      in0, in1, in2, in_cnt, entries, b_lo, b_hi, (uint64_t) (uintptr_t) dst_vram, include_vram, ram_lo, ram_hi, out0,
-      out1, out2, out_cnt);
+  moe_stage_remap_kernel<<<runs->n_runs, kThreads, 0, st(stream)>>>(
+      in0, in1, in2, in_cnt, in_xg, in_yg, in_xd, in_yd, *runs, b_lo, b_hi, (uint64_t) (uintptr_t) dst_vram,
+      include_vram, ram_lo, ram_hi, out0, out1, out2, out_cnt, out_xg, out_yg, out_xd, out_yd);
   return ok();
 }

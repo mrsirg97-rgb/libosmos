@@ -82,8 +82,90 @@ static bool seen_experts(Hy4Forward *f, int l, uint32_t nk, const float *wsel, c
                        hy4_seen(f, "exp_h", l, f->eg_h, (uint64_t)nk * ffe, false));
 }
 
-static bool routed(Hy4Forward *f, int l, uint32_t n, bool read, bool pre_staged, const float *logit, const float *rin,
-                   const int32_t **sidx_out)
+static bool moe_can_prestage(const Hy4Forward *f, uint32_t n, int l)
+{
+  const Hy4Geometry *g = &f->w->geo;
+  if (l < g->n_dense || l < f->layer_lo || l >= f->layer_hi)
+    return false;
+  const Hy4Layer *L = &f->w->layer[l];
+  const uint32_t E = (uint32_t)g->n_experts, K = (uint32_t)g->n_used;
+  const uint32_t lat = (uint32_t)g->latent, ffe = (uint32_t)g->ff_exp;
+  const uint32_t ml = moe_local_slot(f, l);
+  if (!f->whole || f->w4a4_experts || f->probe || n > f->x16_tokens ||
+      L->exp_gate->type != L->exp_up->type || !mm_group_swiglu_ok(L->exp_gate->type, ffe, lat) ||
+      (uint64_t)n * K < E || !f->copy_st || !f->ram_batches || f->ram_batch_cnt[ml] == 0u)
+    return false;
+  Q4xExpertBounds bd;
+  q4x_expert_bounds(n * K, E, &bd);
+  return bd.entries <= f->stage_entries;
+}
+
+static int moe_next_prestage_layer(const Hy4Forward *f, uint32_t n, int from_layer)
+{
+  for (int nl = from_layer; nl < f->layer_hi; nl++)
+    if (moe_can_prestage(f, n, nl))
+      return nl;
+  return -1;
+}
+
+static void stage_runs_init(Hy4StageRuns *sr, const Q4xExpertBounds *bd, uint32_t batch_exp)
+{
+  _Static_assert(Q4X_TILE_RUNS == 4, "Hy4StageRuns holds Q4X_TILE_RUNS buckets");
+  sr->n_runs = Q4X_TILE_RUNS;
+  for (uint32_t r = 0; r < Q4X_TILE_RUNS; r++)
+  {
+    sr->first[r] = bd->first[r];
+    sr->count[r] = bd->count[r];
+    /* Runs 0..Q4X_TILE_RUNS-2 hold at most 1 remainder entry per expert; the last run splits hot experts into
+       multiple 128-token chunks, so keep bd->count[r] there to never drop split entries. */
+    sr->cap[r] = (r + 1u < Q4X_TILE_RUNS && batch_exp < bd->count[r]) ? batch_exp : bd->count[r];
+  }
+}
+
+void hy4_moe_abort_stage(Hy4Forward *f)
+{
+  if (!f)
+    return;
+  if (f->copy_st)
+    (void)gpu_stream_drain(f->copy_st);
+  f->staged_layer = -1;
+  f->staged_slot0 = 0;
+}
+
+bool hy4_moe_prime_step(Hy4Forward *f, uint32_t n, bool read)
+{
+  f->staged_layer = -1;
+  f->staged_slot0 = 0;
+  if (!read || !f->stage_disjoint || !f->copy_st)
+    return true;
+  const int l0 = moe_next_prestage_layer(f, n, f->layer_lo);
+  if (l0 < 0)
+    return true;
+  const uint32_t ml = moe_local_slot(f, l0);
+  const uint32_t nb = f->ram_batch_cnt[ml];
+  const Hy4RamBatch *bs = f->ram_batches + f->ram_batch_off[ml];
+  const uint32_t prime = nb < 2u ? nb : 2u;
+  if (hipEventRecord((hipEvent_t)f->stage_start_ev, (hipStream_t)f->st) != hipSuccess ||
+      hipStreamWaitEvent((hipStream_t)f->copy_st, (hipEvent_t)f->stage_start_ev, 0) != hipSuccess)
+    return false;
+  for (uint32_t bi = 0; bi < prime; bi++)
+  {
+    if (hipMemcpyAsync(f->moe_stage_vram[bi], (const void *)(uintptr_t)bs[bi].lo,
+                       (size_t)(bs[bi].hi - bs[bi].lo), hipMemcpyHostToDevice, (hipStream_t)f->copy_st) !=
+            hipSuccess ||
+        hipEventRecord((hipEvent_t)f->copy_done_ev[bi], (hipStream_t)f->copy_st) != hipSuccess)
+    {
+      hy4_moe_abort_stage(f);
+      return false;
+    }
+  }
+  f->staged_layer = l0;
+  f->staged_slot0 = 0u;
+  return true;
+}
+
+static bool routed(Hy4Forward *f, int l, uint32_t n, bool read, bool pre_staged, uint32_t base_slot,
+                   const float *logit, const float *rin, const int32_t **sidx_out)
 {
   const Hy4Geometry *g = &f->w->geo;
   const Hy4Layer *L = &f->w->layer[l];
@@ -96,8 +178,8 @@ static bool routed(Hy4Forward *f, int l, uint32_t n, bool read, bool pre_staged,
     const uint32_t chunk = n < W4A4_GROUP_CHUNK ? n : W4A4_GROUP_CHUNK;
     const uint32_t max_ent = w4a4_route_max_entries(nk, E, chunk);
     const void *const *tab = f->exp_tab + (uint64_t)ml * 3 * E;
-    const W4a4Act x_act = {f->w4_x_q, f->w4_x_sx, lat, f->max_tokens};
-    const W4a4Act h_act = {f->w4_q, f->w4_sx, ffe, f->max_tokens * K};
+    const W4a4Act x_act = {f->w4_x_q, f->w4_x_sx, lat, f->chunk_tokens};
+    const W4a4Act h_act = {f->w4_q, f->w4_sx, ffe, f->chunk_tokens * K};
     double t = f->pf.on > 1 ? osmos_now_s() : 0;
     *sidx_out = f->sidx;
     if (!w4a4_route(f->idx, f->wtok, n, K, E, chunk, tab, NULL, f->w4_gidx, f->sidx, f->wsel, NULL, NULL,
@@ -184,36 +266,49 @@ static bool routed(Hy4Forward *f, int l, uint32_t n, bool read, bool pre_staged,
             !hy4_scatter_f32(f->wsel, f->wtok, f->sidx, nk, f->st) ||
             !mm_x16_whole(rin, lat, n, lat, f->x16, f->overflow, f->st) || !hy4_part_done(f, 17, &t))
           return false;
-        /* Run Tier-0 VRAM experts first while copy_st DMAs RAM batches 0..1 into eg_u / eg_h */
-        if (f->ram_has_vram[ml])
+        /* Run compacted Tier-0 VRAM experts first while copy_st DMAs RAM batches into disjoint staging slots */
+        if (f->ram_vram_cnt[ml] > 0u)
         {
-          if (!hy4_moe_stage_remap(et.ptr[0], et.ptr[1], et.ptr[2], et.cnt, bd.entries, 0, 0, NULL, true, f->ram_lo,
-                                   f->ram_hi, f->stage_ptr_d[0], f->stage_ptr_d[1], f->stage_ptr_d[2], f->stage_cnt_d,
-                                   f->st) ||
+          Hy4StageRuns sr;
+          stage_runs_init(&sr, &bd, f->ram_vram_cnt[ml]);
+          if (!hy4_moe_stage_remap(et.ptr[0], et.ptr[1], et.ptr[2], et.cnt, et.xg, et.yg, et.xd, et.yd, &sr, 0, 0, NULL,
+                                   true, f->ram_lo, f->ram_hi, f->stage_ptr_d[0], f->stage_ptr_d[1], f->stage_ptr_d[2],
+                                   f->stage_cnt_d, f->stage_xg_d, f->stage_yg_d, f->stage_xd_d, f->stage_yd_d, f->st) ||
               !mm_group_tile_runs_swiglu(L->exp_gate->type, f->stage_ptr_d[0], f->stage_ptr_d[1], f->stage_cnt_d,
-                                         bd.first, bd.count, Q4X_TILE_RUNS, n, ffe, lat, f->x16, et.xg, et.gidx,
-                                         f->wsel, et.yg, g->clamp[l], f->xe16, f->overflow, f->st) ||
+                                         sr.first, sr.cap, Q4X_TILE_RUNS, n, ffe, lat, f->x16, f->stage_xg_d, et.gidx,
+                                         f->wsel, f->stage_yg_d, g->clamp[l], f->xe16, f->overflow, f->st) ||
               !hy4_part_done(f, 18, &t) ||
-              !mm_group_tile_runs(L->exp_down->type, f->stage_ptr_d[2], f->stage_cnt_d, bd.first, bd.count,
-                                  Q4X_TILE_RUNS, n, lat, ffe, f->xe16, et.xd, f->eg_y, et.yd, f->st) ||
+              !mm_group_tile_runs(L->exp_down->type, f->stage_ptr_d[2], f->stage_cnt_d, sr.first, sr.cap,
+                                  Q4X_TILE_RUNS, n, lat, ffe, f->xe16, f->stage_xd_d, f->eg_y, f->stage_yd_d, f->st) ||
               !hy4_part_done(f, 20, &t))
             return false;
         }
-        /* Consume double-buffered RAM batches, pipelining bi+2 H2D DMA on copy_st under bi+1 compute on f->st */
+        /* When staging slots do not alias attention, prime the next MoE layer's first 1..2 batches on copy_st as soon
+           as this layer's last 1..2 ping-pong slots finish compute — overlapping next layer's entire attention. */
+        const int l_next = f->stage_disjoint ? moe_next_prestage_layer(f, n, l + 1) : -1;
+        const uint32_t next_ml = l_next >= 0 ? moe_local_slot(f, l_next) : 0u;
+        const uint32_t next_nb = l_next >= 0 ? f->ram_batch_cnt[next_ml] : 0u;
+        const Hy4RamBatch *next_bs = l_next >= 0 ? f->ram_batches + f->ram_batch_off[next_ml] : NULL;
+        const uint32_t next_prime = next_nb < 2u ? next_nb : 2u;
+        uint32_t next_kicked = 0u;
+        /* Consume double-buffered RAM batches, pipelining bi+2 (or next layer's batches 0..1) on copy_st */
         for (uint32_t bi = 0; bi < nb; bi++)
         {
-          const uint32_t slot = bi & 1u;
+          const uint32_t slot = (base_slot + bi) & 1u;
+          Hy4StageRuns sr;
+          stage_runs_init(&sr, &bd, bs[bi].n_exp);
           if (hipStreamWaitEvent((hipStream_t)f->st, (hipEvent_t)f->copy_done_ev[slot], 0) != hipSuccess ||
-              !hy4_moe_stage_remap(et.ptr[0], et.ptr[1], et.ptr[2], et.cnt, bd.entries, bs[bi].lo, bs[bi].hi,
-                                   f->moe_stage_vram[slot], false, f->ram_lo, f->ram_hi, f->stage_ptr_d[0],
-                                   f->stage_ptr_d[1], f->stage_ptr_d[2], f->stage_cnt_d, f->st) ||
+              !hy4_moe_stage_remap(et.ptr[0], et.ptr[1], et.ptr[2], et.cnt, et.xg, et.yg, et.xd, et.yd, &sr, bs[bi].lo,
+                                   bs[bi].hi, f->moe_stage_vram[slot], false, f->ram_lo, f->ram_hi, f->stage_ptr_d[0],
+                                   f->stage_ptr_d[1], f->stage_ptr_d[2], f->stage_cnt_d, f->stage_xg_d, f->stage_yg_d,
+                                   f->stage_xd_d, f->stage_yd_d, f->st) ||
               !hy4_part_done(f, 19, &t) ||
               !mm_group_tile_runs_swiglu(L->exp_gate->type, f->stage_ptr_d[0], f->stage_ptr_d[1], f->stage_cnt_d,
-                                         bd.first, bd.count, Q4X_TILE_RUNS, n, ffe, lat, f->x16, et.xg, et.gidx,
-                                         f->wsel, et.yg, g->clamp[l], f->xe16, f->overflow, f->st) ||
+                                         sr.first, sr.cap, Q4X_TILE_RUNS, n, ffe, lat, f->x16, f->stage_xg_d, et.gidx,
+                                         f->wsel, f->stage_yg_d, g->clamp[l], f->xe16, f->overflow, f->st) ||
               !hy4_part_done(f, 18, &t) ||
-              !mm_group_tile_runs(L->exp_down->type, f->stage_ptr_d[2], f->stage_cnt_d, bd.first, bd.count,
-                                  Q4X_TILE_RUNS, n, lat, ffe, f->xe16, et.xd, f->eg_y, et.yd, f->st) ||
+              !mm_group_tile_runs(L->exp_down->type, f->stage_ptr_d[2], f->stage_cnt_d, sr.first, sr.cap,
+                                  Q4X_TILE_RUNS, n, lat, ffe, f->xe16, f->stage_xd_d, f->eg_y, f->stage_yd_d, f->st) ||
               !hy4_part_done(f, 20, &t))
             return false;
           if (bi + 2u < nb)
@@ -225,6 +320,33 @@ static bool routed(Hy4Forward *f, int l, uint32_t n, bool read, bool pre_staged,
                                hipMemcpyHostToDevice, (hipStream_t)f->copy_st) != hipSuccess ||
                 hipEventRecord((hipEvent_t)f->copy_done_ev[slot], (hipStream_t)f->copy_st) != hipSuccess)
               return false;
+          }
+          else if (l_next >= 0 && next_kicked < next_prime)
+          {
+            const Hy4RamBatch nxt = next_bs[next_kicked];
+            if (hipEventRecord((hipEvent_t)f->comp_done_ev[slot], (hipStream_t)f->st) != hipSuccess ||
+                hipStreamWaitEvent((hipStream_t)f->copy_st, (hipEvent_t)f->comp_done_ev[slot], 0) != hipSuccess ||
+                hipMemcpyAsync(f->moe_stage_vram[slot], (const void *)(uintptr_t)nxt.lo, (size_t)(nxt.hi - nxt.lo),
+                               hipMemcpyHostToDevice, (hipStream_t)f->copy_st) != hipSuccess ||
+                hipEventRecord((hipEvent_t)f->copy_done_ev[slot], (hipStream_t)f->copy_st) != hipSuccess)
+              return false;
+            if (next_kicked == 0u)
+            {
+              f->staged_layer = l_next;
+              f->staged_slot0 = slot;
+            }
+            next_kicked++;
+            if (nb == 1u && next_kicked < next_prime)
+            {
+              const uint32_t other = slot ^ 1u;
+              const Hy4RamBatch nxt2 = next_bs[next_kicked];
+              if (hipMemcpyAsync(f->moe_stage_vram[other], (const void *)(uintptr_t)nxt2.lo,
+                                 (size_t)(nxt2.hi - nxt2.lo), hipMemcpyHostToDevice, (hipStream_t)f->copy_st) !=
+                      hipSuccess ||
+                  hipEventRecord((hipEvent_t)f->copy_done_ev[other], (hipStream_t)f->copy_st) != hipSuccess)
+                return false;
+              next_kicked++;
+            }
           }
         }
         return true;
@@ -288,34 +410,34 @@ bool hy4_moe(Hy4Forward *f, uint32_t n, int l, bool read, bool on_xn, const floa
   f->x16 = f->x16_moe;
   const uint32_t ml = moe_local_slot(f, l);
   bool pre_staged = false;
-  if (read && f->whole && !f->w4a4_experts && !f->probe && n <= f->x16_tokens &&
-      L->exp_gate->type == L->exp_up->type && mm_group_swiglu_ok(L->exp_gate->type, ffe, lat) &&
-      (uint64_t)n * K >= E && f->copy_st && f->ram_batches && f->ram_batch_cnt[ml] > 0u)
+  uint32_t base_slot = 0u;
+  if (read && f->staged_layer == l)
   {
-    Q4xExpertBounds bd;
-    q4x_expert_bounds(n * K, E, &bd);
-    if (bd.entries <= f->stage_entries)
+    pre_staged = true;
+    base_slot = f->staged_slot0;
+    f->staged_layer = -1;
+  }
+  else if (read && moe_can_prestage(f, n, l))
+  {
+    /* Fallback when staging wasn't cross-layer primed: kick off first 1..2 RAM->VRAM H2D DMAs now */
+    const uint32_t nb = f->ram_batch_cnt[ml];
+    const Hy4RamBatch *bs = f->ram_batches + f->ram_batch_off[ml];
+    const uint32_t prime = nb < 2u ? nb : 2u;
+    if (hipEventRecord((hipEvent_t)f->stage_start_ev, (hipStream_t)f->st) != hipSuccess ||
+        hipStreamWaitEvent((hipStream_t)f->copy_st, (hipEvent_t)f->stage_start_ev, 0) != hipSuccess)
+      return false;
+    for (uint32_t bi = 0; bi < prime; bi++)
     {
-      /* Kick off first 1..2 RAM->VRAM H2D DMAs on copy_st immediately (overlaps router/shared-in + VRAM experts) */
-      const uint32_t nb = f->ram_batch_cnt[ml];
-      const Hy4RamBatch *bs = f->ram_batches + f->ram_batch_off[ml];
-      const uint32_t prime = nb < 2u ? nb : 2u;
-      if (hipEventRecord((hipEvent_t)f->stage_start_ev, (hipStream_t)f->st) != hipSuccess ||
-          hipStreamWaitEvent((hipStream_t)f->copy_st, (hipEvent_t)f->stage_start_ev, 0) != hipSuccess)
-        return false;
-      for (uint32_t bi = 0; bi < prime; bi++)
+      if (hipMemcpyAsync(f->moe_stage_vram[bi], (const void *)(uintptr_t)bs[bi].lo,
+                         (size_t)(bs[bi].hi - bs[bi].lo), hipMemcpyHostToDevice, (hipStream_t)f->copy_st) !=
+              hipSuccess ||
+          hipEventRecord((hipEvent_t)f->copy_done_ev[bi], (hipStream_t)f->copy_st) != hipSuccess)
       {
-        if (hipMemcpyAsync(f->moe_stage_vram[bi], (const void *)(uintptr_t)bs[bi].lo,
-                           (size_t)(bs[bi].hi - bs[bi].lo), hipMemcpyHostToDevice, (hipStream_t)f->copy_st) !=
-                hipSuccess ||
-            hipEventRecord((hipEvent_t)f->copy_done_ev[bi], (hipStream_t)f->copy_st) != hipSuccess)
-        {
-          (void)gpu_stream_drain(f->copy_st);
-          return false;
-        }
+        hy4_moe_abort_stage(f);
+        return false;
       }
-      pre_staged = true;
     }
+    pre_staged = true;
   }
   const bool joint1 = n == 1 && !read, joint_n = n > 1 && !read;
   const GpuJoint *J = &f->j_ffn[l];
@@ -337,11 +459,11 @@ bool hy4_moe(Hy4Forward *f, uint32_t n, int l, bool read, bool on_xn, const floa
       hy4_seen(f, "rin", l, rin, (uint64_t)n * lat, false) && hy4_part_done(f, 15, &t) &&
       (fused_route || ops_router_scored(logit, hy4_fv(f, L->router_bias), E, K, g->expert_scale, OPS_SCORE_SIGMOID, n,
                                         f->idx, f->wtok, f->st)) &&
-      hy4_part_done(f, 16, &t) && routed(f, l, n, read, pre_staged, logit, rin, &sidx);
+      hy4_part_done(f, 16, &t) && routed(f, l, n, read, pre_staged, base_slot, logit, rin, &sidx);
   if (!routed_ok)
   {
-    if (pre_staged)
-      (void)gpu_stream_drain(f->copy_st);
+    if (pre_staged || f->staged_layer >= 0)
+      hy4_moe_abort_stage(f);
     return false;
   }
   return (t = f->pf.on > 1 ? osmos_now_s() : 0, true) &&

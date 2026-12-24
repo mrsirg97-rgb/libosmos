@@ -194,7 +194,7 @@ bool hy4_dfly_load(Hy4Forward *f, const char *path, bool q8, char err[OSMOS_ERR]
   }
   if (d->max_rows > HY4_DFLY_MAX_ROWS)
     return hy4_dfly_free(f), osmos_fail(err, "DFly2: draft block rows past HY4_DFLY_MAX_ROWS");
-  if (f->max_tokens < d->max_rows)
+  if (f->chunk_tokens < d->max_rows)
     return hy4_dfly_free(f), osmos_fail(err, "DFly2: a forward's step smaller than a draft block");
   const uint64_t top = (uint64_t)(g->ix_topk / g->ix_pool);
   const uint64_t cap64 = top + (d->max_rows + (uint64_t)g->ix_pool - 1) / (uint64_t)g->ix_pool + 1;

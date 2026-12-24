@@ -45,6 +45,8 @@ AttnCoreDesc hy4_mla_desc(const Hy4Forward *f, int l)
   const Hy4Geometry *g = &f->w->geo;
   const bool sw = g->sliding[l];
   const uint32_t lat = (uint32_t)g->kv_lora, rd = (uint32_t)g->rope_dim, qk = (uint32_t)(g->nope_dim + g->rope_dim);
+  const uint32_t cn = f->chunk_tokens ? f->chunk_tokens : f->max_tokens;
+  const uint32_t an = cn < HY4_ATTN_CHUNK ? cn : HY4_ATTN_CHUNK;
   return (AttnCoreDesc){.heads = (uint32_t)g->n_heads[l],
                         .kv_heads = 1,
                         .dk = lat + rd,
@@ -61,7 +63,7 @@ AttnCoreDesc hy4_mla_desc(const Hy4Forward *f, int l)
                         .unit = ATTN_UNIT_MLA,
                         .slots = sw ? f->ring : 0,
                         .apart = true,
-                        .max_tokens = f->max_tokens,
+                        .max_tokens = an,
                         .max_keys = sw ? (uint32_t)g->window : sparse_max_keys(g),
                         .page_size = sw ? 0 : KV_PAGE_TOKENS};
 }
@@ -74,21 +76,24 @@ static bool fail_alloc(Hy4Forward *f, char *err, const char *fallback)
 bool hy4_bufs_make(Hy4Forward *f, uint32_t kv_tokens, char *err)
 {
   const Hy4Geometry *g = &f->w->geo;
-  const uint64_t n = f->max_tokens, lr = f->logit_rows, D = (uint64_t)g->n_embd, hc = (uint64_t)g->hc;
+  const uint64_t max_n = f->max_tokens, n = f->chunk_tokens ? f->chunk_tokens : max_n, lr = f->logit_rows;
+  const uint64_t D = (uint64_t)g->n_embd, hc = (uint64_t)g->hc;
   const uint64_t qk = (uint64_t)(g->nope_dim + g->rope_dim), row = (uint64_t)(g->kv_lora + g->rope_dim);
   const uint64_t K = (uint64_t)g->n_used, E = (uint64_t)g->n_experts;
   const uint64_t L = (uint64_t)g->latent, ffe = (uint64_t)g->ff_exp, sh = ffe * (uint64_t)g->n_shexp;
   const uint64_t ql = (uint64_t)g->q_lora, vd = (uint64_t)g->v_dim, lat = (uint64_t)g->kv_lora;
   const uint64_t eg_cols = (uint64_t)(g->engram_ngram - 1) * (uint64_t)g->engram_heads;
   const uint64_t eg_in = eg_cols * (uint64_t)g->engram_dim;
+  const uint64_t an = n < HY4_ATTN_CHUNK ? n : HY4_ATTN_CHUNK;
   const uint64_t x16_t = (f->x16_tokens + MM_TILE - 1) / MM_TILE * MM_TILE;
-  const uint64_t x16_h = ((n < MM_MAX_TOKENS ? n : MM_MAX_TOKENS) + MM_TILE - 1) / MM_TILE * MM_TILE;
+  const uint64_t x16_at = ((an < f->x16_tokens ? an : f->x16_tokens) + MM_TILE - 1) / MM_TILE * MM_TILE;
+  const uint64_t x16_h = ((an < MM_MAX_TOKENS ? an : MM_MAX_TOKENS) + MM_TILE - 1) / MM_TILE * MM_TILE;
   const uint64_t nk = n * K;
   const uint64_t scap = moe_read_slots(n, (uint32_t)K, (uint32_t)E);
   const uint64_t xe = L > ffe ? L : ffe;
   const uint64_t top = (uint64_t)(g->ix_topk / g->ix_pool);
   const uint64_t scores_b =
-      (n < HY4_SCORE_ROWS ? n : HY4_SCORE_ROWS) * ((uint64_t)f->max_ctx / (uint64_t)g->ix_pool + 1) * F;
+      (an < HY4_SCORE_ROWS ? an : HY4_SCORE_ROWS) * ((uint64_t)f->max_ctx / (uint64_t)g->ix_pool + 1) * F;
 
   const int l_lo = f->layer_hi > f->layer_lo ? f->layer_lo : 0;
   const int l_hi = f->layer_hi > f->layer_lo ? f->layer_hi : g->n_layers;
@@ -126,9 +131,10 @@ bool hy4_bufs_make(Hy4Forward *f, uint32_t kv_tokens, char *err)
   const uint64_t w4_d0 = max_u64(max_u64(D, (uint64_t)g->n_ff), max_u64(ql, max_u64(sh, L)));
   const uint64_t w4_d1 = max_u64(w4_d0, max_u64(h_sw, h_sp) * vd);
   const uint64_t w4_dcols = (w4_d1 + W4A4_GROUP - 1) / W4A4_GROUP * W4A4_GROUP;
+  const uint64_t xn_rows = is_primary && lr > n ? lr : n;
   const GpuWant persist[] = {
       {&f->h, n * hc * D * F},
-      {&f->xn, n * D * F},
+      {&f->xn, xn_rows * D * F},
       {&f->post, n * hc * F},
       {&f->hcs, hy4_hc_scratch((uint32_t)n) * F},
       {&f->logits, is_primary ? lr * (uint64_t)g->n_vocab * F : 0},
@@ -143,8 +149,8 @@ bool hy4_bufs_make(Hy4Forward *f, uint32_t kv_tokens, char *err)
     return fail_alloc(f, err, "GPU memory refused (a step's persistent buffers)");
 
   /* 2. Coherent mapped controls: tok (primary), pos, overflow+fault (zero H2D/D2H SDMA copies per step) */
-  if ((is_primary && !gpu_bufs_mapped_ptr(&f->bufs, f->ledger, &f->pin_tok, &f->tok, n * 4)) ||
-      !gpu_bufs_mapped_ptr(&f->bufs, f->ledger, &f->pin_pos, &f->pos, n * 4) ||
+  if ((is_primary && !gpu_bufs_mapped_ptr(&f->bufs, f->ledger, &f->pin_tok, &f->tok, max_n * 4)) ||
+      !gpu_bufs_mapped_ptr(&f->bufs, f->ledger, &f->pin_pos, &f->pos, max_n * 4) ||
       !gpu_bufs_mapped_ptr(&f->bufs, f->ledger, &f->pin_flags, &f->overflow, 8))
     return fail_alloc(f, err, "mapped host memory refused (step controls)");
   f->pin_flags[0] = 0, f->pin_flags[1] = 0;
@@ -161,9 +167,10 @@ bool hy4_bufs_make(Hy4Forward *f, uint32_t kv_tokens, char *err)
       {(void **)&f->emb, has_engram ? n * eg_in * F : 0},
       {(void **)&f->ekv, has_engram ? n * (hc + 1) * D * F : 0},
   };
+  const uint64_t hx_rows = lr < n ? lr : n;
   const uint64_t lr16 = ((lr < MM_MAX_TOKENS ? lr : MM_MAX_TOKENS) + MM_TILE - 1) / MM_TILE * MM_TILE;
   const GpuArenaSlice ph_head[] = {
-      {(void **)&f->hx, is_last ? lr * hc * D * F : 0},
+      {(void **)&f->hx, is_last ? hx_rows * hc * D * F : 0},
       {(void **)&f->x16_head, is_primary ? lr16 * D * 2 : 0},
   };
   const bool has_dense = l_lo < g->n_dense && l_hi > l_lo;
@@ -180,67 +187,67 @@ bool hy4_bufs_make(Hy4Forward *f, uint32_t kv_tokens, char *err)
       {(void **)&f->w4_h_sx, w4_dense_h ? w4a4_act_sx_bytes((uint32_t)n, (uint32_t)g->n_ff) : 0},
   };
 
-  /* Sliding attention sub-phases: Region0=gt_sw+jo_attn_sw, Region1=max(qa_sw, ao_sw+out_sw+x16_sw3), Region2=max(SW1, SW2) */
-  const uint64_t sw1_b = max_u64(x16_t * max_u64(D, ql), x16_h * h_sw * qk) * 2;
-  const uint64_t sw3_b = max_u64(x16_t * h_sw * vd, x16_h * h_sw * lat) * 2;
+  /* Sliding attention sub-phases (sized for an <= HY4_ATTN_CHUNK): Region0=gt_sw+jo_attn_sw, Region1=max(qa_sw, ao_sw+out_sw+x16_sw3), Region2=max(SW1, SW2) */
+  const uint64_t sw1_b = max_u64(x16_at * max_u64(D, ql), x16_h * h_sw * qk) * 2;
+  const uint64_t sw3_b = max_u64(x16_at * h_sw * vd, x16_h * h_sw * lat) * 2;
   const GpuArenaSlice sw_r0[] = {
-      {(void **)&f->gt_sw, h_sw ? n * h_sw * vd * F : 0},
+      {(void **)&f->gt_sw, h_sw ? an * h_sw * vd * F : 0},
       {(void **)&f->jo_attn_sw, h_sw ? (uint64_t)f->joint_most * F : 0},
   };
-  const GpuArenaSlice sw_r1a[] = {{(void **)&f->qa_sw, h_sw ? n * h_sw * row * F : 0}};
+  const GpuArenaSlice sw_r1a[] = {{(void **)&f->qa_sw, h_sw ? an * h_sw * row * F : 0}};
   const GpuArenaSlice sw_r1b[] = {
-      {(void **)&f->ao_sw, h_sw ? n * h_sw * vd * F : 0},
-      {(void **)&f->out_sw, h_sw ? n * D * F : 0},
+      {(void **)&f->ao_sw, h_sw ? an * h_sw * vd * F : 0},
+      {(void **)&f->out_sw, h_sw ? an * D * F : 0},
       {(void **)&f->x16_sw3, h_sw ? sw3_b : 0},
   };
   const GpuArenaSlice sw_r2a[] = {
-      {(void **)&f->q_sw, h_sw ? n * h_sw * qk * F : 0},
+      {(void **)&f->q_sw, h_sw ? an * h_sw * qk * F : 0},
       {(void **)&f->x16_sw1, h_sw ? sw1_b : 0},
-      {(void **)&f->qr_sw, h_sw ? n * ql * F : 0},
-      {(void **)&f->qres_sw, h_sw ? n * ql * F : 0},
-      {(void **)&f->kva_sw, h_sw ? n * row * F : 0},
+      {(void **)&f->qr_sw, h_sw ? an * ql * F : 0},
+      {(void **)&f->qres_sw, h_sw ? an * ql * F : 0},
+      {(void **)&f->kva_sw, h_sw ? an * row * F : 0},
   };
   const GpuArenaSlice sw_r2b[] = {
-      {(void **)&f->olat_sw, h_sw ? n * h_sw * lat * F : 0},
+      {(void **)&f->olat_sw, h_sw ? an * h_sw * lat * F : 0},
       {(void **)&f->attn_part_sw, f->attn_part_sw_bytes},
   };
   const uint64_t sw_b1 = gpu_arena_bytes(0, sw_r0, 2);
   const uint64_t sw_b2 = max_u64(gpu_arena_bytes(sw_b1, sw_r1a, 1), gpu_arena_bytes(sw_b1, sw_r1b, 3));
   const uint64_t sw_end = max_u64(gpu_arena_bytes(sw_b2, sw_r2a, 5), gpu_arena_bytes(sw_b2, sw_r2b, 2));
 
-  /* Sparse attention sub-phases: Region0=gt_sp+jo_attn_sp, Region1=max(qa_sp+sel+n_sel, ao_sp+out_sp+x16_sp3),
+  /* Sparse attention sub-phases (sized for an <= HY4_ATTN_CHUNK): Region0=gt_sp+jo_attn_sp, Region1=max(qa_sp+sel+n_sel, ao_sp+out_sp+x16_sp3),
      Region2=max(ix* + max(SP1a_tail, scores), olat_sp + attn_part_sp) */
-  const uint64_t sp1_b = max_u64(x16_t * max_u64(D, ql), x16_h * h_sp * qk) * 2;
-  const uint64_t sp3_b = max_u64(x16_t * h_sp * vd, x16_h * h_sp * lat) * 2;
+  const uint64_t sp1_b = max_u64(x16_at * max_u64(D, ql), x16_h * h_sp * qk) * 2;
+  const uint64_t sp3_b = max_u64(x16_at * h_sp * vd, x16_h * h_sp * lat) * 2;
   const GpuArenaSlice sp_r0[] = {
-      {(void **)&f->gt_sp, h_sp ? n * h_sp * vd * F : 0},
+      {(void **)&f->gt_sp, h_sp ? an * h_sp * vd * F : 0},
       {(void **)&f->jo_attn_sp, h_sp ? (uint64_t)f->joint_most * F : 0},
   };
   const GpuArenaSlice sp_r1a[] = {
-      {(void **)&f->qa_sp, h_sp ? n * h_sp * row * F : 0},
-      {(void **)&f->sel, h_sp ? n * top * 4 : 0},
-      {(void **)&f->n_sel, h_sp ? n * 4 : 0},
+      {(void **)&f->qa_sp, h_sp ? an * h_sp * row * F : 0},
+      {(void **)&f->sel, h_sp ? an * top * 4 : 0},
+      {(void **)&f->n_sel, h_sp ? an * 4 : 0},
   };
   const GpuArenaSlice sp_r1b[] = {
-      {(void **)&f->ao_sp, h_sp ? n * h_sp * vd * F : 0},
-      {(void **)&f->out_sp, h_sp ? n * D * F : 0},
+      {(void **)&f->ao_sp, h_sp ? an * h_sp * vd * F : 0},
+      {(void **)&f->out_sp, h_sp ? an * D * F : 0},
       {(void **)&f->x16_sp3, h_sp ? sp3_b : 0},
   };
   const GpuArenaSlice sp_ix[] = {
-      {(void **)&f->ixk, h_sp ? n * (uint64_t)g->ix_dim * F : 0},
-      {(void **)&f->ixq, h_sp ? n * (uint64_t)g->ix_heads * (uint64_t)g->ix_dim * F : 0},
-      {(void **)&f->ixw, h_sp ? n * (uint64_t)g->ix_heads * F : 0},
+      {(void **)&f->ixk, h_sp ? an * (uint64_t)g->ix_dim * F : 0},
+      {(void **)&f->ixq, h_sp ? an * (uint64_t)g->ix_heads * (uint64_t)g->ix_dim * F : 0},
+      {(void **)&f->ixw, h_sp ? an * (uint64_t)g->ix_heads * F : 0},
   };
   const GpuArenaSlice sp_r2a[] = {
-      {(void **)&f->q_sp, h_sp ? n * h_sp * qk * F : 0},
+      {(void **)&f->q_sp, h_sp ? an * h_sp * qk * F : 0},
       {(void **)&f->x16_sp1, h_sp ? sp1_b : 0},
-      {(void **)&f->qr_sp, h_sp ? n * ql * F : 0},
-      {(void **)&f->qres_sp, h_sp ? n * ql * F : 0},
-      {(void **)&f->kva_sp, h_sp ? n * row * F : 0},
+      {(void **)&f->qr_sp, h_sp ? an * ql * F : 0},
+      {(void **)&f->qres_sp, h_sp ? an * ql * F : 0},
+      {(void **)&f->kva_sp, h_sp ? an * row * F : 0},
   };
   const GpuArenaSlice sp_r2sc[] = {{(void **)&f->scores, h_sp ? scores_b : 0}};
   const GpuArenaSlice sp_r2b[] = {
-      {(void **)&f->olat_sp, h_sp ? n * h_sp * lat * F : 0},
+      {(void **)&f->olat_sp, h_sp ? an * h_sp * lat * F : 0},
       {(void **)&f->attn_part_sp, f->attn_part_sp_bytes},
   };
   const uint64_t sp_b1 = gpu_arena_bytes(0, sp_r0, 2);
@@ -250,12 +257,17 @@ bool hy4_bufs_make(Hy4Forward *f, uint32_t kv_tokens, char *err)
   const uint64_t sp_p2_end = gpu_arena_bytes(sp_b2, sp_r2b, 2);
   const uint64_t sp_end = max_u64(sp_p1_end, sp_p2_end);
 
-  /* MoE phase: moe_base + slot0(eg_y/eg_g) + slot1(eg_u) + slot2(eg_h/xg) + max(Read_tail, Decode_tail) */
+  /* MoE phase: on discrete GPUs place eg_u & eg_h past max(engram, head, dense, sw, sp, moe_core) so Tier-1 RAM->VRAM
+     ping-pong staging slots never alias attention and can overlap across the entire attention phase (0 extra bytes on
+     unified APUs). */
   const bool has_moe = l_hi > g->n_dense && l_hi > l_lo;
+  const bool discrete_stage = has_moe && f->ledger && ledger_is_discrete(f->ledger);
   const uint64_t moe_w = max_u64(max_u64(D, sh), L);
   const uint64_t slot0_b = has_moe ? max_u64(nk * L, nk * ffe) * F : 0;
   const uint64_t slot1_b = has_moe ? nk * ffe * F : 0;
   const uint64_t slot2_b = has_moe ? max_u64((nk + MV_MAX_TOKENS) * ffe, (nk + MV_MAX_TOKENS) * L) * F : 0;
+  const uint64_t stage_slot_b =
+      discrete_stage ? max_u64(max_u64(slot1_b, slot2_b), 224ull << 20) : (slot1_b < slot2_b ? slot1_b : slot2_b);
   const GpuArenaSlice moe_base[] = {
       {(void **)&f->sh_ga, has_moe ? n * sh * F : 0},
       {(void **)&f->sh_up, has_moe ? n * sh * F : 0},
@@ -272,8 +284,8 @@ bool hy4_bufs_make(Hy4Forward *f, uint32_t kv_tokens, char *err)
       {(void **)&f->x16_moe, has_moe ? x16_t * moe_w * 2 : 0},
       {(void **)&f->jo_ffn, has_moe ? (uint64_t)f->joint_most * F : 0},
       {(void **)&f->eg_y, slot0_b},
-      {(void **)&f->eg_u, slot1_b},
-      {(void **)&f->eg_h, slot2_b},
+      {(void **)&f->eg_u, discrete_stage ? 0 : slot1_b},
+      {(void **)&f->eg_h, discrete_stage ? 0 : slot2_b},
       {(void **)&f->moe_dev, has_moe ? f->moe_dev_cap : 0},
   };
   const GpuArenaSlice moe_read[] = {
@@ -315,7 +327,12 @@ bool hy4_bufs_make(Hy4Forward *f, uint32_t kv_tokens, char *err)
   peak = max_u64(peak, sw_end);
   peak = max_u64(peak, sp_end);
   peak = max_u64(peak, moe_end);
-  f->scratch_bytes = gpu_arena_align(peak);
+  const uint64_t stage_base = gpu_arena_align(peak);
+  const GpuArenaSlice ph_stage[] = {
+      {(void **)&f->eg_u, discrete_stage ? stage_slot_b : 0},
+      {(void **)&f->eg_h, discrete_stage ? stage_slot_b : 0},
+  };
+  f->scratch_bytes = gpu_arena_align(discrete_stage ? gpu_arena_bytes(stage_base, ph_stage, 2) : peak);
 
   if (!hy4_alloc(&f->bufs, &f->scratch, f->scratch_bytes))
     return fail_alloc(f, err, "GPU memory refused (the phase-aliased scratch arena)");
@@ -343,19 +360,25 @@ bool hy4_bufs_make(Hy4Forward *f, uint32_t kv_tokens, char *err)
   gpu_arena_carve(f->scratch, moe_b1, moe_read, sizeof moe_read / sizeof *moe_read);
   gpu_arena_carve(f->scratch, moe_b1, moe_dec, sizeof moe_dec / sizeof *moe_dec);
   gpu_arena_carve(f->scratch, moe_b1, moe_w4, sizeof moe_w4 / sizeof *moe_w4);
+  if (discrete_stage)
+    gpu_arena_carve(f->scratch, stage_base, ph_stage, 2);
   f->eg_g = f->eg_y; /* disjoint lifetimes: eg_g dies at ops_swiglu before down writes eg_y */
   f->xg = f->eg_h;   /* disjoint lifetimes: xg dies at up before ops_swiglu writes eg_h */
-  /* Tier-1 pinned RAM -> VRAM double-buffered DMA staging slots: reuses idle eg_u & eg_h during fused_gu read */
-  if (has_moe && f->eg_u && f->eg_h && slot1_b && slot2_b)
+  f->staged_layer = -1;
+  f->staged_slot0 = 0;
+  f->stage_disjoint = discrete_stage;
+  /* Tier-1 pinned RAM -> VRAM double-buffered DMA staging slots */
+  if (has_moe && f->eg_u && f->eg_h && stage_slot_b)
   {
     f->moe_stage_vram[0] = (uint8_t *)f->eg_u;
     f->moe_stage_vram[1] = (uint8_t *)f->eg_h;
-    f->moe_stage_vram_cap = slot1_b < slot2_b ? slot1_b : slot2_b;
+    f->moe_stage_vram_cap = stage_slot_b;
   }
   else
   {
     f->moe_stage_vram[0] = f->moe_stage_vram[1] = NULL;
     f->moe_stage_vram_cap = 0;
+    f->stage_disjoint = false;
   }
 
   /* 4. Per-layer MLA attention cores borrowing attn_part_sw / attn_part_sp */
@@ -385,7 +408,7 @@ bool hy4_bufs_make(Hy4Forward *f, uint32_t kv_tokens, char *err)
       f->kv_bytes += cache_slab + groups_slab;
     }
 
-  if (is_primary && !(f->slot = malloc(n * 4)))
+  if (is_primary && !(f->slot = malloc(max_n * 4)))
     return osmos_fail(err, "out of memory (kept slot table)");
   return true;
 }
@@ -396,6 +419,6 @@ bool hy4_stream_bufs_make(Hy4Forward *f, char *err)
   const Hy4Geometry *g = &f->w->geo;
   if (f->whole || !f->n_moe_slots)
     return true;
-  return moe_stage_host_alloc(&f->moe_sc, &f->bufs, f->ledger, f->max_tokens, (uint32_t)g->n_used,
-                              (uint32_t)g->n_experts, f->moe_cap, err);
+  return moe_stage_host_alloc(&f->moe_sc, &f->bufs, f->ledger, f->chunk_tokens ? f->chunk_tokens : f->max_tokens,
+                              (uint32_t)g->n_used, (uint32_t)g->n_experts, f->moe_cap, err);
 }

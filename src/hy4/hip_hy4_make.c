@@ -233,7 +233,8 @@ static bool validate_options(const Hy4Weights *w, const Hy4Options *o, char *err
   if (scap > UINT32_MAX / xe)
     return osmos_fail(err, "hy4: MoE read slots overflow 32-bit element index");
   const uint64_t eg_cols = (uint64_t)(g->engram_ngram - 1) * (uint64_t)g->engram_heads;
-  if (n * eg_cols > UINT32_MAX)
+  const uint64_t eg_layers = g->n_engram > 0 ? (uint64_t)g->n_engram : 1ull;
+  if (eg_layers * n * eg_cols > UINT32_MAX)
     return osmos_fail(err, "hy4: Engram row count overflows uint32");
   if ((uint64_t)g->window + n + HY4_MAX_BACK > UINT32_MAX ||
       n + (uint64_t)g->ix_pool + HY4_MAX_BACK + (uint64_t)g->ix_pool - 1 > UINT32_MAX)
@@ -251,11 +252,15 @@ void hy4_stage_init_fields(Hy4Forward *f, Hy4Forward *root, const Hy4Weights *w,
   f->device_id = device_id, f->layer_lo = layer_lo, f->layer_hi = layer_hi;
   f->is_primary = is_primary, f->is_last = is_last, f->want_dfly = o->dfly != NULL;
   f->max_tokens = o->max_tokens, f->max_ctx = o->max_ctx, f->kv8 = !o->kv_f32;
+  /* On 2-GPU forwards, bound per-chunk GPU scratch to HY4_PIPE_CHUNK_CAP (4096) so 8K+ steps pipeline in 4K VRAM */
+  const uint32_t min_ch = (o->max_tokens + (HY4_PIPE_MAX_CHUNKS / 2u) - 1u) / (HY4_PIPE_MAX_CHUNKS / 2u);
+  const uint32_t ch_cap = HY4_PIPE_CHUNK_CAP > min_ch ? HY4_PIPE_CHUNK_CAP : min_ch;
+  f->chunk_tokens = (o->n_devices == 2u && o->max_tokens > ch_cap) ? ch_cap : o->max_tokens;
   f->lanes = o->lanes;
   f->logit_rows = o->logit_rows && o->logit_rows < o->max_tokens ? o->logit_rows : o->max_tokens;
-  f->x16_tokens = o->max_tokens < MM_X16_ROWS_MAX ? o->max_tokens : MM_X16_ROWS_MAX;
-  f->ring = (uint32_t)g->window + o->max_tokens + HY4_MAX_BACK;
-  f->kring = (o->max_tokens + (uint32_t)g->ix_pool + HY4_MAX_BACK + (uint32_t)g->ix_pool - 1) / (uint32_t)g->ix_pool *
+  f->x16_tokens = f->chunk_tokens < MM_X16_ROWS_MAX ? f->chunk_tokens : MM_X16_ROWS_MAX;
+  f->ring = (uint32_t)g->window + f->chunk_tokens + HY4_MAX_BACK;
+  f->kring = (f->chunk_tokens + (uint32_t)g->ix_pool + HY4_MAX_BACK + (uint32_t)g->ix_pool - 1) / (uint32_t)g->ix_pool *
              (uint32_t)g->ix_pool;
   f->pf.on = osmos_env_int("HY4_PROFILE", 0, 0, 3);
   f->q8 = !o->no_int8;

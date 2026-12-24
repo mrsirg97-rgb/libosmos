@@ -1,5 +1,6 @@
 /* Hy4 multi-GPU bandwidth-weighted pipeline layer split (hy4_impl.h) */
 #include <hip/hip_runtime_api.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -8,6 +9,7 @@
 #include "osmos/gpu/bufs.h"
 #include "osmos/gpu/hy4_ops.h"
 #include "osmos/gpu/mgpu.h"
+#include "osmos/gpu/mm.h"
 #include "osmos/gpu/upload.h"
 #include "osmos/gpu/w4a4.h"
 #include "osmos/model/qtype.h"
@@ -15,6 +17,240 @@
 #include "osmos/run/gpu.h"
 
 #define HY4_DFLY_VRAM_EST (1408ull << 20) /* DFly2/DFly2.1 Q8_0 weights + scratch estimate */
+
+typedef struct Hy4PipeChunk
+{
+  uint32_t off, len, n_seqs;
+  uint32_t kept, kept_slot0;
+  bool dense_kept;
+  uint32_t seq_idx[HY4_MAX_RUNS];
+  uint32_t tok_off[HY4_MAX_RUNS];
+  uint32_t tok_len[HY4_MAX_RUNS];
+  int32_t pos0[HY4_MAX_RUNS];
+  bool is_run_end[HY4_MAX_RUNS];
+} Hy4PipeChunk;
+
+struct Hy4PipeWorker
+{
+  pthread_t thr;
+  pthread_mutex_t mu;
+  pthread_cond_t cv;
+  bool started, stop, active, done, abort, ok;
+  Hy4Forward *root;
+  const Hy4Run *run;
+  uint32_t runs, n_tokens, n_chunks, produced;
+  Hy4PipeChunk ch[HY4_PIPE_MAX_CHUNKS];
+  char err[OSMOS_ERR];
+};
+
+static void hy4_pipe_fill_ctrl(Hy4Forward *st, uint32_t stage_d, const Hy4Run *run, const Hy4PipeChunk *c,
+                               const int32_t *tokens, Hy4Run srun[HY4_MAX_RUNS])
+{
+  if (stage_d == 0u && tokens)
+    memcpy(st->pin_tok, tokens + c->off, (size_t)c->len * 4);
+  for (uint32_t sr = 0; sr < c->n_seqs; sr++)
+  {
+    Hy4Seq *s0 = run[c->seq_idx[sr]].s;
+    Hy4Seq *sd = stage_d ? s0->stage_seq[stage_d] : s0;
+    srun[sr] = (Hy4Run){sd, c->tok_off[sr], c->tok_len[sr]};
+    for (uint32_t t = 0; t < c->tok_len[sr]; t++)
+      st->pin_pos[c->tok_off[sr] + t] = c->pos0[sr] + (int32_t)t;
+  }
+}
+
+static void *hy4_pipe_worker_main(void *arg)
+{
+  struct Hy4PipeWorker *w = (struct Hy4PipeWorker *)arg;
+  Hy4Forward *root = w->root;
+  Hy4Forward *st1 = root->stages[1];
+  const Hy4Geometry *g = &root->w->geo;
+  const uint32_t D = (uint32_t)g->n_embd, hc = (uint32_t)g->hc;
+  Hy4Run srun[HY4_MAX_RUNS];
+
+  for (;;)
+  {
+    pthread_mutex_lock(&w->mu);
+    while (!w->active && !w->stop)
+      pthread_cond_wait(&w->cv, &w->mu);
+    if (w->stop)
+    {
+      pthread_mutex_unlock(&w->mu);
+      return NULL;
+    }
+    const Hy4Run *run = w->run;
+    const uint32_t runs = w->runs;
+    const uint32_t n_tokens = w->n_tokens;
+    const uint32_t n_chunks = w->n_chunks;
+    pthread_mutex_unlock(&w->mu);
+
+    osmos_clear(w->err);
+    bool ok = hipSetDevice(st1->device_id) == hipSuccess;
+    if (!ok)
+      osmos_fail(w->err, "hy4: hipSetDevice(%d) failed", st1->device_id);
+    if (ok && !overflow_settle(&st1->ovf, w->err))
+      ok = false;
+    for (uint32_t r = 0; ok && r < runs; r++)
+    {
+      const Hy4Seq *s0 = run[r].s;
+      Hy4Seq *sd = s0->stage_seq[1];
+      if (sd->kv.d_pages && s0->kv.n_pages > 0 && s0->kv.n_pages != sd->kv_synced)
+      {
+        const uint32_t from = s0->kv.n_pages > sd->kv_synced ? sd->kv_synced : 0u;
+        const uint32_t cnt = s0->kv.n_pages - from;
+        if (hipMemcpyAsync(sd->kv.d_pages + from, s0->kv.h_pages + from, (size_t)cnt * sizeof(int32_t),
+                           hipMemcpyHostToDevice, (hipStream_t)st1->st) != hipSuccess)
+          ok = false;
+        else
+          sd->kv_synced = s0->kv.n_pages;
+      }
+    }
+    if (!ok)
+    {
+      pthread_mutex_lock(&w->mu);
+      w->abort = true;
+      pthread_mutex_unlock(&w->mu);
+    }
+
+    st1->pf.read = true;
+    for (uint32_t c = 0; ok && c < n_chunks; c++)
+    {
+      pthread_mutex_lock(&w->mu);
+      while (w->produced <= c && !w->abort)
+        pthread_cond_wait(&w->cv, &w->mu);
+      const bool aborted = w->abort;
+      pthread_mutex_unlock(&w->mu);
+      if (aborted)
+        break;
+
+      const Hy4PipeChunk *ch = &w->ch[c];
+      const size_t h_bytes = (size_t)ch->len * hc * D * F;
+      hy4_pipe_fill_ctrl(st1, 1u, run, ch, NULL, srun);
+      st1->eg_preloaded = root->eg_stage;
+      st1->eg_stride_n = n_tokens;
+      st1->eg_tok_off = ch->off;
+      ok = hipMemcpyAsync(st1->h, root->h_bounce_h + (uint64_t)ch->off * hc * D, h_bytes, hipMemcpyHostToDevice,
+                          (hipStream_t)st1->st) == hipSuccess &&
+           hy4_moe_prime_step(st1, ch->len, true);
+      bool dot_ready = false;
+      for (int l = st1->layer_lo; ok && l < st1->layer_hi; l++)
+      {
+        const float *next_fn = NULL;
+        uint32_t next_rows = 0;
+        if (l + 1 < st1->layer_hi)
+        {
+          if (!g->engram[l + 1])
+            next_fn = st1->fn_attn[l + 1], next_rows = 2 * hc;
+        }
+        else if (ch->dense_kept && ch->kept)
+          next_fn = st1->fn_out, next_rows = hc;
+        ok = hy4_layer(st1, srun, ch->n_seqs, ch->len, l, true, dot_ready, next_fn, next_rows);
+        dot_ready = next_fn != NULL;
+      }
+      if (ok && ch->kept && !ch->dense_kept)
+        for (uint32_t i = 0; ok && i < ch->len; i++)
+        {
+          const int32_t gsl = root->slot[ch->off + i];
+          if (gsl >= 0)
+            ok = hipMemcpyAsync(st1->hx + (uint64_t)(gsl - (int32_t)ch->kept_slot0) * hc * D,
+                                st1->h + (uint64_t)i * hc * D, (uint64_t)hc * D * F, hipMemcpyDeviceToDevice,
+                                (hipStream_t)st1->st) == hipSuccess;
+        }
+      ok = ok && (!ch->kept || (dot_ready && ch->dense_kept
+                                    ? hy4_hc_pre_from_dot(st1->h, hy4_fv(st1, st1->w->out_hc_scale),
+                                                          hy4_fv(st1, st1->w->out_hc_base), hc, hc, D, g->rms_eps,
+                                                          g->hc_eps, g->hc_magnitude, hy4_fv(st1, st1->w->output_norm),
+                                                          ch->kept, st1->xn, NULL, st1->hcs, st1->st)
+                                    : hy4_hc_pre(ch->dense_kept ? st1->h : st1->hx, st1->fn_out,
+                                                 hy4_fv(st1, st1->w->out_hc_scale), hy4_fv(st1, st1->w->out_hc_base),
+                                                 hc, hc, D, g->rms_eps, g->hc_eps, g->hc_magnitude,
+                                                 hy4_fv(st1, st1->w->output_norm), ch->kept, st1->xn, NULL, st1->hcs,
+                                                 st1->st)));
+      if (ok && st1->dfly)
+      {
+        Hy4DflySnapHidRun hsnaps[HY4_MAX_RUNS];
+        uint32_t nh = 0;
+        for (uint32_t sr = 0; sr < ch->n_seqs; sr++)
+        {
+          if (!ch->is_run_end[sr])
+            continue;
+          const uint32_t r = ch->seq_idx[sr];
+          const uint32_t len = run[r].len, keep = len < HY4_DFLY_KEEP ? len : HY4_DFLY_KEEP;
+          bool any = false;
+          Hy4DflySnapHidRun hr = {.dst = srun[sr].s->dhid, .src = st1->xn, .keep = keep};
+          for (uint32_t i = 0; i < keep; i++)
+          {
+            const int32_t gsl = root->slot[run[r].off + len - keep + i];
+            run[r].s->dhid_ok[i] = gsl >= 0;
+            hr.slots[i] = gsl >= 0 ? (gsl - (int32_t)ch->kept_slot0) : -1;
+            if (gsl >= 0)
+              any = true;
+          }
+          if (any)
+            hsnaps[nh++] = hr;
+        }
+        if (nh)
+          ok = hy4_dfly_snap_hid_runs(hsnaps, nh, D, st1->st);
+      }
+      if (ok && ch->kept)
+        ok = hipMemcpyAsync(root->h_bounce_xn + (uint64_t)ch->kept_slot0 * D, st1->xn, (size_t)ch->kept * D * F,
+                            hipMemcpyDeviceToHost, (hipStream_t)st1->st) == hipSuccess;
+      ok = ok && gpu_stream_wait(st1->wait_ev, st1->st, false);
+      if (!ok || st1->pin_flags[0] || st1->pin_flags[1])
+      {
+        hy4_moe_abort_stage(st1);
+        pthread_mutex_lock(&w->mu);
+        w->abort = true;
+        pthread_mutex_unlock(&w->mu);
+        break;
+      }
+    }
+    st1->eg_preloaded = NULL;
+    st1->eg_stride_n = 0;
+    st1->eg_tok_off = 0;
+
+    pthread_mutex_lock(&w->mu);
+    w->ok = ok;
+    w->active = false;
+    w->done = true;
+    pthread_cond_signal(&w->cv);
+    pthread_mutex_unlock(&w->mu);
+  }
+}
+
+static struct Hy4PipeWorker *hy4_pipe_worker_create(Hy4Forward *root, char err[OSMOS_ERR])
+{
+  struct Hy4PipeWorker *w = calloc(1, sizeof *w);
+  if (!w)
+    return osmos_fail(err, "out of memory (hy4 pipeline worker)"), NULL;
+  w->root = root;
+  if (pthread_mutex_init(&w->mu, NULL) != 0)
+    return free(w), osmos_fail(err, "hy4: pipeline mutex init failed"), NULL;
+  if (pthread_cond_init(&w->cv, NULL) != 0)
+    return pthread_mutex_destroy(&w->mu), free(w), osmos_fail(err, "hy4: pipeline cond init failed"), NULL;
+  if (pthread_create(&w->thr, NULL, hy4_pipe_worker_main, w) != 0)
+    return pthread_cond_destroy(&w->cv), pthread_mutex_destroy(&w->mu), free(w),
+           osmos_fail(err, "hy4: pipeline worker thread creation failed"), NULL;
+  w->started = true;
+  return w;
+}
+
+static void hy4_pipe_worker_destroy(struct Hy4PipeWorker *w)
+{
+  if (!w)
+    return;
+  if (w->started)
+  {
+    pthread_mutex_lock(&w->mu);
+    w->stop = true;
+    w->abort = true;
+    pthread_cond_signal(&w->cv);
+    pthread_mutex_unlock(&w->mu);
+    (void)pthread_join(w->thr, NULL);
+  }
+  pthread_cond_destroy(&w->cv);
+  pthread_mutex_destroy(&w->mu);
+  free(w);
+}
 
 static uint64_t plan_tensor_bytes(const Hy4Forward *f, const GgufTensor *t, bool dq_elig, bool w4_elig)
 {
@@ -134,7 +370,8 @@ bool hy4_mgpu_plan(const Hy4Forward *f, const Hy4Options *o, uint32_t kv_pages, 
   const uint64_t emb_b = f->w->embed ? f->w->embed->bytes : 0;
   const uint64_t out_b = output_bytes_est(f);
   const uint64_t log_b = (uint64_t)f->logit_rows * (uint64_t)g->n_vocab * F;
-  const uint64_t stage_scr = (1280ull << 20) + FIT_HEADROOM;
+  const uint64_t scr_mb = f->chunk_tokens > 2048u ? 1408ull : 1280ull;
+  const uint64_t stage_scr = (scr_mb << 20) + FIT_HEADROOM;
   uint64_t vram[OSMOS_MAX_GPUS], fixed[OSMOS_MAX_GPUS], vram_orig[OSMOS_MAX_GPUS];
   double bw[OSMOS_MAX_GPUS];
   for (uint32_t d = 0; d < ng; d++)
@@ -198,8 +435,10 @@ bool hy4_mgpu_create_stages(Hy4Forward *f, const int *fds, const Hy4Options *o, 
 {
   const Hy4Geometry *g = &f->w->geo;
   const uint64_t bounce_b = (uint64_t)f->max_tokens * (uint64_t)g->hc * (uint64_t)g->n_embd * F;
-  if (!gpu_bufs_host_portable(&f->bufs, f->ledger, &f->h_bounce_h, bounce_b))
-    return gpu_fail_alloc(f->ledger, err, "hy4: pinned host memory refused (multi-GPU bounce buffer)");
+  const uint64_t xn_bounce_b = (uint64_t)f->logit_rows * (uint64_t)g->n_embd * F;
+  if (!gpu_bufs_host_portable(&f->bufs, f->ledger, &f->h_bounce_h, bounce_b) ||
+      !gpu_bufs_host_portable(&f->bufs, f->ledger, &f->h_bounce_xn, xn_bounce_b))
+    return gpu_fail_alloc(f->ledger, err, "hy4: pinned host memory refused (multi-GPU bounce buffers)");
 
   f->stages[0] = f;
   for (uint32_t d = 1; d < f->n_stages; d++)
@@ -223,6 +462,12 @@ bool hy4_mgpu_create_stages(Hy4Forward *f, const int *fds, const Hy4Options *o, 
       return (void)hipSetDevice(f->device_id), false;
   }
   (void)hipSetDevice(f->device_id);
+  if (f->n_stages == 2u)
+  {
+    f->pipe = hy4_pipe_worker_create(f, err);
+    if (!f->pipe)
+      return false;
+  }
   return true;
 }
 
@@ -230,6 +475,8 @@ void hy4_mgpu_destroy_stages(Hy4Forward *f)
 {
   if (!f || f->n_stages <= 1u)
     return;
+  hy4_pipe_worker_destroy(f->pipe);
+  f->pipe = NULL;
   for (uint32_t d = 1; d < f->n_stages; d++)
   {
     Hy4Forward *s = f->stages[d];
@@ -425,6 +672,7 @@ bool hy4_mgpu_step(Hy4Forward *f, const Hy4Run *run, uint32_t runs, uint32_t n, 
       }
     }
     ok = ok && hipMemcpyAsync(cur->h, f->h_bounce_h, h_bytes, hipMemcpyHostToDevice, (hipStream_t)cur->st) == hipSuccess;
+    ok = ok && hy4_moe_prime_step(cur, n, read);
     cur->pf.read = read;
     bool dot_ready = false;
     for (int l = cur->layer_lo; ok && l < cur->layer_hi; l++)
@@ -510,5 +758,207 @@ bool hy4_mgpu_step(Hy4Forward *f, const Hy4Run *run, uint32_t runs, uint32_t n, 
   if (ok && !f->pin_flags[0] && !f->pin_flags[1] && kept)
     ok = hipMemcpyAsync(f->xn, f->h_bounce_h, (size_t)kept * D * F, hipMemcpyHostToDevice, (hipStream_t)f->st) ==
          hipSuccess;
+  return ok;
+}
+
+/* 2-GPU causal micro-batch pipelined prefill: splits read steps into causal chunks <= chunk_tokens while a persistent
+   stage-1 host worker drives GPU 1 concurrently with GPU 0. Engram rows for all layers are preloaded once into pinned
+   eg_stage (read-only during pipeline), and DFly2/DFly2.1 trailing snapshots are protected at chunk cuts. 0-ULP exact. */
+bool hy4_mgpu_step_piped(Hy4Forward *f, const Hy4Run *run, uint32_t runs, uint32_t n, uint32_t kept,
+                         const int32_t *tokens, char err[OSMOS_ERR])
+{
+  const Hy4Geometry *g = &f->w->geo;
+  const uint32_t D = (uint32_t)g->n_embd, hc = (uint32_t)g->hc;
+  struct Hy4PipeWorker *w = f->pipe;
+  Hy4Forward *st1 = f->stages[1];
+
+  const uint32_t cap = f->chunk_tokens;
+  const uint32_t min_k = (n + cap - 1u) / cap;
+  const uint32_t want_k = min_k < 2u ? 2u : min_k;
+  const uint32_t base = ((n / want_k + MM_TILE - 1u) / MM_TILE) * MM_TILE;
+  const uint32_t step = base > cap ? cap : (base ? base : (n < cap ? n : cap));
+
+  Hy4PipeChunk ch[HY4_PIPE_MAX_CHUNKS];
+  uint32_t n_chunks = 0, cur = 0;
+  while (cur < n && n_chunks < HY4_PIPE_MAX_CHUNKS)
+  {
+    const uint32_t rem = n - cur;
+    uint32_t m = rem <= step ? rem : step;
+    if (st1->dfly && cur + m < n)
+    {
+      /* Never leave a run's trailing chunk shorter than min(run[r].len, HY4_DFLY_KEEP) so DFly2 snapshots match 1-GPU */
+      const uint32_t cut = cur + m;
+      for (uint32_t r = 0; r < runs; r++)
+      {
+        const uint32_t r_end = run[r].off + run[r].len;
+        if (run[r].off < cut && cut < r_end)
+        {
+          const uint32_t keep = run[r].len < HY4_DFLY_KEEP ? run[r].len : HY4_DFLY_KEEP;
+          if (r_end - cut < keep)
+          {
+            if (r_end - cur <= cap)
+              m = r_end - cur;
+            else if (r_end - keep > cur)
+              m = (r_end - keep) - cur;
+          }
+          break;
+        }
+      }
+    }
+    Hy4PipeChunk *c = &ch[n_chunks];
+    memset(c, 0, sizeof *c);
+    c->off = cur, c->len = m;
+    for (uint32_t i = 0; i < m; i++)
+    {
+      const int32_t sl = f->slot[cur + i];
+      if (sl >= 0)
+      {
+        if (c->kept == 0u)
+          c->kept_slot0 = (uint32_t)sl;
+        c->kept++;
+      }
+    }
+    c->dense_kept = c->kept == m;
+    for (uint32_t r = 0; r < runs; r++)
+    {
+      const uint32_t a = run[r].off > cur ? run[r].off : cur;
+      const uint32_t e = run[r].off + run[r].len < cur + m ? run[r].off + run[r].len : cur + m;
+      if (a >= e)
+        continue;
+      const uint32_t consumed = a - run[r].off;
+      const uint32_t sr = c->n_seqs++;
+      c->seq_idx[sr] = r;
+      c->tok_off[sr] = a - cur;
+      c->tok_len[sr] = e - a;
+      c->pos0[sr] = run[r].s->pos + (int32_t)consumed;
+      c->is_run_end[sr] = (e == run[r].off + run[r].len);
+    }
+    cur += m, n_chunks++;
+  }
+  if (cur < n)
+    return osmos_fail(err, "hy4: pipeline chunk count exceeded HY4_PIPE_MAX_CHUNKS");
+
+  /* Kick off minimal chunk-0 Engram read asynchronously; remaining Engram rows load in background behind GPU 0 chunk 0
+     and settle right before signaling w->produced = 1 so eg_stage is immutable read-only once GPU 1 starts. */
+  const bool has_eg = g->n_engram > 0 && f->eg != NULL;
+  uint32_t e_gpu0 = 0;
+  for (int l = f->layer_lo; l < f->layer_hi; l++)
+    if (g->engram[l])
+      e_gpu0++;
+  if (has_eg)
+  {
+    const uint64_t cols = (uint64_t)engram_cols(f->eg);
+    const uint64_t one = (uint64_t)n * cols;
+    const uint64_t total = (uint64_t)g->n_engram * one;
+    const uint64_t first_rows = e_gpu0 == 0u ? total : (e_gpu0 == 1u ? (uint64_t)ch[0].len * cols : one);
+    if (!rowstream_issue(&f->eg_rs, 0, (uint32_t)first_rows, f->eg_row_bytes))
+      return false;
+  }
+
+  /* Dispatch step metadata to stage-1 worker before launching chunk 0 on GPU 0 */
+  pthread_mutex_lock(&w->mu);
+  w->run = run;
+  w->runs = runs;
+  w->n_tokens = n;
+  w->n_chunks = n_chunks;
+  memcpy(w->ch, ch, n_chunks * sizeof ch[0]);
+  w->produced = 0u;
+  w->abort = false;
+  w->done = false;
+  w->ok = true;
+  w->active = true;
+  pthread_cond_signal(&w->cv);
+  pthread_mutex_unlock(&w->mu);
+
+  Hy4Run srun0[HY4_MAX_RUNS];
+  bool ok = true;
+  for (uint32_t c = 0; ok && c < n_chunks; c++)
+  {
+    const Hy4PipeChunk *cc = &ch[c];
+    const size_t h_bytes = (size_t)cc->len * hc * D * F;
+    hy4_pipe_fill_ctrl(f, 0u, run, cc, tokens, srun0);
+    f->eg_preloaded = f->eg_stage;
+    f->eg_stride_n = n;
+    f->eg_tok_off = cc->off;
+    f->eg_pipe_c0 = (c == 0u && has_eg && e_gpu0 > 0u);
+    f->eg_pipe_e0_end = e_gpu0;
+    double t0 = f->pf.on > 1 ? osmos_now_s() : 0;
+    ok = hy4_embed(f, cc->len);
+    if (ok && f->pf.on > 1 && f->pf.on > 2)
+      ok = gpu_stream_drain((void *)f->st), f->pf.part_s[6] += osmos_now_s() - t0;
+    ok = ok && hy4_moe_prime_step(f, cc->len, true);
+    bool dot_ready = false;
+    for (int l = f->layer_lo; ok && l < f->layer_hi; l++)
+    {
+      const float *next_fn = NULL;
+      uint32_t next_rows = 0;
+      if (l + 1 < f->layer_hi && !g->engram[l + 1])
+        next_fn = f->fn_attn[l + 1], next_rows = 2 * hc;
+      ok = hy4_layer(f, srun0, cc->n_seqs, cc->len, l, true, dot_ready, next_fn, next_rows);
+      dot_ready = next_fn != NULL;
+    }
+    ok = ok &&
+         hipMemcpyAsync(f->h_bounce_h + (uint64_t)cc->off * hc * D, f->h, h_bytes, hipMemcpyDeviceToHost,
+                        (hipStream_t)f->st) == hipSuccess &&
+         gpu_stream_wait(f->wait_ev, f->st, false);
+    if (c == 0u && has_eg)
+    {
+      f->eg_pipe_c0 = false;
+      ok = rowstream_wait(&f->eg_rs) && ok;
+    }
+    if (!ok || f->pin_flags[0] || f->pin_flags[1])
+    {
+      hy4_moe_abort_stage(f);
+      pthread_mutex_lock(&w->mu);
+      w->abort = true;
+      pthread_cond_signal(&w->cv);
+      pthread_mutex_unlock(&w->mu);
+      break;
+    }
+    pthread_mutex_lock(&w->mu);
+    const bool aborted = w->abort;
+    if (!aborted)
+    {
+      w->produced = c + 1u;
+      pthread_cond_signal(&w->cv);
+    }
+    pthread_mutex_unlock(&w->mu);
+    if (aborted)
+      break;
+  }
+  f->eg_preloaded = NULL;
+  f->eg_stride_n = 0;
+  f->eg_tok_off = 0;
+  f->eg_pipe_c0 = false;
+  f->eg_pipe_e0_end = 0;
+
+  /* Wait for stage-1 worker to finish (or unwind on abort) before reading flags or bounce output */
+  pthread_mutex_lock(&w->mu);
+  while (!w->done)
+    pthread_cond_wait(&w->cv, &w->mu);
+  const bool w_ok = w->ok;
+  pthread_mutex_unlock(&w->mu);
+
+  if (st1->pin_flags[0])
+    f->pin_flags[0] = st1->pin_flags[0];
+  if (st1->pin_flags[1])
+    f->pin_flags[1] = st1->pin_flags[1];
+  if (!w_ok && ok)
+  {
+    if (err && !*err && w->err[0])
+      osmos_fail(err, "%s", w->err);
+    ok = false;
+  }
+  (void)hipSetDevice(f->device_id);
+  if (ok && !f->pin_flags[0] && !f->pin_flags[1])
+  {
+    if (f->ex.mem)
+      membrane_end(f->ex.mem);
+    if (st1->ex.mem)
+      membrane_end(st1->ex.mem);
+    if (kept)
+      ok = hipMemcpyAsync(f->xn, f->h_bounce_xn, (size_t)kept * D * F, hipMemcpyHostToDevice, (hipStream_t)f->st) ==
+           hipSuccess;
+  }
   return ok;
 }

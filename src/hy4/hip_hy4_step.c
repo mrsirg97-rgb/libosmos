@@ -13,7 +13,7 @@
 #include "osmos/run/gpu.h"
 
 /* Reuse idle f->xn for decoded embedding rows and broadcast across hc streams in one launch */
-static bool embed(Hy4Forward *f, uint32_t n)
+bool hy4_embed(Hy4Forward *f, uint32_t n)
 {
   const Hy4Geometry *g = &f->w->geo;
   const GgufTensor *t = f->w->embed;
@@ -23,16 +23,46 @@ static bool embed(Hy4Forward *f, uint32_t n)
          q4x_streams(f->xn, n, hc, D, f->h, f->st);
 }
 
-static bool launches(Hy4Forward *f, const Hy4Run *run, uint32_t runs, uint32_t n, uint32_t kept, bool read, char *err)
+static bool hy4_use_pipe(const Hy4Forward *f, uint32_t n, bool read)
+{
+  const bool st1_ram = f->n_stages == 2u && f->stages[1] && f->stages[1]->ram_batches != NULL;
+  const uint32_t pipe_min = st1_ram ? HY4_PIPE_MIN_TOK : 256u;
+  return f->n_stages == 2u && f->pipe && read && !f->tap && !f->probe && (n >= pipe_min || n > f->chunk_tokens);
+}
+
+static bool launches(Hy4Forward *f, const Hy4Run *run, uint32_t runs, uint32_t n, uint32_t kept, const int32_t *tokens,
+                     bool read, bool use_pipe, char *err)
 {
   _Static_assert(HY4_DFLY_KEEP <= HY4_DFLY_SNAP_MAX, "DFly2 snapshot rows fit Hy4DflySnapHidRun");
   const Hy4Geometry *g = &f->w->geo;
   const uint32_t D = (uint32_t)g->n_embd, hc = (uint32_t)g->hc, V = (uint32_t)g->n_vocab;
   const bool dense_kept = kept == n;
+  const uint32_t out_type = f->head8 ? QTYPE_Q8_0 : hy4_type(f, f->w->output);
+  const void *out_w = f->head8 ? f->head8 : hy4_dev(f, f->w->output);
+  const bool head_mm = read && kept > 0 && kept <= MM_MAX_TOKENS && kept <= f->x16_tokens && !(D % MM_TILE) &&
+                       mm_known(out_type) && mm_fits(out_type, V, D);
+  if (use_pipe)
+  {
+    bool ok = hy4_mgpu_step_piped(f, run, runs, n, kept, tokens, err);
+    if (ok && !f->pin_flags[0] && !f->pin_flags[1])
+    {
+      f->x16 = f->x16_head;
+      ok = (!kept || hy4_seen(f, "head_x", -1, f->xn, (uint64_t)kept * D, false));
+      double t0 = f->pf.on > 1 ? osmos_now_s() : 0;
+      ok = ok && (!kept || (head_mm ? mm_x16_whole(f->xn, D, kept, D, f->x16_head, f->overflow, f->st) &&
+                                          mm_tokens_x16(out_type, out_w, V, f->logits, V, NULL, 0, NULL, 0, D,
+                                                        f->x16_head, kept, f->st)
+                                    : hy4_mat_raw(f, out_type, out_w, V, D, f->xn, kept, f->logits, read)));
+      if (ok && f->pf.on > 1 && read == (f->pf.on > 2))
+        ok = gpu_stream_drain((void *)f->st), f->pf.part_s[7] += osmos_now_s() - t0;
+    }
+    return ok;
+  }
   double t0 = f->pf.on > 1 ? osmos_now_s() : 0;
-  bool ok = embed(f, n);
+  bool ok = hy4_embed(f, n);
   if (ok && f->pf.on > 1 && read == (f->pf.on > 2))
     ok = gpu_stream_drain((void *)f->st), f->pf.part_s[6] += osmos_now_s() - t0;
+  ok = ok && hy4_moe_prime_step(f, n, read);
   bool dot_ready = false;
   for (int l = f->layer_lo; ok && l < f->layer_hi; l++)
   {
@@ -54,10 +84,6 @@ static bool launches(Hy4Forward *f, const Hy4Run *run, uint32_t runs, uint32_t n
       f->tap(f->tap_arg, l, f->h, n, hc, D);
   }
   f->x16 = f->x16_head;
-  const uint32_t out_type = f->head8 ? QTYPE_Q8_0 : hy4_type(f, f->w->output);
-  const void *out_w = f->head8 ? f->head8 : hy4_dev(f, f->w->output);
-  const bool head_mm = read && kept > 0 && kept <= MM_MAX_TOKENS && kept <= f->x16_tokens && !(D % MM_TILE) &&
-                       mm_known(out_type) && mm_fits(out_type, V, D);
   if (f->n_stages > 1u)
   {
     ok = ok && hy4_mgpu_step(f, run, runs, n, kept, read, err);
@@ -144,6 +170,9 @@ static bool hy4_step_extra(void *ctx, uint32_t n, uint32_t kept, char err[OSMOS_
   if (!c->read && c->f->w->geo.n_dense < c->f->w->geo.n_layers &&
       (uint64_t)n * (uint64_t)c->f->w->geo.n_used > MV_MAX_GROUP)
     return osmos_fail(err, "a decode step's routed picks past MV_MAX_GROUP");
+  if (n > c->f->chunk_tokens && (!c->read || c->f->tap || c->f->probe || c->f->n_stages != 2u || !c->f->pipe))
+    return osmos_fail(err, "hy4: step %u past chunk_tokens %u requires 2-GPU pipelined read without tap/probe", n,
+                      c->f->chunk_tokens);
   return true;
 }
 
@@ -181,8 +210,9 @@ static bool step(Hy4Forward *f, Hy4Seq *const *seqs, const uint32_t *lens, uint3
   memcpy(f->pin_tok, tokens, (size_t)n * 4);
   const double pf0 = f->pf.on ? osmos_now_s() : 0;
   f->pf.read = read;
-  bool ok = hy4_engram_offsets(f, run, runs, n, tokens);
-  ok = ok && launches(f, run, runs, n, kept, read, err);
+  const bool use_pipe = hy4_use_pipe(f, n, read);
+  bool ok = hy4_engram_offsets(f, run, runs, n, tokens, !use_pipe);
+  ok = ok && launches(f, run, runs, n, kept, tokens, read, use_pipe, err);
   bool drained = gpu_stream_wait(f->wait_ev, f->st, !read);
   if (!drained)
     drained = gpu_stream_drain(f->st);
@@ -208,6 +238,7 @@ static bool step(Hy4Forward *f, Hy4Seq *const *seqs, const uint32_t *lens, uint3
           membrane_end(st->ex.mem);
         if (hipSetDevice(st->device_id) == hipSuccess)
         {
+          hy4_moe_abort_stage(st);
           char rerr[OSMOS_ERR] = "";
           overflow_reset(&st->ovf, rerr);
         }
@@ -216,6 +247,7 @@ static bool step(Hy4Forward *f, Hy4Seq *const *seqs, const uint32_t *lens, uint3
     }
     else
     {
+      hy4_moe_abort_stage(f);
       char rerr[OSMOS_ERR] = "";
       overflow_reset(&f->ovf, rerr);
     }

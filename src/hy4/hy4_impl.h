@@ -34,11 +34,16 @@
 #define HY4_TOK_RING 16 /* power-of-2 ring holding >= HY4_STATE_HISTORY + HY4_MAX_BACK tokens */
 #define HY4_TOK_MASK (HY4_TOK_RING - 1u)
 #define HY4_SCORE_ROWS 256
+#define HY4_ATTN_CHUNK 2048u     /* max tokens per attention sub-chunk (bounds H=64 MLA scratch <= ~500 MiB at 4K steps) */
 #define HY4_DFLY_KEEP (HY4_MAX_BACK + 1)
+#define HY4_PIPE_MIN_TOK 4097u   /* min tokens for Tier-1 RAM 2-GPU pipelining (<=4K runs 1x DMA; >4K pipelines in 4K VRAM) */
+#define HY4_PIPE_CHUNK_CAP 4096u /* max per-chunk GPU scratch tokens on 2-GPU forwards (8K+ steps run in 4K VRAM) */
+#define HY4_PIPE_MAX_CHUNKS 8u   /* max causal micro-batches in one hy4_mgpu_step_piped call */
 
 typedef struct Hy4RamBatch
 {
   uint64_t lo, hi; /* contiguous [lo, hi) byte range inside f->ex.slots for one bulk H2D DMA staging pass */
+  uint32_t n_exp;  /* exact count of distinct experts contained in [lo, hi) (upper bound per tile-run bucket) */
 } Hy4RamBatch;
 
 struct Hy4Forward
@@ -58,7 +63,9 @@ struct Hy4Forward
   uint32_t moe_slot0;        /* global MoE index of this stage's local slot 0 */
   uint64_t stage_moe_bytes;  /* raw routed expert bytes owned by this stage */
   float *h_bounce_h;         /* root portable pinned [max_tokens * hc * D] inter-stage activation bounce */
-  uint32_t max_tokens, max_ctx, logit_rows, ring, kring, lanes;
+  float *h_bounce_xn;        /* root portable pinned [logit_rows * D] stage-last -> primary kept hidden bounce */
+  struct Hy4PipeWorker *pipe; /* persistent stage-1 worker thread for 2-GPU pipelined prefill */
+  uint32_t max_tokens, chunk_tokens, max_ctx, logit_rows, ring, kring, lanes;
   uint32_t x16_tokens; /* min(max_tokens, MM_X16_ROWS_MAX) */
   uint32_t joint_most;
   bool kv8, skip_output, whole, q8, kv_full, int4, int4_dense, w4a4_experts;
@@ -97,6 +104,10 @@ struct Hy4Forward
   uint64_t *eg_off;
   uint8_t *eg_stage;
   RowStream eg_rs;
+  /* Lock-free preloaded Engram slice view during 2-GPU pipelined prefill (NULL outside pipeline) */
+  const uint8_t *eg_preloaded;
+  uint32_t eg_stride_n, eg_tok_off, eg_pipe_e0_end;
+  bool eg_pipe_c0;
 
   /* Persistent step buffers (live across sublayers / after step) */
   float *h, *xn, *post, *hcs;
@@ -140,20 +151,25 @@ struct Hy4Forward
   void *x16_moe, *xe16;
   uint8_t *moe_dev;
   uint64_t moe_dev_cap;
-  /* Tier-1 pinned RAM -> VRAM double-buffered async DMA staging for MoE prefill (reuses idle eg_u & eg_h) */
+  /* Tier-1 pinned RAM -> VRAM double-buffered async DMA staging for MoE prefill */
   uint8_t *moe_stage_vram[2];
   uint64_t moe_stage_vram_cap;
+  bool stage_disjoint; /* true on discrete GPUs: moe_stage_vram[0..1] do not alias attention/engram/dense */
+  int staged_layer;    /* global layer index whose batches 0..prime-1 are already primed on copy_st (-1: none) */
+  uint32_t staged_slot0;
   void *copy_st;
   void *stage_start_ev;
   void *copy_done_ev[2];
   void *comp_done_ev[2];
   const void **stage_ptr_d[3];
   int32_t *stage_cnt_d;
+  uint32_t *stage_xg_d, *stage_yg_d, *stage_xd_d, *stage_yd_d;
   uint32_t stage_entries;
   uint64_t ram_lo, ram_hi;
   Hy4RamBatch *ram_batches;
   uint32_t ram_batch_off[HY4_MAX_LAYERS];
   uint32_t ram_batch_cnt[HY4_MAX_LAYERS];
+  uint32_t ram_vram_cnt[HY4_MAX_LAYERS];
   bool ram_has_vram[HY4_MAX_LAYERS];
   /* Active x16 pointer set per phase for hy4_mat* / hy4_heads_mm */
   void *x16;
@@ -257,11 +273,15 @@ bool hy4_heads_mm(Hy4Forward *f, const void *const *tab, uint32_t heads, uint32_
                   uint32_t xs, uint32_t xh, uint32_t n, float *y, uint32_t ys, const uint32_t *yo);
 
 /* Engram, layers, MoE */
-bool hy4_engram_offsets(Hy4Forward *f, const Hy4Run *run, uint32_t runs, uint32_t n, const int32_t *tokens);
+bool hy4_embed(Hy4Forward *f, uint32_t n);
+bool hy4_engram_offsets(Hy4Forward *f, const Hy4Run *run, uint32_t runs, uint32_t n, const int32_t *tokens,
+                        bool issue_first);
 bool hy4_engram_layer(Hy4Forward *f, int e, uint32_t n);
 bool hy4_layer(Hy4Forward *f, const Hy4Run *run, uint32_t runs, uint32_t n, int l, bool read, bool dot_ready,
                const float *next_fn, uint32_t next_rows);
 bool hy4_moe(Hy4Forward *f, uint32_t n, int l, bool read, bool on_xn, const float *next_fn, uint32_t next_rows);
+bool hy4_moe_prime_step(Hy4Forward *f, uint32_t n, bool read);
+void hy4_moe_abort_stage(Hy4Forward *f);
 
 /* DFly2 (hip_hy4_draft_make.c / hip_hy4_draft.c) */
 void hy4_dfly_free(Hy4Forward *f);
@@ -312,6 +332,8 @@ bool hy4_mgpu_seq_create(Hy4Forward *f, Hy4Seq *s, char err[OSMOS_ERR]);
 void hy4_mgpu_seq_destroy(Hy4Seq *s);
 bool hy4_mgpu_step(Hy4Forward *f, const Hy4Run *run, uint32_t runs, uint32_t n, uint32_t kept, bool read,
                    char err[OSMOS_ERR]);
+bool hy4_mgpu_step_piped(Hy4Forward *f, const Hy4Run *run, uint32_t runs, uint32_t n, uint32_t kept,
+                         const int32_t *tokens, char err[OSMOS_ERR]);
 static inline Hy4Forward *hy4_dfly_stage(const Hy4Forward *f)
 {
   if (!f)

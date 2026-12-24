@@ -1362,7 +1362,7 @@ static void test_dfly21_loader_guards() {
 
 // 14. hy4_moe_stage_remap exactness + mla_mm_kernel (read=true) parity vs F32 split reference across H=16,32,64
 static void test_mla_mm_and_stage_remap() {
-  // Part A: hy4_moe_stage_remap
+  // Part A: hy4_moe_stage_remap (per-bucket compaction + pointer/offset remapping)
   const uint64_t rlo = 0x100000000ull, rhi = 0x110000000ull;
   const uint64_t b0_lo = rlo + 0x1000ull, b0_hi = rlo + 0x5000ull;
   const uint64_t b1_lo = rlo + 0x5000ull, b1_hi = rlo + 0x9000ull;
@@ -1375,58 +1375,98 @@ static void test_mla_mm_and_stage_remap() {
   const void *h_in2[ENT] = {(const void *)(vram_e + 0x200), (const void *)(b0_lo + 0x700), (const void *)(b1_lo + 0x800),
                             (const void *)(b0_lo + 0x900), nullptr};
   int32_t h_cnt[ENT] = {12, 34, 56, 0, 7};
+  uint32_t h_xg[ENT] = {10, 20, 30, 40, 50}, h_yg[ENT] = {11, 21, 31, 41, 51};
+  uint32_t h_xd[ENT] = {12, 22, 32, 42, 52}, h_yd[ENT] = {13, 23, 33, 43, 53};
   const void **d_in[3], **d_out[3];
   int32_t *d_icnt, *d_ocnt;
+  uint32_t *d_ixg, *d_iyg, *d_ixd, *d_iyd, *d_oxg, *d_oyg, *d_oxd, *d_oyd;
   for (int j = 0; j < 3; j++) {
     HIP_OK(hipMalloc(&d_in[j], ENT * sizeof(void *)));
     HIP_OK(hipMalloc(&d_out[j], ENT * sizeof(void *)));
   }
   HIP_OK(hipMalloc(&d_icnt, ENT * sizeof(int32_t)));
   HIP_OK(hipMalloc(&d_ocnt, ENT * sizeof(int32_t)));
+  HIP_OK(hipMalloc(&d_ixg, ENT * sizeof(uint32_t)));
+  HIP_OK(hipMalloc(&d_iyg, ENT * sizeof(uint32_t)));
+  HIP_OK(hipMalloc(&d_ixd, ENT * sizeof(uint32_t)));
+  HIP_OK(hipMalloc(&d_iyd, ENT * sizeof(uint32_t)));
+  HIP_OK(hipMalloc(&d_oxg, ENT * sizeof(uint32_t)));
+  HIP_OK(hipMalloc(&d_oyg, ENT * sizeof(uint32_t)));
+  HIP_OK(hipMalloc(&d_oxd, ENT * sizeof(uint32_t)));
+  HIP_OK(hipMalloc(&d_oyd, ENT * sizeof(uint32_t)));
   HIP_OK(hipMemcpy(d_in[0], h_in0, ENT * sizeof(void *), hipMemcpyHostToDevice));
   HIP_OK(hipMemcpy(d_in[1], h_in1, ENT * sizeof(void *), hipMemcpyHostToDevice));
   HIP_OK(hipMemcpy(d_in[2], h_in2, ENT * sizeof(void *), hipMemcpyHostToDevice));
   HIP_OK(hipMemcpy(d_icnt, h_cnt, ENT * sizeof(int32_t), hipMemcpyHostToDevice));
+  HIP_OK(hipMemcpy(d_ixg, h_xg, sizeof h_xg, hipMemcpyHostToDevice));
+  HIP_OK(hipMemcpy(d_iyg, h_yg, sizeof h_yg, hipMemcpyHostToDevice));
+  HIP_OK(hipMemcpy(d_ixd, h_xd, sizeof h_xd, hipMemcpyHostToDevice));
+  HIP_OK(hipMemcpy(d_iyd, h_yd, sizeof h_yd, hipMemcpyHostToDevice));
 
-  // Pass 0 (include_vram = true, batch 0): entry 0 kept as VRAM, entry 1 shifted into dst_vram, entries 2/3/4 masked
-  CHECK(hy4_moe_stage_remap(d_in[0], d_in[1], d_in[2], d_icnt, ENT, b0_lo, b0_hi, (void *)dst_vram, true, rlo, rhi,
-                            d_out[0], d_out[1], d_out[2], d_ocnt, nullptr));
+  // Single bucket covering all 5 entries with cap = 5
+  const Hy4StageRuns runs1 = {{0, 0, 0, 0}, {ENT, 0, 0, 0}, {ENT, 0, 0, 0}, 1u};
+  // Pass 0 (include_vram = true, batch 0): 2 live compacted entries (entry 0 VRAM + entry 1 batch 0); slots 2..4 zeroed
+  CHECK(hy4_moe_stage_remap(d_in[0], d_in[1], d_in[2], d_icnt, d_ixg, d_iyg, d_ixd, d_iyd, &runs1, b0_lo, b0_hi,
+                            (void *)dst_vram, true, rlo, rhi, d_out[0], d_out[1], d_out[2], d_ocnt, d_oxg, d_oyg,
+                            d_oxd, d_oyd, nullptr));
   HIP_OK(hipDeviceSynchronize());
   const void *got0[ENT], *got1[ENT], *got2[ENT];
   int32_t gcnt[ENT];
+  uint32_t gxg[ENT], gyg[ENT], gxd[ENT], gyd[ENT];
   HIP_OK(hipMemcpy(got0, d_out[0], sizeof got0, hipMemcpyDeviceToHost));
   HIP_OK(hipMemcpy(got1, d_out[1], sizeof got1, hipMemcpyDeviceToHost));
   HIP_OK(hipMemcpy(got2, d_out[2], sizeof got2, hipMemcpyDeviceToHost));
   HIP_OK(hipMemcpy(gcnt, d_ocnt, sizeof gcnt, hipMemcpyDeviceToHost));
-  CHECK(gcnt[0] == 12 && got0[0] == h_in0[0] && got1[0] == h_in1[0] && got2[0] == h_in2[0]);
-  CHECK(gcnt[1] == 34 && got0[1] == (const void *)(dst_vram + 0x100) && got1[1] == (const void *)(dst_vram + 0x400) &&
-        got2[1] == (const void *)(dst_vram + 0x700));
+  HIP_OK(hipMemcpy(gxg, d_oxg, sizeof gxg, hipMemcpyDeviceToHost));
+  HIP_OK(hipMemcpy(gyg, d_oyg, sizeof gyg, hipMemcpyDeviceToHost));
+  HIP_OK(hipMemcpy(gxd, d_oxd, sizeof gxd, hipMemcpyDeviceToHost));
+  HIP_OK(hipMemcpy(gyd, d_oyd, sizeof gyd, hipMemcpyDeviceToHost));
   CHECK(gcnt[2] == 0 && gcnt[3] == 0 && gcnt[4] == 0);
+  bool saw_e0 = false, saw_e1 = false;
+  for (int i = 0; i < 2; i++) {
+    if (gcnt[i] == 12) {
+      CHECK(got0[i] == h_in0[0] && got1[i] == h_in1[0] && got2[i] == h_in2[0] && gxg[i] == 10 && gyg[i] == 11 &&
+            gxd[i] == 12 && gyd[i] == 13);
+      saw_e0 = true;
+    } else if (gcnt[i] == 34) {
+      CHECK(got0[i] == (const void *)(dst_vram + 0x100) && got1[i] == (const void *)(dst_vram + 0x400) &&
+            got2[i] == (const void *)(dst_vram + 0x700) && gxg[i] == 20 && gyg[i] == 21 && gxd[i] == 22 &&
+            gyd[i] == 23);
+      saw_e1 = true;
+    }
+  }
+  CHECK(saw_e0 && saw_e1);
 
-  // Pass 1 (include_vram = false, batch 1): only entry 2 live & shifted
-  CHECK(hy4_moe_stage_remap(d_in[0], d_in[1], d_in[2], d_icnt, ENT, b1_lo, b1_hi, (void *)dst_vram, false, rlo, rhi,
-                            d_out[0], d_out[1], d_out[2], d_ocnt, nullptr));
+  // Pass 1 (include_vram = false, batch 1, cap = 2): entry 2 compacted into slot 0, slot 1 zeroed
+  const Hy4StageRuns runs_cap2 = {{0, 0, 0, 0}, {ENT, 0, 0, 0}, {2u, 0, 0, 0}, 1u};
+  CHECK(hy4_moe_stage_remap(d_in[0], d_in[1], d_in[2], d_icnt, d_ixg, d_iyg, d_ixd, d_iyd, &runs_cap2, b1_lo, b1_hi,
+                            (void *)dst_vram, false, rlo, rhi, d_out[0], d_out[1], d_out[2], d_ocnt, d_oxg, d_oyg,
+                            d_oxd, d_oyd, nullptr));
   HIP_OK(hipDeviceSynchronize());
   HIP_OK(hipMemcpy(got0, d_out[0], sizeof got0, hipMemcpyDeviceToHost));
   HIP_OK(hipMemcpy(got1, d_out[1], sizeof got1, hipMemcpyDeviceToHost));
   HIP_OK(hipMemcpy(got2, d_out[2], sizeof got2, hipMemcpyDeviceToHost));
   HIP_OK(hipMemcpy(gcnt, d_ocnt, sizeof gcnt, hipMemcpyDeviceToHost));
-  CHECK(gcnt[0] == 0 && gcnt[1] == 0 && gcnt[3] == 0 && gcnt[4] == 0);
-  CHECK(gcnt[2] == 56 && got0[2] == (const void *)(dst_vram + 0x200) && got1[2] == (const void *)(dst_vram + 0x500) &&
-        got2[2] == (const void *)(dst_vram + 0x800));
+  HIP_OK(hipMemcpy(gxg, d_oxg, sizeof gxg, hipMemcpyDeviceToHost));
+  HIP_OK(hipMemcpy(gyd, d_oyd, sizeof gyd, hipMemcpyDeviceToHost));
+  CHECK(gcnt[0] == 56 && got0[0] == (const void *)(dst_vram + 0x200) && got1[0] == (const void *)(dst_vram + 0x500) &&
+        got2[0] == (const void *)(dst_vram + 0x800) && gxg[0] == 30 && gyd[0] == 33 && gcnt[1] == 0);
 
-  // VRAM-only pass (b_lo == 0, b_hi == 0, dst_vram == NULL, include_vram == true): only entry 0 live
-  CHECK(hy4_moe_stage_remap(d_in[0], d_in[1], d_in[2], d_icnt, ENT, 0, 0, nullptr, true, rlo, rhi, d_out[0], d_out[1],
-                            d_out[2], d_ocnt, nullptr));
+  // VRAM-only pass (b_lo == 0, b_hi == 0, dst_vram == NULL, include_vram == true): only entry 0 compacted into slot 0
+  CHECK(hy4_moe_stage_remap(d_in[0], d_in[1], d_in[2], d_icnt, d_ixg, d_iyg, d_ixd, d_iyd, &runs1, 0, 0, nullptr, true,
+                            rlo, rhi, d_out[0], d_out[1], d_out[2], d_ocnt, d_oxg, d_oyg, d_oxd, d_oyd, nullptr));
   HIP_OK(hipDeviceSynchronize());
   HIP_OK(hipMemcpy(got0, d_out[0], sizeof got0, hipMemcpyDeviceToHost));
   HIP_OK(hipMemcpy(gcnt, d_ocnt, sizeof gcnt, hipMemcpyDeviceToHost));
   CHECK(gcnt[0] == 12 && got0[0] == h_in0[0] && gcnt[1] == 0 && gcnt[2] == 0 && gcnt[3] == 0 && gcnt[4] == 0);
   // Refused when b_lo == 0, b_hi == 0 and include_vram == false
-  CHECK(!hy4_moe_stage_remap(d_in[0], d_in[1], d_in[2], d_icnt, ENT, 0, 0, nullptr, false, rlo, rhi, d_out[0],
-                             d_out[1], d_out[2], d_ocnt, nullptr));
+  CHECK(!hy4_moe_stage_remap(d_in[0], d_in[1], d_in[2], d_icnt, d_ixg, d_iyg, d_ixd, d_iyd, &runs1, 0, 0, nullptr,
+                             false, rlo, rhi, d_out[0], d_out[1], d_out[2], d_ocnt, d_oxg, d_oyg, d_oxd, d_oyd,
+                             nullptr));
   for (int j = 0; j < 3; j++) { HIP_OK(hipFree(d_in[j])); HIP_OK(hipFree(d_out[j])); }
   HIP_OK(hipFree(d_icnt)); HIP_OK(hipFree(d_ocnt));
+  HIP_OK(hipFree(d_ixg)); HIP_OK(hipFree(d_iyg)); HIP_OK(hipFree(d_ixd)); HIP_OK(hipFree(d_iyd));
+  HIP_OK(hipFree(d_oxg)); HIP_OK(hipFree(d_oyg)); HIP_OK(hipFree(d_oxd)); HIP_OK(hipFree(d_oyd));
 
   // Part B: mla_mm_kernel (read=true) vs mla_split_many_kernel (read=false) accuracy + paged 0-ULP parity
   constexpr uint32_t LAT = 512, RD = 64, ROW = LAT + RD, K = 75, NT = 9;

@@ -24,7 +24,7 @@ static GpuMatCtx hy4_mat_ctx(Hy4Forward *f, uint32_t cols)
                      .x16_tokens = f->x16_tokens,
                      .allow_bf16_mm = false,
                      .prefer_mm_tile = false,
-                     .w4_act = {f->w4_x_q, f->w4_x_sx, cols, f->max_tokens}};
+                     .w4_act = {f->w4_x_q, f->w4_x_sx, cols, f->chunk_tokens}};
 }
 
 bool hy4_mat_raw(Hy4Forward *f, uint32_t type, const void *w, uint32_t rows, uint32_t cols, const float *x, uint32_t n,
@@ -62,13 +62,13 @@ bool hy4_mat_pair(Hy4Forward *f, const GgufTensor *t0, uint32_t rows0, float *y0
 
 bool hy4_joint(Hy4Forward *f, const GpuJoint *j, uint32_t cols, const float *x, float *out)
 {
-  const W4a4Act act = {f->w4_x_q, f->w4_x_sx, cols, f->max_tokens};
+  const W4a4Act act = {f->w4_x_q, f->w4_x_sx, cols, f->chunk_tokens};
   return gpu_joint_flat(j, &act, cols, x, out, f->st);
 }
 
 bool hy4_joint_n(Hy4Forward *f, const GpuJoint *j, uint32_t cols, const float *x, uint32_t n, float *const *dsts)
 {
-  const W4a4Act act = {f->w4_x_q, f->w4_x_sx, cols, f->max_tokens};
+  const W4a4Act act = {f->w4_x_q, f->w4_x_sx, cols, f->chunk_tokens};
   return gpu_joint_run(j, &act, cols, x, n, dsts, f->st);
 }
 
