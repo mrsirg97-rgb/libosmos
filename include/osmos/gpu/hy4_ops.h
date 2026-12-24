@@ -166,9 +166,16 @@ bool hy4_dfly_pick_many(const float *logits, uint32_t n, uint32_t rows, int32_t 
 uint64_t hy4_dfly_pick_scratch(uint32_t rows);
 bool hy4_dfly_pick_fast(const float *logits, uint32_t n, uint32_t rows, int32_t *id, float *p, void *scratch,
                         void *stream);
+bool hy4_dfly_add_pick_fast(const float *base, uint32_t base_stride, const float *delta, uint32_t n, uint32_t rows,
+                            int32_t *id, float *p, void *scratch, void *stream);
 bool hy4_dfly_cat_rms(const float *a, uint32_t a_stride, const float *const *a_ptrs, const float *b, uint32_t b_stride,
                       const float *const *b_ptrs, const float *wa, const float *wb, float eps, uint32_t dim,
                       uint32_t lanes, float *cat, void *stream);
+bool hy4_dfly_fuse012_add(float *h, uint32_t rows, const float *fused, const float *g0, const float *g1, const float *g2,
+                          uint32_t dim, uint32_t lanes, void *stream);
+bool hy4_dfly_lc_scale_conf(float *lc_low, uint32_t rank, const float *slot_scale, const float *z, uint32_t z_stride,
+                            uint32_t dim, const float *conf_w, float conf_b, bool conf_with_lc, uint32_t lanes,
+                            float *out_conf, void *stream);
 
 #endif
 

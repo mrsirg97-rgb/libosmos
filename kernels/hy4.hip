@@ -2305,8 +2305,10 @@ constexpr uint32_t kPickSplit = 64;
 constexpr uint32_t kPickBlock = 256;
 constexpr uint32_t kPickRegs = 16;  // 16 * 256 = 4096 values/block -> covers vocab <= 262,144 in 1 DRAM pass
 
-__global__ __launch_bounds__(kPickBlock) void dfly_pick_part_kernel(const float* __restrict__ x, uint32_t n,
-                                                                    uint32_t rows, float* __restrict__ pv,
+template <bool HasAdd>
+__global__ __launch_bounds__(kPickBlock) void dfly_pick_part_kernel(const float* __restrict__ x,
+                                                                    const float* __restrict__ add, uint32_t add_stride,
+                                                                    uint32_t n, uint32_t rows, float* __restrict__ pv,
                                                                     int32_t* __restrict__ pi,
                                                                     float* __restrict__ ps) {
   __shared__ float lds[kPickBlock];
@@ -2317,6 +2319,7 @@ __global__ __launch_bounds__(kPickBlock) void dfly_pick_part_kernel(const float*
   const bool in_regs = per <= kPickRegs * kPickBlock;
   for (uint32_t r = blockIdx.y; r < rows; r += gridDim.y) {
     const float* row = x + (uint64_t) r * n;
+    const float* arow = HasAdd ? add + (uint64_t) r * add_stride : nullptr;
     float bv = -INFINITY;
     int bi = 0;
     if (in_regs) {
@@ -2325,7 +2328,7 @@ __global__ __launch_bounds__(kPickBlock) void dfly_pick_part_kernel(const float*
       for (uint32_t j = 0; j < kPickRegs; j++) {
         const uint32_t i = lo + threadIdx.x + j * kPickBlock;
         if (i < hi) {
-          const float v = row[i];
+          const float v = HasAdd ? row[i] + arow[i] : row[i];
           reg[j] = v;
           if (v > bv) bv = v, bi = (int) i;
         }
@@ -2346,14 +2349,14 @@ __global__ __launch_bounds__(kPickBlock) void dfly_pick_part_kernel(const float*
       }
     } else {
       for (uint32_t i = lo + threadIdx.x; i < hi; i += kPickBlock) {
-        const float v = row[i];
+        const float v = HasAdd ? row[i] + arow[i] : row[i];
         if (v > bv) bv = v, bi = (int) i;
       }
       const int best = block_argmax<kPickBlock>(&bv, bi, lds, ldi);
       const float m = bv;
       float s = 0.0f;
       for (uint32_t i = lo + threadIdx.x; i < hi; i += kPickBlock) {
-        const float v = row[i];
+        const float v = HasAdd ? row[i] + arow[i] : row[i];
         s += m == -INFINITY ? (isnan(v) ? NAN : 0.0f) : expf(v - m);
       }
       s = block_sum<kPickBlock>(s, lds);
@@ -2396,9 +2399,85 @@ extern "C" bool hy4_dfly_pick_fast(const float* logits, uint32_t n, uint32_t row
   float* pv = (float*) scratch;
   int32_t* pi = (int32_t*) (pv + (uint64_t) rows * kPickSplit);
   float* ps = (float*) (pi + (uint64_t) rows * kPickSplit);
-  dfly_pick_part_kernel<<<dim3(kPickSplit, launches::grid_y(rows)), kPickBlock, 0, ss>>>(logits, n, rows, pv, pi, ps);
+  dfly_pick_part_kernel<false><<<dim3(kPickSplit, launches::grid_y(rows)), kPickBlock, 0, ss>>>(
+      logits, nullptr, 0, n, rows, pv, pi, ps);
   if (!ok()) return false;
   dfly_pick_merge_kernel<<<rows, kPickSplit, 0, ss>>>(pv, pi, ps, id, p);
+  return ok();
+}
+
+extern "C" bool hy4_dfly_add_pick_fast(const float* base, uint32_t base_stride, const float* delta, uint32_t n,
+                                       uint32_t rows, int32_t* id, float* p, void* scratch, void* stream) {
+  if (!base || !delta || !n || n > (uint32_t) INT32_MAX || base_stride < n || !rows || rows > (uint32_t) INT32_MAX ||
+      !id || !p || !scratch)
+    return false;
+  const hipStream_t ss = st(stream);
+  float* pv = (float*) scratch;
+  int32_t* pi = (int32_t*) (pv + (uint64_t) rows * kPickSplit);
+  float* ps = (float*) (pi + (uint64_t) rows * kPickSplit);
+  dfly_pick_part_kernel<true><<<dim3(kPickSplit, launches::grid_y(rows)), kPickBlock, 0, ss>>>(
+      delta, base, base_stride, n, rows, pv, pi, ps);
+  if (!ok()) return false;
+  dfly_pick_merge_kernel<<<rows, kPickSplit, 0, ss>>>(pv, pi, ps, id, p);
+  return ok();
+}
+
+// DFly2.1 fuse012: add per-slot gated anchor fusion into slots 0..min(rows,3)-1 of each lane's block
+__global__ __launch_bounds__(kThreads) void dfly_fuse012_add_kernel(
+    float* __restrict__ h, uint32_t rows, const float* __restrict__ fused, const float* __restrict__ g0,
+    const float* __restrict__ g1, const float* __restrict__ g2, uint32_t dim) {
+  const uint32_t i = blockIdx.x * kThreads + threadIdx.x;
+  if (i >= dim) return;
+  const uint32_t slot = blockIdx.y, lane = blockIdx.z;
+  const float* g = slot == 0 ? g0 : (slot == 1 ? g1 : g2);
+  const float f = fused[(uint64_t) lane * dim + i];
+  float* dst = h + ((uint64_t) lane * rows + slot) * dim + i;
+  *dst = fmaf(g[i], f, *dst);
+}
+
+extern "C" bool hy4_dfly_fuse012_add(float* h, uint32_t rows, const float* fused, const float* g0, const float* g1,
+                                     const float* g2, uint32_t dim, uint32_t lanes, void* stream) {
+  if (!h || !fused || !g0 || !g1 || !g2 || !rows || !dim || !lanes || lanes > HY4_RUNS_MAX || !launches::grid_ok(dim))
+    return false;
+  const uint32_t n_slots = rows < 3u ? rows : 3u;
+  dfly_fuse012_add_kernel<<<dim3((dim + kThreads - 1u) / kThreads, n_slots, lanes), kThreads, 0, st(stream)>>>(
+      h, rows, fused, g0, g1, g2, dim);
+  return ok();
+}
+
+// DFly2.1 logit correction slot_scale (in-place on lc_low) + confidence_head sigmoid(dot(conf_w, [z; lc_low]) + conf_b)
+__global__ __launch_bounds__(kThreads) void dfly_lc_scale_conf_kernel(
+    float* __restrict__ lc_low, uint32_t rank, const float* __restrict__ slot_scale, const float* __restrict__ z,
+    uint32_t z_stride, uint32_t dim, const float* __restrict__ conf_w, float conf_b, bool conf_with_lc,
+    float* __restrict__ out_conf) {
+  __shared__ float lds[kThreads];
+  const uint32_t lane = blockIdx.x, t = threadIdx.x;
+  const float sc = slot_scale ? *slot_scale : 1.0f;
+  float* low = lc_low + (uint64_t) lane * rank;
+  float acc = 0.0f;
+  if (conf_w) {
+    const float* zr = z + (uint64_t) lane * z_stride;
+    for (uint32_t i = t; i < dim; i += kThreads) acc = fmaf(zr[i], conf_w[i], acc);
+  }
+  for (uint32_t j = t; j < rank; j += kThreads) {
+    const float v = slot_scale ? low[j] * sc : low[j];
+    if (slot_scale) low[j] = v;
+    if (conf_w && conf_with_lc) acc = fmaf(v, conf_w[dim + j], acc);
+  }
+  if (conf_w) {
+    const float s = block_sum<kThreads>(acc, lds) + conf_b;
+    if (t == 0) out_conf[lane] = isfinite(s) ? 1.0f / (1.0f + expf(-s)) : NAN;
+  }
+}
+
+extern "C" bool hy4_dfly_lc_scale_conf(float* lc_low, uint32_t rank, const float* slot_scale, const float* z,
+                                       uint32_t z_stride, uint32_t dim, const float* conf_w, float conf_b,
+                                       bool conf_with_lc, uint32_t lanes, float* out_conf, void* stream) {
+  if (!lc_low || !rank || !lanes || lanes > HY4_RUNS_MAX) return false;
+  if (conf_w && (!z || !dim || z_stride < dim || !out_conf || !std::isfinite(conf_b))) return false;
+  if (!slot_scale && !conf_w) return true;
+  dfly_lc_scale_conf_kernel<<<lanes, kThreads, 0, st(stream)>>>(lc_low, rank, slot_scale, z, z_stride, dim, conf_w,
+                                                                conf_b, conf_with_lc, out_conf);
   return ok();
 }
 

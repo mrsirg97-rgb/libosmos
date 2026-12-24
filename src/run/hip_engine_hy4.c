@@ -9,7 +9,7 @@
 #include "osmos/model/adapter.h"
 #include "osmos/model/gguf.h"
 
-_Static_assert(HY4_MAX_BACK >= HY4_DFLY_DRAFTS, "a drafted round's tokens within a rollback's reach");
+_Static_assert(HY4_MAX_BACK >= HY4_DFLY_MAX_DRAFTS, "a drafted round's tokens within a rollback's reach");
 
 #define HY4_STEP_TOKENS 2048
 #define HY4_LOGIT_ROWS OSMOS_LOGIT_ROWS
@@ -82,6 +82,7 @@ static void *m_open(const OsmosFiles *files, OsmosFacts *facts, char err[OSMOS_E
                         (uint32_t)geo->n_layers, (uint32_t)geo->n_embd, 0};
   osmos_gguf_bytes(m->g, NULL, &facts->model_bytes, &facts->int4_bytes);
   facts->kv_page_bytes = hy4_kv_page_bytes(geo, false);
+  facts->lane_state_bytes = 128ull << 20;
   return m;
 }
 
@@ -127,12 +128,13 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
                          .dense_quant = o->dense_quant,
                          .calib = calib,
                          .adapter = m->ad,
-                         .adapter_ov = {o->adapter_strength, o->adapter_rank, o->adapter_layers}};
+                         .adapter_ov = {o->adapter_strength, o->adapter_rank, o->adapter_layers},
+                         .lanes = o->lanes};
   e->f = hy4_forward_create(m->w, m->fds, &ho, err);
   osmos_calib_destroy(calib);
   if (!e->f)
     return e_destroy(e), NULL;
-  e->drafts = o->drafter ? HY4_DFLY_DRAFTS : 0;
+  e->drafts = hy4_dfly_max_drafts(e->f);
   const Hy4Geometry *g = &m->w->geo;
   e->round_tokens = osmos_round_tokens_for(hy4_forward_whole(e->f), g->n_experts, g->n_used, HY4_LOGIT_ROWS, 0);
   return e;
@@ -180,7 +182,7 @@ static bool s_draft_all(void *p, OsmosSeq *const *seqs, const int32_t *y, uint32
                         int32_t (*drafts)[OSMOS_MAX_BLOCK], float (*conf)[OSMOS_MAX_BLOCK], int *counts,
                         char err[OSMOS_ERR])
 {
-  _Static_assert(HY4_DFLY_DRAFTS <= OSMOS_MAX_BLOCK, "a lane's drafts within the engine's row");
+  _Static_assert(HY4_DFLY_MAX_DRAFTS <= OSMOS_MAX_BLOCK, "a lane's drafts within the engine's row");
   Eng *e = p;
   if (cum_min < HY4_DRAFT_CUM_MIN)
     cum_min = HY4_DRAFT_CUM_MIN;

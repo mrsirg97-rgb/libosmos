@@ -87,9 +87,11 @@ bool hy4_experts(Hy4Forward *f, uint64_t budget, char *err)
       return true;
     }
   }
+  const uint32_t nl = f->lanes ? f->lanes : 1u;
+  const uint64_t vres = (uint64_t)nl * hy4_seq_vram_bytes(f) + (256ull << 20);
   const ExpertsSetup s = {w->model, t, ML, E, budget, f->fixed_bytes, OSMOS_EXPERT_READERS, f->ledger, &f->bufs,
                           &f->xfds, &f->ex, &f->pinned_bytes, &f->whole, &f->exp_tab, &f->h_tab, &f->h_ex, NULL, false,
-                          0};
+                          vres};
   return experts_setup_tensors(&s, err);
 }
 

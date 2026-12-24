@@ -40,7 +40,7 @@ struct Hy4Forward
 {
   OsmosLedger *ledger;
   const Hy4Weights *w;
-  uint32_t max_tokens, max_ctx, logit_rows, ring, kring;
+  uint32_t max_tokens, max_ctx, logit_rows, ring, kring, lanes;
   uint32_t x16_tokens; /* min(max_tokens, MM_X16_ROWS_MAX) */
   uint32_t joint_most;
   bool kv8, skip_output, whole, q8, kv_full, int4, int4_dense, w4a4_experts;
@@ -248,7 +248,8 @@ static inline uint32_t hy4_type(const Hy4Forward *f, const GgufTensor *t)
   return dqt ? dqt : t->type;
 }
 
-/* Resident weights & setup (hip_hy4_resident.c) */
+/* Resident weights & setup (hip_hy4_resident.c / hip_hy4_seq.c) */
+uint64_t hy4_seq_vram_bytes(const Hy4Forward *f);
 bool hy4_as_f32(Hy4Forward *f, const GgufTensor *t, float **out, bool *needs_sync);
 bool hy4_engram_reader(Hy4Forward *f, const int *fds, char *err);
 bool hy4_experts(Hy4Forward *f, uint64_t budget, char *err);

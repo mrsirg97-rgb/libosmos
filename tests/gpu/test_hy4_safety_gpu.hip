@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <vector>
 
 extern "C" {
@@ -1126,6 +1127,232 @@ static void test_hy4_moe_dev_disjoint() {
   printf("  hy4 moe_dev disjoint from moe_dec (xq..wptr) ok\n");
 }
 
+// 14. DFly2.1 kernels: hy4_dfly_fuse012_add, hy4_dfly_lc_scale_conf, hy4_dfly_add_pick_fast (parity, 0-ULP lane invariance, NaN/Inf fail-closed)
+static void test_dfly21_kernels() {
+  // 14a. hy4_dfly_fuse012_add: R=1,2,3,7, lanes=1 vs lanes=8 bit-exact, slots >= 3 untouched, null/bounds refused
+  {
+    constexpr uint32_t LANES = 8, MAX_R = 7, D = 3072;
+    std::vector<float> h0((size_t) LANES * MAX_R * D), hf((size_t) LANES * D), g0(D), g1(D), g2(D);
+    for (size_t i = 0; i < h0.size(); i++) h0[i] = detf((uint32_t) i + 17);
+    for (size_t i = 0; i < hf.size(); i++) hf[i] = detf((uint32_t) i + 131);
+    for (uint32_t i = 0; i < D; i++) g0[i] = detf(i + 211), g1[i] = detf(i + 313), g2[i] = detf(i + 419);
+    float *dh, *dh1, *df, *dg0, *dg1, *dg2;
+    HIP_OK(hipMalloc(&dh, h0.size() * 4));
+    HIP_OK(hipMalloc(&dh1, (size_t) MAX_R * D * 4));
+    HIP_OK(hipMalloc(&df, hf.size() * 4));
+    HIP_OK(hipMalloc(&dg0, D * 4)); HIP_OK(hipMalloc(&dg1, D * 4)); HIP_OK(hipMalloc(&dg2, D * 4));
+    HIP_OK(hipMemcpy(df, hf.data(), hf.size() * 4, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(dg0, g0.data(), D * 4, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(dg1, g1.data(), D * 4, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(dg2, g2.data(), D * 4, hipMemcpyHostToDevice));
+    // Guard checks
+    CHECK(!hy4_dfly_fuse012_add(nullptr, 7, df, dg0, dg1, dg2, D, 1, nullptr));
+    CHECK(!hy4_dfly_fuse012_add(dh, 0, df, dg0, dg1, dg2, D, 1, nullptr));
+    CHECK(!hy4_dfly_fuse012_add(dh, 7, df, dg0, dg1, dg2, D, 0, nullptr));
+    CHECK(!hy4_dfly_fuse012_add(dh, 7, df, dg0, dg1, dg2, D, HY4_RUNS_MAX + 1, nullptr));
+    for (uint32_t R : {1u, 2u, 3u, 7u}) {
+      const size_t n = (size_t) LANES * R * D;
+      HIP_OK(hipMemcpy(dh, h0.data(), n * 4, hipMemcpyHostToDevice));
+      CHECK(hy4_dfly_fuse012_add(dh, R, df, dg0, dg1, dg2, D, LANES, nullptr));
+      HIP_OK(hipDeviceSynchronize());
+      std::vector<float> got(n);
+      HIP_OK(hipMemcpy(got.data(), dh, n * 4, hipMemcpyDeviceToHost));
+      for (uint32_t l = 0; l < LANES; l++) {
+        // 1-lane parity must be 0-ULP bit-exact with 8-lane
+        HIP_OK(hipMemcpy(dh1, h0.data() + (size_t) l * R * D, (size_t) R * D * 4, hipMemcpyHostToDevice));
+        CHECK(hy4_dfly_fuse012_add(dh1, R, df + (size_t) l * D, dg0, dg1, dg2, D, 1, nullptr));
+        HIP_OK(hipDeviceSynchronize());
+        std::vector<float> one((size_t) R * D);
+        HIP_OK(hipMemcpy(one.data(), dh1, (size_t) R * D * 4, hipMemcpyDeviceToHost));
+        for (uint32_t r = 0; r < R; r++) {
+          const float* gg = r == 0 ? g0.data() : (r == 1 ? g1.data() : (r == 2 ? g2.data() : nullptr));
+          for (uint32_t i = 0; i < D; i++) {
+            const size_t idx = ((size_t) l * R + r) * D + i;
+            const float ref = gg ? fmaf(gg[i], hf[(size_t) l * D + i], h0[idx]) : h0[idx];
+            CHECK(fbits(got[idx]) == fbits(one[(size_t) r * D + i]));
+            CHECK(fabsf(got[idx] - ref) <= 1e-6f);
+          }
+        }
+      }
+    }
+    HIP_OK(hipFree(dh)); HIP_OK(hipFree(dh1)); HIP_OK(hipFree(df));
+    HIP_OK(hipFree(dg0)); HIP_OK(hipFree(dg1)); HIP_OK(hipFree(dg2));
+  }
+
+  // 14b. hy4_dfly_lc_scale_conf: with/without slot_scale & conf_w, conf_with_lc, 0-ULP lane invariance, NaN fail-closed
+  {
+    constexpr uint32_t LANES = 8, R = 7, D = 3072, RANK = 128;
+    std::vector<float> hlow0((size_t) LANES * RANK), hz((size_t) LANES * R * D), hcw(D + RANK);
+    for (size_t i = 0; i < hlow0.size(); i++) hlow0[i] = detf((uint32_t) i + 503);
+    for (size_t i = 0; i < hz.size(); i++) hz[i] = detf((uint32_t) i + 607);
+    for (size_t i = 0; i < hcw.size(); i++) hcw[i] = detf((uint32_t) i + 709) * 0.02f;
+    const float hsc = 1.2344f, bias = -0.05f;
+    float *dlow, *dlow1, *dsc, *dz, *dcw, *dout, *dout1;
+    HIP_OK(hipMalloc(&dlow, hlow0.size() * 4));
+    HIP_OK(hipMalloc(&dlow1, RANK * 4));
+    HIP_OK(hipMalloc(&dsc, 4));
+    HIP_OK(hipMalloc(&dz, hz.size() * 4));
+    HIP_OK(hipMalloc(&dcw, hcw.size() * 4));
+    HIP_OK(hipMalloc(&dout, LANES * 4));
+    HIP_OK(hipMalloc(&dout1, 4));
+    HIP_OK(hipMemcpy(dsc, &hsc, 4, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(dz, hz.data(), hz.size() * 4, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(dcw, hcw.data(), hcw.size() * 4, hipMemcpyHostToDevice));
+    // Guards
+    CHECK(!hy4_dfly_lc_scale_conf(nullptr, RANK, dsc, dz, R * D, D, dcw, bias, true, 1, dout, nullptr));
+    CHECK(!hy4_dfly_lc_scale_conf(dlow, RANK, dsc, dz, R * D, D, dcw, NAN, true, 1, dout, nullptr));
+    CHECK(!hy4_dfly_lc_scale_conf(dlow, RANK, dsc, nullptr, R * D, D, dcw, bias, true, 1, dout, nullptr));
+    CHECK(hy4_dfly_lc_scale_conf(dlow, RANK, nullptr, nullptr, 0, 0, nullptr, 0.0f, false, 1, nullptr, nullptr));
+    // Full DFly2.1 path (slot_scale + conf_with_lc=true, slot=3)
+    HIP_OK(hipMemcpy(dlow, hlow0.data(), hlow0.size() * 4, hipMemcpyHostToDevice));
+    CHECK(hy4_dfly_lc_scale_conf(dlow, RANK, dsc, dz + 3 * D, R * D, D, dcw, bias, true, LANES, dout, nullptr));
+    HIP_OK(hipDeviceSynchronize());
+    std::vector<float> got_low(hlow0.size()), got_c(LANES);
+    HIP_OK(hipMemcpy(got_low.data(), dlow, got_low.size() * 4, hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(got_c.data(), dout, LANES * 4, hipMemcpyDeviceToHost));
+    for (uint32_t l = 0; l < LANES; l++) {
+      HIP_OK(hipMemcpy(dlow1, hlow0.data() + (size_t) l * RANK, RANK * 4, hipMemcpyHostToDevice));
+      CHECK(hy4_dfly_lc_scale_conf(dlow1, RANK, dsc, dz + ((size_t) l * R + 3) * D, R * D, D, dcw, bias, true, 1,
+                                   dout1, nullptr));
+      HIP_OK(hipDeviceSynchronize());
+      std::vector<float> one_low(RANK);
+      float one_c = 0;
+      HIP_OK(hipMemcpy(one_low.data(), dlow1, RANK * 4, hipMemcpyDeviceToHost));
+      HIP_OK(hipMemcpy(&one_c, dout1, 4, hipMemcpyDeviceToHost));
+      CHECK(fbits(got_c[l]) == fbits(one_c));
+      double dot = bias;
+      for (uint32_t i = 0; i < D; i++) dot += (double) hz[((size_t) l * R + 3) * D + i] * (double) hcw[i];
+      for (uint32_t j = 0; j < RANK; j++) {
+        const float sv = hlow0[(size_t) l * RANK + j] * hsc;
+        CHECK(fbits(got_low[(size_t) l * RANK + j]) == fbits(one_low[j]));
+        CHECK(fabsf(got_low[(size_t) l * RANK + j] - sv) <= 1e-6f);
+        dot += (double) sv * (double) hcw[D + j];
+      }
+      const float ref_c = (float) (1.0 / (1.0 + exp(-dot)));
+      CHECK(fabsf(got_c[l] - ref_c) <= 1e-5f);
+    }
+    // NaN in lc_low -> confidence_head outputs NaN (fails closed in draft_accept)
+    std::vector<float> hnan = hlow0;
+    hnan[17] = NAN;
+    HIP_OK(hipMemcpy(dlow1, hnan.data(), RANK * 4, hipMemcpyHostToDevice));
+    CHECK(hy4_dfly_lc_scale_conf(dlow1, RANK, dsc, dz, R * D, D, dcw, bias, true, 1, dout1, nullptr));
+    HIP_OK(hipDeviceSynchronize());
+    float cn = 0;
+    HIP_OK(hipMemcpy(&cn, dout1, 4, hipMemcpyDeviceToHost));
+    CHECK(std::isnan(cn));
+    HIP_OK(hipFree(dlow)); HIP_OK(hipFree(dlow1)); HIP_OK(hipFree(dsc));
+    HIP_OK(hipFree(dz)); HIP_OK(hipFree(dcw)); HIP_OK(hipFree(dout)); HIP_OK(hipFree(dout1));
+  }
+
+  // 14c. hy4_dfly_add_pick_fast: strided base + delta parity, 0-ULP lane invariance, ties, NaN/Inf fail-closed
+  {
+    constexpr uint32_t V = 120832, LANES = 4, R = 7, SLOT = 4;
+    std::vector<float> hbase((size_t) LANES * R * V), hdelta((size_t) LANES * V);
+    for (size_t i = 0; i < hbase.size(); i++) hbase[i] = detf((uint32_t) i + 811) * 4.0f;
+    for (size_t i = 0; i < hdelta.size(); i++) hdelta[i] = detf((uint32_t) i + 919) * 2.0f;
+    // Lane 0: clear winner at 77777; Lane 1: tie at 500 and 99000 -> must pick 500; Lane 2: isolated NaN; Lane 3: +Inf
+    hbase[(0 * R + SLOT) * V + 77777] = 10.0f; hdelta[0 * V + 77777] = 9.0f;
+    hbase[(1 * R + SLOT) * V + 500] = 12.0f;   hdelta[1 * V + 500] = 5.0f;
+    hbase[(1 * R + SLOT) * V + 99000] = 11.0f; hdelta[1 * V + 99000] = 6.0f;
+    hdelta[2 * V + (V - 13)] = NAN;
+    hbase[(3 * R + SLOT) * V + 42] = INFINITY;
+    float *dbase, *ddelta, *dsum, *dp1, *dp2, *dp_one;
+    int32_t *di1, *di2, *di_one;
+    void *dscr;
+    HIP_OK(hipMalloc(&dbase, hbase.size() * 4));
+    HIP_OK(hipMalloc(&ddelta, hdelta.size() * 4));
+    HIP_OK(hipMalloc(&dsum, hdelta.size() * 4));
+    HIP_OK(hipMalloc(&di1, LANES * 4)); HIP_OK(hipMalloc(&di2, LANES * 4)); HIP_OK(hipMalloc(&di_one, 4));
+    HIP_OK(hipMalloc(&dp1, LANES * 4)); HIP_OK(hipMalloc(&dp2, LANES * 4)); HIP_OK(hipMalloc(&dp_one, 4));
+    HIP_OK(hipMalloc(&dscr, hy4_dfly_pick_scratch(LANES)));
+    HIP_OK(hipMemcpy(dbase, hbase.data(), hbase.size() * 4, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(ddelta, hdelta.data(), hdelta.size() * 4, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(dsum, ddelta, hdelta.size() * 4, hipMemcpyDeviceToDevice));
+    CHECK(!hy4_dfly_add_pick_fast(dbase, V - 1, ddelta, V, LANES, di2, dp2, dscr, nullptr));
+    CHECK(ops_add_strided(dsum, V, dbase + (size_t) SLOT * V, R * V, V, LANES, nullptr));
+    CHECK(hy4_dfly_pick_fast(dsum, V, LANES, di1, dp1, dscr, nullptr));
+    CHECK(hy4_dfly_add_pick_fast(dbase + (size_t) SLOT * V, R * V, ddelta, V, LANES, di2, dp2, dscr, nullptr));
+    HIP_OK(hipDeviceSynchronize());
+    int32_t i1[LANES], i2[LANES];
+    float p1[LANES], p2[LANES];
+    HIP_OK(hipMemcpy(i1, di1, sizeof i1, hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(i2, di2, sizeof i2, hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(p1, dp1, sizeof p1, hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(p2, dp2, sizeof p2, hipMemcpyDeviceToHost));
+    CHECK(i1[0] == 77777 && i2[0] == 77777 && fbits(p1[0]) == fbits(p2[0]));
+    CHECK(i1[1] == 500 && i2[1] == 500 && fbits(p1[1]) == fbits(p2[1]));
+    CHECK(i1[2] == -1 && i2[2] == -1 && p2[2] == 0.0f);
+    CHECK(i1[3] == -1 && i2[3] == -1 && p2[3] == 0.0f);
+    // Single-lane vs 4-lane 0-ULP bit-exact check
+    for (uint32_t l = 0; l < LANES; l++) {
+      CHECK(hy4_dfly_add_pick_fast(dbase + ((size_t) l * R + SLOT) * V, R * V, ddelta + (size_t) l * V, V, 1, di_one,
+                                   dp_one, dscr, nullptr));
+      HIP_OK(hipDeviceSynchronize());
+      int32_t io = 0; float po = 0;
+      HIP_OK(hipMemcpy(&io, di_one, 4, hipMemcpyDeviceToHost));
+      HIP_OK(hipMemcpy(&po, dp_one, 4, hipMemcpyDeviceToHost));
+      CHECK(io == i2[l] && fbits(po) == fbits(p2[l]));
+    }
+    HIP_OK(hipFree(dbase)); HIP_OK(hipFree(ddelta)); HIP_OK(hipFree(dsum));
+    HIP_OK(hipFree(di1)); HIP_OK(hipFree(di2)); HIP_OK(hipFree(di_one));
+    HIP_OK(hipFree(dp1)); HIP_OK(hipFree(dp2)); HIP_OK(hipFree(dp_one));
+    HIP_OK(hipFree(dscr));
+  }
+  printf("  DFly2.1 kernels (fuse012_add, lc_scale_conf, add_pick_fast) parity & fail-closed ok\n");
+}
+
+// 15. DFly2.1 loader fail-closed guards (missing/both corrections, incomplete fuse012, bad slot_scale)
+static void test_dfly21_loader_guards() {
+  auto write_st = [](const std::string& path, const std::vector<std::pair<std::string, std::vector<uint64_t>>>& ts) {
+    std::string hdr = "{";
+    uint64_t off = 0;
+    for (size_t i = 0; i < ts.size(); i++) {
+      uint64_t elems = 1;
+      for (auto d : ts[i].second) elems *= d;
+      uint64_t bytes = elems * 2;
+      if (i) hdr += ",";
+      hdr += "\"" + ts[i].first + "\":{\"dtype\":\"BF16\",\"shape\":[";
+      for (size_t j = 0; j < ts[i].second.size(); j++) hdr += (j ? "," : "") + std::to_string(ts[i].second[j]);
+      hdr += "],\"data_offsets\":[" + std::to_string(off) + "," + std::to_string(off + bytes) + "]}";
+      off += bytes;
+    }
+    hdr += "}";
+    FILE* fp = fopen(path.c_str(), "wb");
+    CHECK(fp);
+    uint64_t hlen = hdr.size();
+    CHECK(fwrite(&hlen, 8, 1, fp) == 1 && fwrite(hdr.data(), 1, hlen, fp) == hlen);
+    std::vector<uint8_t> z(off, 0);
+    if (off) CHECK(fwrite(z.data(), 1, off, fp) == off);
+    fclose(fp);
+  };
+  Hy4Weights w = {};
+  Hy4Geometry* g = &w.geo;
+  g->n_layers = 42; g->n_embd = 3072; g->n_vocab = 120832; g->q_lora = 1024; g->kv_lora = 512;
+  g->nope_dim = 192; g->rope_dim = 64; g->v_dim = 256; g->ix_pool = 4; g->ix_topk = 2048;
+  for (int l = 0; l < 42; l++) g->sliding[l] = true, g->n_heads[l] = 64;
+  for (int tl : {25, 29, 33, 37, 41}) g->sliding[tl] = false, g->n_heads[tl] = 32;
+  Hy4Forward f = {};
+  f.w = &w; f.max_tokens = 16; f.max_ctx = 256;
+  for (int l = 0; l < HY4_MAX_LAYERS; l++) f.dfly_slot[l] = -1;
+  CHECK(hy4_dfly_max_drafts(&f) == 0u);
+  CHECK(hy4_dfly_max_drafts(nullptr) == 0u);
+  const std::string p = "/tmp/test_hy4_safety_dfly21_" + std::to_string((unsigned long long)(uintptr_t)&f) + ".safetensors";
+  char err[OSMOS_ERR] = "";
+  write_st(p, {{"model.dfly_layers.final_norm.weight", {3072}}});
+  CHECK(!hy4_dfly_load(&f, p.c_str(), false, err) && strstr(err, "missing") != nullptr && !f.dfly);
+  write_st(p, {{"model.dfly_layers.hidden_correction.gate_proj.weight", {3072, 6144}},
+               {"model.dfly_layers.logit_correction.gate_proj.weight", {3072, 6144}}});
+  CHECK(!hy4_dfly_load(&f, p.c_str(), false, err) && strstr(err, "both") != nullptr && !f.dfly);
+  write_st(p, {{"model.dfly_layers.logit_correction.gate_proj.weight", {3072, 6144}},
+               {"model.dfly_layers.mtp_fusion.gate1", {3072}}});
+  CHECK(!hy4_dfly_load(&f, p.c_str(), false, err) && strstr(err, "fuse012") != nullptr && !f.dfly);
+  write_st(p, {{"model.dfly_layers.logit_correction.gate_proj.weight", {3072, 6144}},
+               {"model.dfly_layers.logit_correction.slot_scale", {8}}});
+  CHECK(!hy4_dfly_load(&f, p.c_str(), false, err) && strstr(err, "slot_scale") != nullptr && !f.dfly);
+  remove(p.c_str());
+  printf("  DFly2.1 loader fail-closed guards ok\n");
+}
+
 int main() {
   printf("test_hy4_safety_gpu:\n");
   test_forward_null_guards();
@@ -1141,6 +1368,8 @@ int main() {
   test_wave_b_parity();
   test_wave_cd_parity();
   test_commit5_hardening();
+  test_dfly21_kernels();
+  test_dfly21_loader_guards();
   printf("test_hy4_safety_gpu: ALL PASS\n");
   return 0;
 }

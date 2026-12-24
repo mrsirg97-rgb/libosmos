@@ -72,8 +72,8 @@ int main(int argc, char** argv) {
   const char* dfly = getenv("DFLY");
   const double t0 = now();
   const bool nll_mode = getenv("NLL") != nullptr;
-  const Hy4Options o = {S, P + D + 2 * HY4_DFLY_DRAFTS + HY4_MAX_BACK,
-                        nll_mode ? S : dfly ? (uint32_t) HY4_DFLY_DRAFTS + 1 : 1u,
+  const Hy4Options o = {S, P + D + 2 * HY4_DFLY_MAX_DRAFTS + HY4_MAX_BACK,
+                        nll_mode ? S : dfly ? (uint32_t) HY4_DFLY_MAX_DRAFTS + 1 : 1u,
                        getenv("KV_F32") != nullptr, getenv("HEAD_Q8") != nullptr,  // (KV_F32: F32 cache; else Q8_0)
                        getenv("BUDGET") ? (uint64_t) (atof(getenv("BUDGET")) * (1ull << 30)) : FIT_BUDGET_NOW,
                        nullptr, dfly, !getenv("DFLY_BF16")};  // (DFly2 made with the forward)
@@ -148,8 +148,9 @@ int main(int argc, char** argv) {
   CHECK(hy4_greedy(f, n - 1, 1, &next, err));  /* the step's last row: its one kept */
   const double t3 = now();
   uint32_t rounds = 0, accepted = 0, drafted = 0;
+  const uint32_t max_drafts = hy4_dfly_max_drafts(f);
   const bool stats = getenv("STATS") != nullptr;  // (each draft reached: its acceptance by place and by probability)
-  uint32_t reach[HY4_DFLY_DRAFTS] = {}, hit[HY4_DFLY_DRAFTS] = {}, bin_n[10] = {}, bin_hit[10] = {};
+  uint32_t reach[HY4_DFLY_MAX_DRAFTS] = {}, hit[HY4_DFLY_MAX_DRAFTS] = {}, bin_n[10] = {}, bin_hit[10] = {};
   for (uint32_t d = 0; d < D;) {
     if (!dfly) {
       CHECK(hy4_step(f, s, &next, 1, 1, err) && hy4_greedy(f, 0, 1, &next, err));
@@ -158,9 +159,9 @@ int main(int argc, char** argv) {
       for (uint64_t i = 0; i < (uint64_t) V * 4; i++) lhash = (lhash ^ lb[i]) * 1099511628211ull;
       continue;
     }
-    int32_t tok[1 + HY4_DFLY_DRAFTS], pick[1 + HY4_DFLY_DRAFTS];
-    float conf[HY4_DFLY_DRAFTS];
-    const int k = hy4_seq_draft(f, s, next, HY4_DFLY_DRAFTS, 0.0f, getenv("CUM") ? (float) atof(getenv("CUM")) : 0.0f,
+    int32_t tok[1 + HY4_DFLY_MAX_DRAFTS], pick[1 + HY4_DFLY_MAX_DRAFTS];
+    float conf[HY4_DFLY_MAX_DRAFTS];
+    const int k = hy4_seq_draft(f, s, next, max_drafts, 0.0f, getenv("CUM") ? (float) atof(getenv("CUM")) : 0.0f,
                                 tok + 1, conf, err);
     CHECK(k >= 0);
     tok[0] = next;
@@ -178,8 +179,8 @@ int main(int argc, char** argv) {
     rounds++, accepted += (uint32_t) a, drafted += (uint32_t) k;
   }
   const double t4 = now();
-  for (int j = 0; stats && j < HY4_DFLY_DRAFTS; j++)
-    std::printf("draft %d: reached %u, accepted %u (%.0f%%)\n", j + 1, reach[j], hit[j], 100.0 * hit[j] / (reach[j] ? reach[j] : 1));
+  for (uint32_t j = 0; stats && j < max_drafts; j++)
+    std::printf("draft %u: reached %u, accepted %u (%.0f%%)\n", j + 1, reach[j], hit[j], 100.0 * hit[j] / (reach[j] ? reach[j] : 1));
   for (int b = 0; stats && b < 10; b++)
     if (bin_n[b]) std::printf("p %.1f-%.1f: %u reached, %.0f%% accepted\n", b / 10.0, (b + 1) / 10.0, bin_n[b], 100.0 * bin_hit[b] / bin_n[b]);
   if (dfly)

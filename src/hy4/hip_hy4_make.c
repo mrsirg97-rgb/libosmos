@@ -48,8 +48,8 @@ void hy4_forward_destroy(Hy4Forward *f)
     for (int k = 0; k < 24; k++)
       fprintf(stderr, "  %-14s %7.2f ms a %s step\n", part[k], 1e3 * f->pf.part_s[k] / (double)f->pf.dsteps,
               f->pf.on > 2 ? "prompt" : "decode");
-    static const char *const dpart[4] = {"draft: embed, fusion", "draft: 5 layers", "draft: corrections x5",
-                                         "draft: head + pick x5"};
+    static const char *const dpart[4] = {"draft: embed, fusion", "draft: 5 layers", "draft: corrections",
+                                         "draft: head + pick"};
     for (int k = 0; f->pf.drafts && k < 4; k++)
       fprintf(stderr, "  %-22s %7.2f ms a draft\n", dpart[k], 1e3 * f->pf.part_s[24 + k] / (double)f->pf.drafts);
   }
@@ -195,6 +195,7 @@ Hy4Forward *hy4_forward_create(const Hy4Weights *w, const int *fds, const Hy4Opt
   f->ledger = o->ledger, f->bufs.ledger = o->ledger;
   const Hy4Geometry *g = &w->geo;
   f->w = w, f->max_tokens = o->max_tokens, f->max_ctx = o->max_ctx, f->kv8 = !o->kv_f32;
+  f->lanes = o->lanes;
   f->logit_rows = o->logit_rows && o->logit_rows < o->max_tokens ? o->logit_rows : o->max_tokens;
   f->x16_tokens = o->max_tokens < MM_X16_ROWS_MAX ? o->max_tokens : MM_X16_ROWS_MAX;
   f->ring = (uint32_t)g->window + o->max_tokens + HY4_MAX_BACK;

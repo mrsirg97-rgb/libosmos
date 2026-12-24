@@ -34,7 +34,7 @@ uint64_t hy4_kv_page_bytes(const Hy4Geometry *g, bool kv_f32)
 static uint32_t sparse_max_keys(const Hy4Geometry *g)
 {
   const uint32_t top = (uint32_t)(g->ix_topk / g->ix_pool);
-  const uint32_t rows = HY4_DFLY_DRAFTS + 1;
+  const uint32_t rows = HY4_DFLY_MAX_ROWS;
   const uint64_t cap = (uint64_t)top + ((uint64_t)rows + (uint32_t)g->ix_pool - 1) / (uint32_t)g->ix_pool + 1;
   const uint64_t mk = cap * (uint64_t)g->ix_pool;
   return mk < HY4_MLA_MAX_KEYS ? (uint32_t)mk : HY4_MLA_MAX_KEYS;

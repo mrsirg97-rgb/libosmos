@@ -8,6 +8,31 @@
 #include "osmos/gpu/hy4_ops.h"
 #include "osmos/run/gpu.h"
 
+uint64_t hy4_seq_vram_bytes(const Hy4Forward *f)
+{
+  if (!f)
+    return 0;
+  const Hy4Geometry *g = &f->w->geo;
+  const uint64_t row = hy4_mla_row_bytes((uint32_t)g->kv_lora, (uint32_t)g->rope_dim, f->kv8);
+  const uint64_t sw_each = gpu_arena_align((uint64_t)f->ring * row);
+  const uint64_t sp_each = gpu_arena_align((uint64_t)f->kring * (uint64_t)g->ix_dim * F);
+  uint64_t n_sw = 0, n_sp = 0;
+  for (int l = 0; l < g->n_layers; l++)
+    if (g->sliding[l])
+      n_sw++;
+    else
+      n_sp++;
+  uint64_t b = kv_pages_for(f->max_ctx, KV_PAGE_TOKENS) * 4ull + n_sw * sw_each + n_sp * sp_each;
+  if (f->dfly)
+  {
+    const uint64_t top = (uint64_t)(g->ix_topk / g->ix_pool);
+    b += gpu_arena_align((uint64_t)HY4_DFLY_LAYERS * HY4_DFLY_KEEP * top * 4) +
+         gpu_arena_align((uint64_t)HY4_DFLY_LAYERS * HY4_DFLY_KEEP * 4) +
+         gpu_arena_align((uint64_t)HY4_DFLY_KEEP * (uint64_t)g->n_embd * F);
+  }
+  return b + 4u * GPU_BUFS_PAD;
+}
+
 Hy4Seq *hy4_seq_create(Hy4Forward *f, char err[OSMOS_ERR])
 {
   osmos_clear(err);
