@@ -811,7 +811,10 @@ static void group_swiglu_case() {
         {43u, 32u, 33u, 128u, 2048u, "MXFP8"},
         {23u, 256u, 136u, 128u, 2048u, "IQ4_XS"},
         {18u, 256u, 98u, 128u, 2048u, "IQ3_XXS"},
+        {12u, 256u, 144u, 128u, 1536u, "Q4_K_hy4"},
         {12u, 256u, 144u, 128u, 2048u, "Q4_K"},
+        {11u, 256u, 110u, 128u, 1536u, "Q3_K_short"},
+        {11u, 256u, 110u, 128u, 2048u, "Q3_K"},
         {13u, 256u, 176u, 128u, 2048u, "Q5_K"},
         {14u, 256u, 210u, 128u, 2048u, "Q6_K"},
         {10u, 256u, 84u, 128u, 2048u, "Q2_K"},
@@ -845,6 +848,8 @@ static void group_swiglu_case() {
             } else if (sc.type == 12u || sc.type == 13u) {
               std::memcpy(p, &h, 2);
               std::memcpy(p + 2, &h, 2);
+            } else if (sc.type == 11u) {
+              std::memcpy(p + 108, &h, 2);
             } else if (sc.type == 14u) {
               std::memcpy(p + 208, &h, 2);
             } else if (sc.type == 10u) {

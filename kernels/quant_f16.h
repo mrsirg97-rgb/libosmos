@@ -879,9 +879,15 @@ __device__ __attribute__((always_inline)) inline void decode_hn(const uint8_t* b
   } else if constexpr (T == kQ4_K && N > 1) {
     static_assert(N == 2 || N == 4, "a run within one group");
     const int g = k / 4, l0 = (k % 4) * kChunk, h = 8 * (g % 4);
+#if defined(__CUDACC__)
+    const uint32_t dd = __ldg((const uint32_t*) b);
+    const uint32_t a0 = __ldg((const uint32_t*) (b + 4)) >> h, a1 = __ldg((const uint32_t*) (b + 8)) >> h,
+                   a2 = __ldg((const uint32_t*) (b + 12)) >> h;
+#else
     const uint32_t dd = *(const uint32_t*) b;
     const uint32_t a0 = *(const uint32_t*) (b + 4) >> h, a1 = *(const uint32_t*) (b + 8) >> h,
                    a2 = *(const uint32_t*) (b + 12) >> h;
+#endif
     const uint32_t s = g < 4 ? a0 & 0x3F : (a2 & 0x0F) | ((a0 >> 2) & 0x30);
     const uint32_t m = g < 4 ? a1 & 0x3F : ((a2 >> 4) & 0x0F) | ((a1 >> 2) & 0x30);
     const float d = mul(f16(dd & 0xFFFF), (float) s), ndm = -mul(f16(dd >> 16), (float) m);
@@ -889,7 +895,11 @@ __device__ __attribute__((always_inline)) inline void decode_hn(const uint8_t* b
     uint32_t q[2 * N];
     #pragma unroll
     for (int i = 0; i < N / 2; i++) {
+#if defined(__CUDACC__)
+      const uint4 w = __ldg((const uint4*) (b + 16 + (g / 2) * 32 + l0 + 16 * i));
+#else
       const uint4 w = *(const uint4*) (b + 16 + (g / 2) * 32 + l0 + 16 * i);
+#endif
       q[4 * i] = (w.x >> sh) & 0x0F0F0F0Fu, q[4 * i + 1] = (w.y >> sh) & 0x0F0F0F0Fu;
       q[4 * i + 2] = (w.z >> sh) & 0x0F0F0F0Fu, q[4 * i + 3] = (w.w >> sh) & 0x0F0F0F0Fu;
     }
@@ -1402,13 +1412,18 @@ struct RawRun<kFP8_128, 4> {
 
 template <>
 struct RawRun<kQ8_0, 4> {
-  static constexpr bool kSplit = !osmos_cuda;
+  static constexpr bool kSplit = true;
   static constexpr bool kSplitOneBuf = !osmos_cuda;
   uint16_t d_bits;
   uint32_t qw[8];
   __device__ __forceinline__ void load(const uint8_t* b, int k) {
+#if defined(__CUDACC__)
+    (void) k;
+    ldg_q8_block4(b, d_bits, qw);
+#else
     d_bits = (uint16_t) ld16(b);
     __builtin_memcpy(qw, b + 2 + k * kChunk, sizeof qw);
+#endif
   }
   __device__ __forceinline__ void decode(h8* out) const {
     const uint32_t d2 = osmos_f16_splat(d_bits);
@@ -1420,6 +1435,110 @@ struct RawRun<kQ8_0, 4> {
       osmos_q8_dequant4_u32(qw[2 * i + 1], d2, lo1, hi1);
       o[0] = lo0, o[1] = hi0, o[2] = lo1, o[3] = hi1;
       out[i] = __builtin_bit_cast(h8, o);
+    }
+  }
+};
+
+template <>
+struct RawRun<kQ4_K, 2> {
+  static constexpr bool kSplit = true;
+  static constexpr bool kSplitOneBuf = !osmos_cuda;
+  uint32_t dd, a0, a1, a2;
+  uint4 w;
+  int g;
+  __device__ __forceinline__ void load(const uint8_t* b, int k) {
+    g = k >> 2;
+    const int l0 = (k & 3) * kChunk;
+#if defined(__CUDACC__)
+    dd = __ldg((const uint32_t*) b);
+    a0 = __ldg((const uint32_t*) (b + 4));
+    a1 = __ldg((const uint32_t*) (b + 8));
+    a2 = __ldg((const uint32_t*) (b + 12));
+    w = __ldg((const uint4*) (b + 16 + (g >> 1) * 32 + l0));
+#else
+    dd = *(const uint32_t*) b;
+    a0 = *(const uint32_t*) (b + 4);
+    a1 = *(const uint32_t*) (b + 8);
+    a2 = *(const uint32_t*) (b + 12);
+    w = *(const uint4*) (b + 16 + (g >> 1) * 32 + l0);
+#endif
+  }
+  __device__ __forceinline__ void decode(h8* out) const {
+    const int h = 8 * (g & 3);
+    const uint32_t b0 = a0 >> h, b1 = a1 >> h, b2 = a2 >> h;
+    const uint32_t s = g < 4 ? b0 & 0x3Fu : (b2 & 0x0Fu) | ((b0 >> 2) & 0x30u);
+    const uint32_t m = g < 4 ? b1 & 0x3Fu : ((b2 >> 4) & 0x0Fu) | ((b1 >> 2) & 0x30u);
+    const float d = mul(f16(dd & 0xFFFFu), (float) s), ndm = -mul(f16(dd >> 16), (float) m);
+    const uint32_t sh = 4u * (uint32_t) (g & 1);
+    const uint32_t q[4] = {(w.x >> sh) & 0x0F0F0F0Fu, (w.y >> sh) & 0x0F0F0F0Fu,
+                           (w.z >> sh) & 0x0F0F0F0Fu, (w.w >> sh) & 0x0F0F0F0Fu};
+#pragma unroll
+    for (int i = 0; i < 2; i++)
+#pragma unroll
+      for (int j = 0; j < kChunk; j++) {
+        float v = __fmaf_rn(d, (float) ((q[2 * i + j / 4] >> (8 * (j % 4))) & 0xFFu), ndm);
+        osmos_keep(v);
+        out[i][j] = (_Float16) v;
+      }
+  }
+};
+
+template <>
+struct RawRun<kQ3_K, 2> {
+  static constexpr bool kSplit = true;
+  static constexpr bool kSplitOneBuf = !osmos_cuda;
+  uint16_t d_u;
+  uint8_t sc_lo, sc_hi, meta;
+  uint64_t qs0, qs1, hm0, hm1;
+  __device__ __forceinline__ void load(const uint8_t* b, int k) {
+    const int n = k >> 4, r = k & 15, j = r >> 2, sub = (r >> 1) & 1;
+    const int bit = 4 * n + j;
+    const int g = 8 * n + 2 * j + sub, grp = g >> 2, w = g & 3;
+    meta = (uint8_t) ((j & 3) | ((bit & 7) << 2) | ((grp & 7) << 5));
+    const uint8_t* sc = b + 96;
+#if defined(__CUDACC__)
+    d_u = __ldg((const uint16_t*) (b + 108));
+    sc_lo = __ldg(sc + ((grp & 1) ? (4 + w) : w));
+    sc_hi = __ldg(sc + 8 + w);
+    qs0 = ldg64_u(b + 32 + 32 * n + 16 * sub);
+    qs1 = ldg64_u(b + 32 + 32 * n + 16 * sub + 8);
+    hm0 = ldg64_u(b + 16 * sub);
+    hm1 = ldg64_u(b + 16 * sub + 8);
+#else
+    d_u = (uint16_t) ld16(b + 108);
+    sc_lo = sc[(grp & 1) ? (4 + w) : w];
+    sc_hi = sc[8 + w];
+    qs0 = ld64_u(b + 32 + 32 * n + 16 * sub);
+    qs1 = ld64_u(b + 32 + 32 * n + 16 * sub + 8);
+    hm0 = ld64_u(b + 16 * sub);
+    hm1 = ld64_u(b + 16 * sub + 8);
+#endif
+  }
+  __device__ __forceinline__ void decode(h8* out) const {
+    const int j = meta & 3, bit = (meta >> 2) & 7, grp = (meta >> 5) & 7;
+    const float d0 = f16(d_u);
+    const int low = ((int) sc_lo >> ((grp & 2) ? 4 : 0)) & 0x0F;
+    const int sc6 = low | ((((int) sc_hi >> (2 * grp)) & 0x03) << 4);
+    uint32_t lo0, lo1, hi0, hi1;
+    q3k_lut_h(mul(d0, (float) (sc6 - 32)), lo0, lo1, hi0, hi1);
+#pragma unroll
+    for (int c2 = 0; c2 < 2; c2++) {
+      const uint64_t qs64 = c2 ? qs1 : qs0;
+      const uint64_t hm64 = c2 ? hm1 : hm0;
+      const uint32_t q0 =
+          (((uint32_t) qs64 >> (2 * j)) & 0x03030303u) | ((((uint32_t) hm64 >> bit) & 0x01010101u) << 2);
+      const uint32_t q1 =
+          (((uint32_t) (qs64 >> 32) >> (2 * j)) & 0x03030303u) | ((((uint32_t) (hm64 >> 32) >> bit) & 0x01010101u) << 2);
+      u4 o;
+#pragma unroll
+      for (int ww = 0; ww < 2; ww++) {
+        const uint32_t c = ww ? q1 : q0;
+        const uint32_t lo = osmos_perm(lo1, lo0, c);
+        const uint32_t hi = osmos_perm(hi1, hi0, c);
+        o[2 * ww] = osmos_perm(hi, lo, 0x05010400u);
+        o[2 * ww + 1] = osmos_perm(hi, lo, 0x07030602u);
+      }
+      out[c2] = __builtin_bit_cast(h8, o);
     }
   }
 };

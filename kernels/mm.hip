@@ -1174,10 +1174,20 @@ bool group_swiglu_launch_shape(const void* const* wg, const void* const* wu, con
                                const int32_t* gidx, const float* scale, const float* su_scale, const uint32_t* yoff,
                                float lim, float ucap, void* xe16, int32_t* overflow, hipStream_t s) {
 #if !defined(__CUDACC__)
-  // On CUDA, <2,2,2,4> holds 128 acc+run regs and spills 8-16 B across 22 types; <2,1,2,4> is STACK:0 across all types.
   if (max_cnt > 4 * mm::kTile) {
     constexpr uint32_t BM = mm::kTile * kGroupGemmRm * kGroupGemmWr, BN = mm::kTile * kGroupGemmRn * kGroupGemmWc;
     mm::group_gemm_swiglu_kernel<T, S, kGroupGemmRm, kGroupGemmRn, kGroupGemmWr, kGroupGemmWc, INK2>
+        <<<dim3(rows / BM, n_mat, (max_cnt + BN - 1) / BN), 256, 0, s>>>(
+            (const uint8_t* const*) wg, (const uint8_t* const*) wu, cnt, rows, cols, (const _Float16*) x16, xoff, gidx,
+            scale, su_scale, yoff, lim, ucap, (_Float16*) xe16, overflow);
+    return hipGetLastError() == hipSuccess;
+  }
+#else
+  // On CUDA, <1,2,2,4> (BM=32, BN=128) keeps 64 acc+run regs (STACK:0, 2 CTAs/SM), decodes gate+up in parallel across
+  // half-blocks with 18 KB double-buffered LDS, and reads cold weights 1x instead of 2x for 65..128-token experts.
+  if (max_cnt > 4 * mm::kTile) {
+    constexpr uint32_t BM = mm::kTile * 1 * 2, BN = mm::kTile * 2 * 4;
+    mm::group_gemm_swiglu_kernel<T, S, 1, 2, 2, 4, INK2>
         <<<dim3(rows / BM, n_mat, (max_cnt + BN - 1) / BN), 256, 0, s>>>(
             (const uint8_t* const*) wg, (const uint8_t* const*) wu, cnt, rows, cols, (const _Float16*) x16, xoff, gidx,
             scale, su_scale, yoff, lim, ucap, (_Float16*) xe16, overflow);

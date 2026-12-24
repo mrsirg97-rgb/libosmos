@@ -164,7 +164,7 @@ __global__ __launch_bounds__(128 * G) void mla_mm_kernel(const float* qa, const 
   // the Q8_0 cache's next tile in registers while this one's computed: a thread its key's (threadIdx.x % 16: the
   // items key-fastest - V^T's writes consecutive halves, K's rows on distinct banks) 4 codes and their block's d an
   // item, and its rope part's float4s
-  constexpr bool kPrefetchQ8 = !osmos_cuda && G >= 4;  // G=1/2 (and CUDA 512-thread 128-reg cap) avoid prefetch spill
+  constexpr bool kPrefetchQ8 = (G >= 2);  // G=2..4 overlap Q8_0 KV loads behind QK+PV WMMAs (G=1 kQ8Items=16 avoids spill)
   constexpr uint32_t kQ8Items = kMlaKeys * (HY4_MLA_MAX_LATENT / 32) * 8 / kT, kRopeItems = (kMlaKeys * 16 + kT - 1) / kT;
   const uint32_t lb = latent / 32, r4 = rope_dim / 4, kk = threadIdx.x % kMlaKeys;
   uint32_t cq[kPrefetchQ8 ? kQ8Items : 1];
