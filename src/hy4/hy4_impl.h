@@ -36,6 +36,11 @@
 #define HY4_SCORE_ROWS 256
 #define HY4_DFLY_KEEP (HY4_MAX_BACK + 1)
 
+typedef struct Hy4RamBatch
+{
+  uint64_t lo, hi; /* contiguous [lo, hi) byte range inside f->ex.slots for one bulk H2D DMA staging pass */
+} Hy4RamBatch;
+
 struct Hy4Forward
 {
   OsmosLedger *ledger;
@@ -135,6 +140,21 @@ struct Hy4Forward
   void *x16_moe, *xe16;
   uint8_t *moe_dev;
   uint64_t moe_dev_cap;
+  /* Tier-1 pinned RAM -> VRAM double-buffered async DMA staging for MoE prefill (reuses idle eg_u & eg_h) */
+  uint8_t *moe_stage_vram[2];
+  uint64_t moe_stage_vram_cap;
+  void *copy_st;
+  void *stage_start_ev;
+  void *copy_done_ev[2];
+  void *comp_done_ev[2];
+  const void **stage_ptr_d[3];
+  int32_t *stage_cnt_d;
+  uint32_t stage_entries;
+  uint64_t ram_lo, ram_hi;
+  Hy4RamBatch *ram_batches;
+  uint32_t ram_batch_off[HY4_MAX_LAYERS];
+  uint32_t ram_batch_cnt[HY4_MAX_LAYERS];
+  bool ram_has_vram[HY4_MAX_LAYERS];
   /* Active x16 pointer set per phase for hy4_mat* / hy4_heads_mm */
   void *x16;
 

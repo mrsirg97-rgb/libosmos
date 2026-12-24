@@ -326,6 +326,44 @@ __global__ __launch_bounds__(kThreads) void scatter_f32_kernel(float* dst, const
   }
 }
 
+// Remap MoE grouped-GEMM pointer & count tables for one Tier-1 RAM -> VRAM bulk-DMA staging batch (0-ULP exact):
+// entries whose gate pointer lies in [b_lo, b_hi) have all 3 part pointers shifted into dst_vram; Tier-0 VRAM entries
+// (outside [ram_lo, ram_hi)) are kept on pass 0 (include_vram); all other entries are masked out with cnt = 0.
+__global__ __launch_bounds__(kThreads) void moe_stage_remap_kernel(
+    const void* const* __restrict__ in0, const void* const* __restrict__ in1, const void* const* __restrict__ in2,
+    const int32_t* __restrict__ in_cnt, uint32_t entries, uint64_t b_lo, uint64_t b_hi, uint64_t dst_vram,
+    bool include_vram, uint64_t ram_lo, uint64_t ram_hi, const void** __restrict__ out0,
+    const void** __restrict__ out1, const void** __restrict__ out2, int32_t* __restrict__ out_cnt) {
+  const uint32_t i = blockIdx.x * kThreads + threadIdx.x;
+  if (i >= entries) return;
+  const int32_t c = in_cnt[i];
+  if (c <= 0) {
+    out_cnt[i] = 0;
+    return;
+  }
+  const void *vp0 = in0[i], *vp1 = in1[i], *vp2 = in2[i];
+  if (!vp0 || !vp1 || !vp2) {
+    out_cnt[i] = 0;
+    return;
+  }
+  const uint64_t p0 = (uint64_t) (uintptr_t) vp0;
+  const uint64_t p1 = (uint64_t) (uintptr_t) vp1;
+  const uint64_t p2 = (uint64_t) (uintptr_t) vp2;
+  if (p0 >= b_lo && p0 < b_hi) {
+    out0[i] = (const void*) (uintptr_t) (dst_vram + (p0 - b_lo));
+    out1[i] = (const void*) (uintptr_t) (dst_vram + (p1 - b_lo));
+    out2[i] = (const void*) (uintptr_t) (dst_vram + (p2 - b_lo));
+    out_cnt[i] = c;
+  } else if (include_vram && (p0 < ram_lo || p0 >= ram_hi)) {
+    out0[i] = vp0;
+    out1[i] = vp1;
+    out2[i] = vp2;
+    out_cnt[i] = c;
+  } else {
+    out_cnt[i] = 0;
+  }
+}
+
 // a row a block: the fp8 round trip (its amax a fixed tree), then its head's RMSNorm
 __global__ __launch_bounds__(kRowThreads) void engram_rows_kernel(const float* rows, const float* norm_w,
                                                                   uint32_t cols, uint32_t row_dim, float* emb) {
@@ -2544,5 +2582,20 @@ extern "C" bool hy4_dfly_cat_rms(const float* a, uint32_t a_stride, const float*
   }
   dfly_cat_rms_kernel<<<dim3(2, lanes), kThreads, 0, st(stream)>>>(a, a_stride, ap, a_ptrs != nullptr, b, b_stride, bp,
                                                                    b_ptrs != nullptr, wa, wb, eps, dim, cat);
+  return ok();
+}
+
+extern "C" bool hy4_moe_stage_remap(const void* const* in0, const void* const* in1, const void* const* in2,
+                                    const int32_t* in_cnt, uint32_t entries, uint64_t b_lo, uint64_t b_hi,
+                                    void* dst_vram, bool include_vram, uint64_t ram_lo, uint64_t ram_hi,
+                                    const void** out0, const void** out1, const void** out2, int32_t* out_cnt,
+                                    void* stream) {
+  const bool vram_only = (b_lo == 0 && b_hi == 0 && include_vram);
+  if (!in0 || !in1 || !in2 || !in_cnt || !entries || (!vram_only && (b_lo >= b_hi || !dst_vram)) || !out0 || !out1 ||
+      !out2 || !out_cnt || !launches::grid_ok(entries))
+    return false;
+  moe_stage_remap_kernel<<<(entries + kThreads - 1u) / kThreads, kThreads, 0, st(stream)>>>(
+      in0, in1, in2, in_cnt, entries, b_lo, b_hi, (uint64_t) (uintptr_t) dst_vram, include_vram, ram_lo, ram_hi, out0,
+      out1, out2, out_cnt);
   return ok();
 }

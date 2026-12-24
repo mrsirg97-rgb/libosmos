@@ -235,6 +235,9 @@ void hy4_mgpu_destroy_stages(Hy4Forward *f)
     Hy4Forward *s = f->stages[d];
     if (!s)
       continue;
+    if (f->pf.on > 1)
+      for (int k = 0; k < 28; k++)
+        f->pf.part_s[k] += s->pf.part_s[k];
     (void)hipSetDevice(s->device_id);
     hy4_stage_destroy_body(s);
     ledger_destroy(s->stage_ledger);
@@ -422,6 +425,7 @@ bool hy4_mgpu_step(Hy4Forward *f, const Hy4Run *run, uint32_t runs, uint32_t n, 
       }
     }
     ok = ok && hipMemcpyAsync(cur->h, f->h_bounce_h, h_bytes, hipMemcpyHostToDevice, (hipStream_t)cur->st) == hipSuccess;
+    cur->pf.read = read;
     bool dot_ready = false;
     for (int l = cur->layer_lo; ok && l < cur->layer_hi; l++)
     {

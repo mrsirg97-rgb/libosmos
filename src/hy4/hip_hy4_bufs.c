@@ -345,6 +345,18 @@ bool hy4_bufs_make(Hy4Forward *f, uint32_t kv_tokens, char *err)
   gpu_arena_carve(f->scratch, moe_b1, moe_w4, sizeof moe_w4 / sizeof *moe_w4);
   f->eg_g = f->eg_y; /* disjoint lifetimes: eg_g dies at ops_swiglu before down writes eg_y */
   f->xg = f->eg_h;   /* disjoint lifetimes: xg dies at up before ops_swiglu writes eg_h */
+  /* Tier-1 pinned RAM -> VRAM double-buffered DMA staging slots: reuses idle eg_u & eg_h during fused_gu read */
+  if (has_moe && f->eg_u && f->eg_h && slot1_b && slot2_b)
+  {
+    f->moe_stage_vram[0] = (uint8_t *)f->eg_u;
+    f->moe_stage_vram[1] = (uint8_t *)f->eg_h;
+    f->moe_stage_vram_cap = slot1_b < slot2_b ? slot1_b : slot2_b;
+  }
+  else
+  {
+    f->moe_stage_vram[0] = f->moe_stage_vram[1] = NULL;
+    f->moe_stage_vram_cap = 0;
+  }
 
   /* 4. Per-layer MLA attention cores borrowing attn_part_sw / attn_part_sp */
   for (int l = l_lo; l < l_hi; l++)

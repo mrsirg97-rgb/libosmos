@@ -25,8 +25,21 @@ void hy4_stage_destroy_body(Hy4Forward *f)
     return;
   if (f->st)
     (void)gpu_stream_drain((void *)f->st);
+  if (f->copy_st)
+    (void)gpu_stream_drain((void *)f->copy_st);
   hy4_dfly_free(f);
   gpu_event_destroy(f->wait_ev);
+  if (f->stage_start_ev)
+    (void)hipEventDestroy((hipEvent_t)f->stage_start_ev), f->stage_start_ev = NULL;
+  for (int i = 0; i < 2; i++)
+  {
+    if (f->copy_done_ev[i])
+      (void)hipEventDestroy((hipEvent_t)f->copy_done_ev[i]), f->copy_done_ev[i] = NULL;
+    if (f->comp_done_ev[i])
+      (void)hipEventDestroy((hipEvent_t)f->comp_done_ev[i]), f->comp_done_ev[i] = NULL;
+  }
+  if (f->copy_st)
+    (void)hipStreamDestroy((hipStream_t)f->copy_st), f->copy_st = NULL;
   if (f->st)
     hipStreamDestroy((hipStream_t)f->st), f->st = NULL;
   for (int l = 0; l < HY4_MAX_LAYERS; l++)
@@ -59,7 +72,7 @@ void hy4_stage_destroy_body(Hy4Forward *f)
     if (f->xfds[i] >= 0)
       close(f->xfds[i]);
   free(f->xfds);
-  free((void *)f->h_tab), free(f->h_ex), free(f->picks_all);
+  free((void *)f->h_tab), free(f->h_ex), free(f->picks_all), free(f->ram_batches);
   gpu_free_table(f->ledger, f->w->model, f->dev, f->in_joint);
   free(f->w4_m), free(f->dq_m);
   rowread_destroy(f->eg_read);

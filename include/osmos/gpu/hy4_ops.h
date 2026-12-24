@@ -77,6 +77,10 @@ bool hy4_rms_hc_post_dot(float *h, const float *x, const float *add, const float
                          float *next_scratch, void *stream);
 bool hy4_head_meta(int32_t *cnt, uint32_t *xo, uint32_t heads, int32_t n, uint32_t stride, void *stream);
 bool hy4_scatter_f32(float *dst, const float *src, const int32_t *where, uint32_t n, void *stream);
+bool hy4_moe_stage_remap(const void *const *in0, const void *const *in1, const void *const *in2, const int32_t *in_cnt,
+                         uint32_t entries, uint64_t b_lo, uint64_t b_hi, void *dst_vram, bool include_vram,
+                         uint64_t ram_lo, uint64_t ram_hi, const void **out0, const void **out1, const void **out2,
+                         int32_t *out_cnt, void *stream);
 bool hy4_engram_rows(const float *rows, const float *norm_w, uint32_t cols, uint32_t row_dim, uint32_t n_tok,
                      float *emb, void *stream);
 bool hy4_engram_update(float *h, const float *kv, const float *kv_b, const float *gate, const float *hc_scale,

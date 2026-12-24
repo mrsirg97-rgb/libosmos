@@ -4,11 +4,13 @@
 #pragma once
 #include <hip/hip_runtime.h>
 
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 
 #include "launch.h"
 #include "mla_row.h"
+#include "port.h"
 
 extern "C" {
 #include "osmos/gpu/attn_core.h"
@@ -83,8 +85,19 @@ __device__ inline Keys keys_of(uint32_t t, const int32_t* pos, uint32_t window, 
 // a decode's and a verify's steps (not a read) stay on mla_split_kernel (their bits the reference-checked); a read's
 // at any size on this one (its bits a prompt's however it is split)
 constexpr uint32_t kMlaRow = 576;  // a row at most (Hy4-flash's 512 + 64: the LDS a 2-group block fits)
-#if !defined(__CUDACC__)
 constexpr uint32_t kMlaQc = (kMlaRow / 16 + 3) / 4, kMlaKeys = 16, kMlaKRow = kMlaRow + 8, kMlaVRow = kMlaKeys + 8;
+template <uint32_t G>
+struct MlaSmem {
+  alignas(32) _Float16 ks[kMlaKeys * kMlaKRow];
+  alignas(32) _Float16 vt[HY4_MLA_MAX_LATENT * kMlaVRow];
+  // sp (score partial sum) and ps (softmax probabilities) have disjoint lifetimes; aliasing keeps G=4 within 64 KB
+  // LDS even with bank-conflict-padded kMlaVRow = 24
+  alignas(32) union {
+    _Float16 ps[4 * G][16 * kMlaVRow];
+    float sp[G][4][8][32];
+  } sh;
+  int64_t rows[kMlaKeys];
+};
 template <uint32_t G>  // head groups a block (each 16 heads, 4 waves): the key tile loaded once for all
 __global__ __launch_bounds__(128 * G) void mla_mm_kernel(const float* qa, const uint8_t* cache, uint32_t slots,
                                                      const int32_t* pages, uint32_t page_shift, bool q8,
@@ -92,21 +105,24 @@ __global__ __launch_bounds__(128 * G) void mla_mm_kernel(const float* qa, const 
                                                      uint32_t rope_dim, uint32_t window, const int32_t* sel,
                                                      const int32_t* n_sel, uint32_t sel_cap, uint32_t pool, float scale,
                                                      const int32_t* pos, float* o_lat) {
-  __shared__ __attribute__((aligned(32))) _Float16 ks[kMlaKeys * kMlaKRow], vt[HY4_MLA_MAX_LATENT * kMlaVRow];
-  // sp (score partial sum) and ps (softmax probabilities) have disjoint lifetimes; aliasing keeps G=4 within 64 KB
-  // LDS even with bank-conflict-padded kMlaVRow = 24
-  __shared__ __attribute__((aligned(32))) union {
-    _Float16 ps[4 * G][16 * kMlaVRow];
-    float sp[G][4][8][32];
-  } sh;
+#if defined(__CUDACC__)
+  extern __shared__ __align__(32) uint8_t smem_raw[];
+  MlaSmem<G>& smem = *(MlaSmem<G>*) smem_raw;
+#else
+  __shared__ MlaSmem<G> smem;
+#endif
+  _Float16* ks = smem.ks;
+  _Float16* vt = smem.vt;
+  auto& sh = smem.sh;
+  int64_t* rows = smem.rows;
   constexpr uint32_t kT = 128 * G;
-  __shared__ int64_t rows[kMlaKeys];
   const uint32_t row = latent + rope_dim, nch = row / 16, t = blockIdx.y;
   const uint32_t wid = threadIdx.x / 32, grp = wid / 4, wave = wid % 4, lane = threadIdx.x % 32;
   const uint32_t h0 = (blockIdx.x * G + grp) * 16;
   const Keys keys = keys_of(t, pos, window, sel, n_sel, sel_cap, pool, slots, pages, page_shift);
   const uint64_t rb = mla_row_bytes(latent, rope_dim, q8);
   osmos_fa qf[kMlaQc];
+#if defined(__HIP__)
 #pragma unroll
   for (uint32_t i = 0; i < kMlaQc; i++) {
     const uint32_t c = wave + 4 * i;
@@ -118,6 +134,28 @@ __global__ __launch_bounds__(128 * G) void mla_mm_kernel(const float* qa, const 
     }
     qf[i] = a;
   }
+#else
+  {
+    const uint32_t g = lane >> 2, q = lane & 3u;
+    const float* qp0 = qa + ((uint64_t) t * heads + h0 + g) * row;
+    const float* qp1 = qa + ((uint64_t) t * heads + h0 + g + 8u) * row;
+    auto pk2 = [](float a, float b) -> uint32_t {
+      typedef _Float16 h2 __attribute__((ext_vector_type(2)));
+      return __builtin_bit_cast(uint32_t, h2{(_Float16) a, (_Float16) b});
+    };
+#pragma unroll
+    for (uint32_t i = 0; i < kMlaQc; i++) {
+      const uint32_t c = wave + 4 * i;
+      if (c < nch) {
+        const uint32_t off = c * 16u + 2u * q;
+        qf[i] = {{pk2(qp0[off], qp0[off + 1]), pk2(qp1[off], qp1[off + 1]),
+                  pk2(qp0[off + 8], qp0[off + 9]), pk2(qp1[off + 8], qp1[off + 9])}};
+      } else {
+        qf[i] = {{0u, 0u, 0u, 0u}};
+      }
+    }
+  }
+#endif
   float m[osmos_slots], l[osmos_slots];
 #pragma unroll
   for (int r = 0; r < osmos_slots; r++) m[r] = -INFINITY, l[r] = 0.0f;
@@ -126,7 +164,7 @@ __global__ __launch_bounds__(128 * G) void mla_mm_kernel(const float* qa, const 
   // the Q8_0 cache's next tile in registers while this one's computed: a thread its key's (threadIdx.x % 16: the
   // items key-fastest - V^T's writes consecutive halves, K's rows on distinct banks) 4 codes and their block's d an
   // item, and its rope part's float4s
-  constexpr bool kPrefetchQ8 = G >= 4;  // G=1/2 have 16/8 items/thread: holding prefetch live across MMA spills VGPRs
+  constexpr bool kPrefetchQ8 = !osmos_cuda && G >= 4;  // G=1/2 (and CUDA 512-thread 128-reg cap) avoid prefetch spill
   constexpr uint32_t kQ8Items = kMlaKeys * (HY4_MLA_MAX_LATENT / 32) * 8 / kT, kRopeItems = (kMlaKeys * 16 + kT - 1) / kT;
   const uint32_t lb = latent / 32, r4 = rope_dim / 4, kk = threadIdx.x % kMlaKeys;
   uint32_t cq[kPrefetchQ8 ? kQ8Items : 1];
@@ -220,7 +258,7 @@ __global__ __launch_bounds__(128 * G) void mla_mm_kernel(const float* qa, const 
 #pragma unroll
     for (uint32_t i = 0; i < kMlaQc; i++) {
       const uint32_t c = wave + 4 * i;
-      if (c < nch) sacc = osmos_mma(qf[i], osmos_load_b_s(ks + c * 16, kMlaKRow), sacc);
+      if (c < nch) sacc = osmos_mma(qf[i], osmos_load_b_s_lds(ks + c * 16, kMlaKRow), sacc);
     }
 #pragma unroll
     for (int j = 0; j < 8; j++) sh.sp[grp][wave][j][lane] = sacc[j];
@@ -252,13 +290,13 @@ __global__ __launch_bounds__(128 * G) void mla_mm_kernel(const float* qa, const 
       l[r] = l[r] * alpha[r] + osmos_row_sum(sum), m[r] = mn;
     }
     osmos_wave_barrier();
-    const osmos_fa pa = osmos_load_a(sh.ps[wid], kMlaVRow);
+    const osmos_fa pa = osmos_load_a_lds(sh.ps[wid], kMlaVRow);
 #pragma unroll
     for (uint32_t n = 0; n < HY4_MLA_MAX_LATENT / 64; n++) {
       if (n >= ot) break;
 #pragma unroll
       for (int j = 0; j < 8; j++) o[n][j] *= alpha[osmos_slot(j)];
-      o[n] = osmos_mma(pa, osmos_load_b_s(vt + (wave * ot + n) * 16 * kMlaVRow, kMlaVRow), o[n]);
+      o[n] = osmos_mma(pa, osmos_load_b_s_lds(vt + (wave * ot + n) * 16 * kMlaVRow, kMlaVRow), o[n]);
     }
     osmos_wave_barrier();
   }
@@ -275,7 +313,34 @@ __global__ __launch_bounds__(128 * G) void mla_mm_kernel(const float* qa, const 
     }
   }
 }
-#endif  // !defined(__CUDACC__)
+
+template <uint32_t G>
+inline bool launch_mla_mm(uint32_t gx, uint32_t nt, const float* qa, const uint8_t* cache, uint32_t slots,
+                          const int32_t* pages, uint32_t page_shift, bool q8, const float* sinks, uint32_t heads,
+                          uint32_t latent, uint32_t rope_dim, uint32_t window, const int32_t* sel, const int32_t* n_sel,
+                          uint32_t sel_cap, uint32_t pool, float scale, const int32_t* pos, float* o_lat,
+                          hipStream_t s) {
+#if defined(__CUDACC__)
+  constexpr size_t kSmem = sizeof(MlaSmem<G>);
+  if constexpr (kSmem > 49152u) {
+    static std::atomic<uint32_t> dev_mask{0};
+    int dev = 0;
+    const uint32_t bit = (hipGetDevice(&dev) == hipSuccess && dev >= 0 && dev < 32) ? (1u << (uint32_t) dev) : 0u;
+    if (!bit || !(dev_mask.load(std::memory_order_relaxed) & bit)) {
+      if (cudaFuncSetAttribute((const void*) mla_mm_kernel<G>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                               (int) kSmem) != cudaSuccess)
+        return false;
+      if (bit) dev_mask.fetch_or(bit, std::memory_order_relaxed);
+    }
+  }
+  mla_mm_kernel<G><<<dim3(gx, nt), 128 * G, kSmem, s>>>(qa, cache, slots, pages, page_shift, q8, sinks, heads, latent,
+                                                        rope_dim, window, sel, n_sel, sel_cap, pool, scale, pos, o_lat);
+#else
+  mla_mm_kernel<G><<<dim3(gx, nt), 128 * G, 0, s>>>(qa, cache, slots, pages, page_shift, q8, sinks, heads, latent,
+                                                    rope_dim, window, sel, n_sel, sel_cap, pool, scale, pos, o_lat);
+#endif
+  return ok();
+}
 
 inline uint64_t scratch_floats(uint32_t heads, uint32_t latent = HY4_MLA_MAX_LATENT,
                                uint32_t max_keys = HY4_MLA_MAX_KEYS, uint32_t window = 0) {
@@ -560,7 +625,6 @@ inline bool run(const float* qa, const void* cache, uint32_t slots, bool q8, con
   if (sel && (!n_sel || window || !pool || !sel_cap || (uint64_t) sel_cap * pool > HY4_MLA_MAX_KEYS)) return false;
   if (slots && slots < window) return false;
   const hipStream_t s = st(stream);
-#if !defined(__CUDACC__)
   if (read && heads % 16 == 0 && latent % 64 == 0 && (latent + rope_dim) % 16 == 0 &&
       latent + rope_dim <= kMlaRow && rope_dim <= 64) {
     const uint32_t row = latent + rope_dim;
@@ -571,25 +635,30 @@ inline bool run(const float* qa, const void* cache, uint32_t slots, bool q8, con
       const int32_t* nsel0 = n_sel ? n_sel + t0 : nullptr;
       const int32_t* pos0 = pos + t0;
       float* ol0 = o_lat + (uint64_t) t0 * heads * latent;
-      if (heads % 64 == 0)
-        mla_mm_kernel<4><<<dim3(heads / 64, nt), 512, 0, s>>>(
-            qa0, (const uint8_t*) cache, slots, pages, page_shift, q8, sinks, heads, latent, rope_dim, window, sel0,
-            nsel0, sel_cap, pool, scale, pos0, ol0);
-      else if (heads % 32 == 0)
-        mla_mm_kernel<2><<<dim3(heads / 32, nt), 256, 0, s>>>(
-            qa0, (const uint8_t*) cache, slots, pages, page_shift, q8, sinks, heads, latent, rope_dim, window, sel0,
-            nsel0, sel_cap, pool, scale, pos0, ol0);
-      else
-        mla_mm_kernel<1><<<dim3(heads / 16, nt), 128, 0, s>>>(
-            qa0, (const uint8_t*) cache, slots, pages, page_shift, q8, sinks, heads, latent, rope_dim, window, sel0,
-            nsel0, sel_cap, pool, scale, pos0, ol0);
-      if (!ok()) return false;
+      // On CUDA (65536 regs/SM), G=4 (512 threads) hits the 128-reg/thread cap and spills 168 B;
+      // G=2 (256 threads) keeps all Q/O fragments in registers with STACK:0 and saturates all SMs.
+#if !defined(__CUDACC__)
+      const bool launched =
+          heads % 64 == 0 ? launch_mla_mm<4>(heads / 64, nt, qa0, (const uint8_t*) cache, slots, pages, page_shift, q8,
+                                             sinks, heads, latent, rope_dim, window, sel0, nsel0, sel_cap, pool, scale,
+                                             pos0, ol0, s)
+          : heads % 32 == 0
+              ? launch_mla_mm<2>(heads / 32, nt, qa0, (const uint8_t*) cache, slots, pages, page_shift, q8, sinks,
+                                 heads, latent, rope_dim, window, sel0, nsel0, sel_cap, pool, scale, pos0, ol0, s)
+              : launch_mla_mm<1>(heads / 16, nt, qa0, (const uint8_t*) cache, slots, pages, page_shift, q8, sinks,
+                                 heads, latent, rope_dim, window, sel0, nsel0, sel_cap, pool, scale, pos0, ol0, s);
+#else
+      const bool launched =
+          heads % 32 == 0
+              ? launch_mla_mm<2>(heads / 32, nt, qa0, (const uint8_t*) cache, slots, pages, page_shift, q8, sinks,
+                                 heads, latent, rope_dim, window, sel0, nsel0, sel_cap, pool, scale, pos0, ol0, s)
+              : launch_mla_mm<1>(heads / 16, nt, qa0, (const uint8_t*) cache, slots, pages, page_shift, q8, sinks,
+                                 heads, latent, rope_dim, window, sel0, nsel0, sel_cap, pool, scale, pos0, ol0, s);
+#endif
+      if (!launched) return false;
     }
     return true;
   }
-#else
-  (void) read;
-#endif
   const uint32_t row = latent + rope_dim;
   const uint32_t cap_k = max_keys && max_keys < HY4_MLA_MAX_KEYS ? max_keys : HY4_MLA_MAX_KEYS;
   const uint32_t max_k = window ? (window < cap_k ? window : cap_k)

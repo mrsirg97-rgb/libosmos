@@ -1360,6 +1360,167 @@ static void test_dfly21_loader_guards() {
   printf("  DFly2.1 loader fail-closed guards ok\n");
 }
 
+// 14. hy4_moe_stage_remap exactness + mla_mm_kernel (read=true) parity vs F32 split reference across H=16,32,64
+static void test_mla_mm_and_stage_remap() {
+  // Part A: hy4_moe_stage_remap
+  const uint64_t rlo = 0x100000000ull, rhi = 0x110000000ull;
+  const uint64_t b0_lo = rlo + 0x1000ull, b0_hi = rlo + 0x5000ull;
+  const uint64_t b1_lo = rlo + 0x5000ull, b1_hi = rlo + 0x9000ull;
+  const uint64_t vram_e = 0x700000000ull, dst_vram = 0x800000000ull;
+  constexpr uint32_t ENT = 5;
+  const void *h_in0[ENT] = {(const void *)vram_e, (const void *)(b0_lo + 0x100), (const void *)(b1_lo + 0x200),
+                            (const void *)(b0_lo + 0x300), nullptr};
+  const void *h_in1[ENT] = {(const void *)(vram_e + 0x100), (const void *)(b0_lo + 0x400), (const void *)(b1_lo + 0x500),
+                            (const void *)(b0_lo + 0x600), nullptr};
+  const void *h_in2[ENT] = {(const void *)(vram_e + 0x200), (const void *)(b0_lo + 0x700), (const void *)(b1_lo + 0x800),
+                            (const void *)(b0_lo + 0x900), nullptr};
+  int32_t h_cnt[ENT] = {12, 34, 56, 0, 7};
+  const void **d_in[3], **d_out[3];
+  int32_t *d_icnt, *d_ocnt;
+  for (int j = 0; j < 3; j++) {
+    HIP_OK(hipMalloc(&d_in[j], ENT * sizeof(void *)));
+    HIP_OK(hipMalloc(&d_out[j], ENT * sizeof(void *)));
+  }
+  HIP_OK(hipMalloc(&d_icnt, ENT * sizeof(int32_t)));
+  HIP_OK(hipMalloc(&d_ocnt, ENT * sizeof(int32_t)));
+  HIP_OK(hipMemcpy(d_in[0], h_in0, ENT * sizeof(void *), hipMemcpyHostToDevice));
+  HIP_OK(hipMemcpy(d_in[1], h_in1, ENT * sizeof(void *), hipMemcpyHostToDevice));
+  HIP_OK(hipMemcpy(d_in[2], h_in2, ENT * sizeof(void *), hipMemcpyHostToDevice));
+  HIP_OK(hipMemcpy(d_icnt, h_cnt, ENT * sizeof(int32_t), hipMemcpyHostToDevice));
+
+  // Pass 0 (include_vram = true, batch 0): entry 0 kept as VRAM, entry 1 shifted into dst_vram, entries 2/3/4 masked
+  CHECK(hy4_moe_stage_remap(d_in[0], d_in[1], d_in[2], d_icnt, ENT, b0_lo, b0_hi, (void *)dst_vram, true, rlo, rhi,
+                            d_out[0], d_out[1], d_out[2], d_ocnt, nullptr));
+  HIP_OK(hipDeviceSynchronize());
+  const void *got0[ENT], *got1[ENT], *got2[ENT];
+  int32_t gcnt[ENT];
+  HIP_OK(hipMemcpy(got0, d_out[0], sizeof got0, hipMemcpyDeviceToHost));
+  HIP_OK(hipMemcpy(got1, d_out[1], sizeof got1, hipMemcpyDeviceToHost));
+  HIP_OK(hipMemcpy(got2, d_out[2], sizeof got2, hipMemcpyDeviceToHost));
+  HIP_OK(hipMemcpy(gcnt, d_ocnt, sizeof gcnt, hipMemcpyDeviceToHost));
+  CHECK(gcnt[0] == 12 && got0[0] == h_in0[0] && got1[0] == h_in1[0] && got2[0] == h_in2[0]);
+  CHECK(gcnt[1] == 34 && got0[1] == (const void *)(dst_vram + 0x100) && got1[1] == (const void *)(dst_vram + 0x400) &&
+        got2[1] == (const void *)(dst_vram + 0x700));
+  CHECK(gcnt[2] == 0 && gcnt[3] == 0 && gcnt[4] == 0);
+
+  // Pass 1 (include_vram = false, batch 1): only entry 2 live & shifted
+  CHECK(hy4_moe_stage_remap(d_in[0], d_in[1], d_in[2], d_icnt, ENT, b1_lo, b1_hi, (void *)dst_vram, false, rlo, rhi,
+                            d_out[0], d_out[1], d_out[2], d_ocnt, nullptr));
+  HIP_OK(hipDeviceSynchronize());
+  HIP_OK(hipMemcpy(got0, d_out[0], sizeof got0, hipMemcpyDeviceToHost));
+  HIP_OK(hipMemcpy(got1, d_out[1], sizeof got1, hipMemcpyDeviceToHost));
+  HIP_OK(hipMemcpy(got2, d_out[2], sizeof got2, hipMemcpyDeviceToHost));
+  HIP_OK(hipMemcpy(gcnt, d_ocnt, sizeof gcnt, hipMemcpyDeviceToHost));
+  CHECK(gcnt[0] == 0 && gcnt[1] == 0 && gcnt[3] == 0 && gcnt[4] == 0);
+  CHECK(gcnt[2] == 56 && got0[2] == (const void *)(dst_vram + 0x200) && got1[2] == (const void *)(dst_vram + 0x500) &&
+        got2[2] == (const void *)(dst_vram + 0x800));
+
+  // VRAM-only pass (b_lo == 0, b_hi == 0, dst_vram == NULL, include_vram == true): only entry 0 live
+  CHECK(hy4_moe_stage_remap(d_in[0], d_in[1], d_in[2], d_icnt, ENT, 0, 0, nullptr, true, rlo, rhi, d_out[0], d_out[1],
+                            d_out[2], d_ocnt, nullptr));
+  HIP_OK(hipDeviceSynchronize());
+  HIP_OK(hipMemcpy(got0, d_out[0], sizeof got0, hipMemcpyDeviceToHost));
+  HIP_OK(hipMemcpy(gcnt, d_ocnt, sizeof gcnt, hipMemcpyDeviceToHost));
+  CHECK(gcnt[0] == 12 && got0[0] == h_in0[0] && gcnt[1] == 0 && gcnt[2] == 0 && gcnt[3] == 0 && gcnt[4] == 0);
+  // Refused when b_lo == 0, b_hi == 0 and include_vram == false
+  CHECK(!hy4_moe_stage_remap(d_in[0], d_in[1], d_in[2], d_icnt, ENT, 0, 0, nullptr, false, rlo, rhi, d_out[0],
+                             d_out[1], d_out[2], d_ocnt, nullptr));
+  for (int j = 0; j < 3; j++) { HIP_OK(hipFree(d_in[j])); HIP_OK(hipFree(d_out[j])); }
+  HIP_OK(hipFree(d_icnt)); HIP_OK(hipFree(d_ocnt));
+
+  // Part B: mla_mm_kernel (read=true) vs mla_split_many_kernel (read=false) accuracy + paged 0-ULP parity
+  constexpr uint32_t LAT = 512, RD = 64, ROW = LAT + RD, K = 75, NT = 9;
+  for (uint32_t H : {16u, 32u, 64u}) {
+    for (bool q8 : {false, true}) {
+      const uint64_t rb = hy4_mla_row_bytes(LAT, RD, q8);
+      std::vector<float> hkva(K * ROW), hnw(LAT), hfr(RD / 2), hqa(NT * H * ROW), hsink(H);
+      std::vector<int32_t> hpos_k(K), hpos_q(NT);
+      for (size_t i = 0; i < hkva.size(); i++) hkva[i] = detf((uint32_t)i + 7u + H);
+      for (uint32_t i = 0; i < LAT; i++) hnw[i] = 0.8f + 0.3f * detf(i + 13u);
+      for (uint32_t i = 0; i < RD / 2; i++) hfr[i] = powf(1e4f, -2.0f * (float)i / (float)RD);
+      for (size_t i = 0; i < hqa.size(); i++) hqa[i] = 0.25f * detf((uint32_t)i + 97u + (q8 ? 500u : 0u));
+      for (uint32_t i = 0; i < H; i++) hsink[i] = 0.5f * detf(i + 31u);
+      for (uint32_t i = 0; i < K; i++) hpos_k[i] = (int32_t)i;
+      for (uint32_t t = 0; t < NT; t++) hpos_q[t] = (int32_t)(K - NT + t);
+      float *dkva, *dnw, *dfr, *dqa, *dsink, *dout_ref, *dout_mm, *dout_pg;
+      uint8_t *dcache, *dcache_pg;
+      int32_t *dpk, *dpq, *dpages;
+      HIP_OK(hipMalloc(&dkva, hkva.size() * sizeof(float)));
+      HIP_OK(hipMalloc(&dnw, hnw.size() * sizeof(float)));
+      HIP_OK(hipMalloc(&dfr, hfr.size() * sizeof(float)));
+      HIP_OK(hipMalloc(&dqa, hqa.size() * sizeof(float)));
+      HIP_OK(hipMalloc(&dsink, hsink.size() * sizeof(float)));
+      HIP_OK(hipMalloc(&dout_ref, NT * H * LAT * sizeof(float)));
+      HIP_OK(hipMalloc(&dout_mm, NT * H * LAT * sizeof(float)));
+      HIP_OK(hipMalloc(&dout_pg, NT * H * LAT * sizeof(float)));
+      HIP_OK(hipMalloc(&dcache, K * rb));
+      HIP_OK(hipMalloc(&dcache_pg, 128 * rb));
+      HIP_OK(hipMalloc(&dpk, K * sizeof(int32_t)));
+      HIP_OK(hipMalloc(&dpq, NT * sizeof(int32_t)));
+      HIP_OK(hipMalloc(&dpages, 4 * sizeof(int32_t)));
+      HIP_OK(hipMemcpy(dkva, hkva.data(), hkva.size() * sizeof(float), hipMemcpyHostToDevice));
+      HIP_OK(hipMemcpy(dnw, hnw.data(), hnw.size() * sizeof(float), hipMemcpyHostToDevice));
+      HIP_OK(hipMemcpy(dfr, hfr.data(), hfr.size() * sizeof(float), hipMemcpyHostToDevice));
+      HIP_OK(hipMemcpy(dqa, hqa.data(), hqa.size() * sizeof(float), hipMemcpyHostToDevice));
+      HIP_OK(hipMemcpy(dsink, hsink.data(), hsink.size() * sizeof(float), hipMemcpyHostToDevice));
+      HIP_OK(hipMemcpy(dpk, hpos_k.data(), K * sizeof(int32_t), hipMemcpyHostToDevice));
+      HIP_OK(hipMemcpy(dpq, hpos_q.data(), NT * sizeof(int32_t), hipMemcpyHostToDevice));
+      int32_t hpages[4] = {2, 0, 3, 1};
+      HIP_OK(hipMemcpy(dpages, hpages, sizeof hpages, hipMemcpyHostToDevice));
+      CHECK(hy4_mla_kv(dkva, dnw, LAT, RD, 1e-5f, dfr, dpk, K, dcache, 0, q8, nullptr));
+      CHECK(hy4_mla_kv_paged(dkva, dnw, LAT, RD, 1e-5f, dfr, dpk, K, dcache_pg, dpages, 32, q8, nullptr));
+
+      AttnCoreDesc d = {};
+      d.heads = H, d.kv_heads = 1, d.dk = ROW, d.dv = LAT;
+      d.k_rows = d.v_rows = q8 ? ATTN_ROWS_MLA_Q8 : ATTN_ROWS_MLA_F32;
+      d.scaling = 1.0f / sqrtf(256.0f), d.sink = ATTN_SINK_HEAD, d.block = ATTN_BLOCK_HEADS;
+      d.unit = 32, d.apart = true, d.max_tokens = NT, d.max_keys = 512;
+      const uint64_t sb = attn_core_scratch(&d);
+      void *dscr;
+      HIP_OK(hipMalloc(&dscr, sb));
+      char err[OSMOS_ERR] = "";
+      AttnCore *core = attn_core_create(&d, dscr, sb, err);
+      CHECK(core);
+      AttnStep st = {};
+      st.q = dqa, st.n_tok = NT, st.pos = dpq, st.sink = dsink;
+      st.keys.k = st.keys.v = dcache;
+      st.out = dout_ref, st.read = false;
+      CHECK(attn_core_run(core, &st, nullptr));
+      st.out = dout_mm, st.read = true;
+      CHECK(attn_core_run(core, &st, nullptr));
+
+      AttnCoreDesc dp = d;
+      dp.page_size = 32;
+      AttnCore *core_pg = attn_core_create(&dp, dscr, sb, err);
+      CHECK(core_pg);
+      st.keys.k = st.keys.v = dcache_pg, st.keys.block_table = dpages;
+      st.out = dout_pg, st.read = true;
+      CHECK(attn_core_run(core_pg, &st, nullptr));
+      HIP_OK(hipDeviceSynchronize());
+
+      std::vector<float> ref(NT * H * LAT), mm(NT * H * LAT), pg(NT * H * LAT);
+      HIP_OK(hipMemcpy(ref.data(), dout_ref, ref.size() * sizeof(float), hipMemcpyDeviceToHost));
+      HIP_OK(hipMemcpy(mm.data(), dout_mm, mm.size() * sizeof(float), hipMemcpyDeviceToHost));
+      HIP_OK(hipMemcpy(pg.data(), dout_pg, pg.size() * sizeof(float), hipMemcpyDeviceToHost));
+      float max_diff = 0.0f;
+      for (size_t i = 0; i < ref.size(); i++) {
+        CHECK(std::isfinite(mm[i]));
+        CHECK(memcmp(&mm[i], &pg[i], sizeof(float)) == 0);
+        const float df = fabsf(mm[i] - ref[i]);
+        if (df > max_diff) max_diff = df;
+      }
+      CHECK(max_diff < 5e-3f);
+      attn_core_destroy(core_pg);
+      attn_core_destroy(core);
+      HIP_OK(hipFree(dscr)); HIP_OK(hipFree(dkva)); HIP_OK(hipFree(dnw)); HIP_OK(hipFree(dfr));
+      HIP_OK(hipFree(dqa)); HIP_OK(hipFree(dsink)); HIP_OK(hipFree(dout_ref)); HIP_OK(hipFree(dout_mm));
+      HIP_OK(hipFree(dout_pg)); HIP_OK(hipFree(dcache)); HIP_OK(hipFree(dcache_pg));
+      HIP_OK(hipFree(dpk)); HIP_OK(hipFree(dpq)); HIP_OK(hipFree(dpages));
+    }
+  }
+  printf("  moe_stage_remap & mla_mm_kernel (H=16,32,64 F32/Q8 paged 0-ULP + F32 parity) ok\n");
+}
+
 int main() {
   printf("test_hy4_safety_gpu:\n");
   test_forward_null_guards();
@@ -1377,6 +1538,7 @@ int main() {
   test_commit5_hardening();
   test_dfly21_kernels();
   test_dfly21_loader_guards();
+  test_mla_mm_and_stage_remap();
   printf("test_hy4_safety_gpu: ALL PASS\n");
   return 0;
 }
