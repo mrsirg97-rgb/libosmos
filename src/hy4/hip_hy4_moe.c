@@ -19,14 +19,28 @@ static MoeHostScratch host_scratch(Hy4Forward *f)
   return sc;
 }
 
+static void count_host_picks(Hy4Forward *f, int l, uint32_t nk, uint32_t E)
+{
+  const uint32_t ml = (uint32_t)(l - f->w->geo.n_dense);
+  const uint32_t ML = (uint32_t)(f->w->geo.n_layers - f->w->geo.n_dense);
+  if (!f->picks_all || ml >= ML || !f->moe_sc.pin_idx)
+    return;
+  uint64_t *dst = f->picks_all + (size_t)ml * E;
+  for (uint32_t i = 0; i < nk; i++)
+    if ((uint32_t)f->moe_sc.pin_idx[i] < E)
+      dst[(uint32_t)f->moe_sc.pin_idx[i]]++;
+}
+
 static bool route(Hy4Forward *f, int l, uint32_t n, uint32_t *entries, uint32_t *slots, MoeReadTab *out)
 {
   const Hy4Geometry *g = &f->w->geo;
   const uint32_t K = (uint32_t)g->n_used, E = (uint32_t)g->n_experts, nk = n * K;
   MoeHostScratch sc = host_scratch(f);
   MoeRoute rt;
-  if (!moe_stage_picks(f->idx, f->wtok, nk, K, E, &sc, f->st, f->wait_ev, true, &rt, NULL) ||
-      !moe_stage_read(f->ex.mem, f->whole, f->h_tab, (uint32_t)(l - g->n_dense), E, nk, (uint32_t)g->latent,
+  if (!moe_stage_picks(f->idx, f->wtok, nk, K, E, &sc, f->st, f->wait_ev, true, &rt, NULL))
+    return false;
+  count_host_picks(f, l, nk, E);
+  if (!moe_stage_read(f->ex.mem, f->whole, f->h_tab, (uint32_t)(l - g->n_dense), E, nk, (uint32_t)g->latent,
                       (uint32_t)g->ff_exp, &rt, &sc, f->st, entries, out, NULL))
     return false;
   *slots = rt.slots;
@@ -46,8 +60,10 @@ static bool decode_tables(Hy4Forward *f, int l, uint32_t n, uint32_t chunk, MoeD
   const uint32_t K = (uint32_t)g->n_used, E = (uint32_t)g->n_experts, nk = n * K;
   MoeHostScratch sc = host_scratch(f);
   MoeRoute rt;
-  return moe_stage_picks(f->idx, f->wtok, nk, K, E, &sc, f->st, f->wait_ev, false, &rt, NULL) &&
-         moe_stage_decode(f->ex.mem, f->whole, f->h_tab, (uint32_t)(l - g->n_dense), E, nk, K, chunk, &rt, &sc, f->st,
+  if (!moe_stage_picks(f->idx, f->wtok, nk, K, E, &sc, f->st, f->wait_ev, false, &rt, NULL))
+    return false;
+  count_host_picks(f, l, nk, E);
+  return moe_stage_decode(f->ex.mem, f->whole, f->h_tab, (uint32_t)(l - g->n_dense), E, nk, K, chunk, &rt, &sc, f->st,
                           out, NULL);
 }
 
@@ -68,6 +84,7 @@ static bool routed(Hy4Forward *f, int l, uint32_t n, bool read, const float *log
   const Hy4Layer *L = &f->w->layer[l];
   const uint32_t K = (uint32_t)g->n_used, E = (uint32_t)g->n_experts, nk = n * K;
   const uint32_t lat = (uint32_t)g->latent, ffe = (uint32_t)g->ff_exp;
+  uint32_t *picks_slot = f->picks_d ? f->picks_d + (uint64_t)(l - g->n_dense) * E : NULL;
   if (f->w4a4_experts)
   {
     const uint32_t chunk = n < W4A4_GROUP_CHUNK ? n : W4A4_GROUP_CHUNK;
@@ -78,7 +95,7 @@ static bool routed(Hy4Forward *f, int l, uint32_t n, bool read, const float *log
     double t = f->pf.on > 1 ? osmos_now_s() : 0;
     *sidx_out = f->sidx;
     if (!w4a4_route(f->idx, f->wtok, n, K, E, chunk, tab, NULL, f->w4_gidx, f->sidx, f->wsel, NULL, NULL,
-                    f->w4_cnt, f->w4_xrow, f->w4_wptr, f->fault, NULL, f->st) ||
+                    f->w4_cnt, f->w4_xrow, f->w4_wptr, f->fault, picks_slot, f->st) ||
         !hy4_part_done(f, 17, &t) || !w4a4_quant_x(rin, lat, n, lat, &x_act, f->st))
       return false;
     const bool gu_ok =
@@ -112,7 +129,7 @@ static bool routed(Hy4Forward *f, int l, uint32_t n, bool read, const float *log
                             ? route_tok_scored_q8(logit, hy4_fv(f, L->router_bias), n, K, E, g->expert_scale,
                                                   OPS_SCORE_SIGMOID, chunk, tab, nk > ROUTE_MAX_EXPERTS ? f->idx : NULL,
                                                   nk > ROUTE_MAX_EXPERTS ? f->wtok : NULL, f->gidx, f->sidx, f->wsel,
-                                                  f->cnt, f->xrow, dt.wg, f->fault, NULL, use_q8 ? rin : NULL, lat,
+                                                  f->cnt, f->xrow, dt.wg, f->fault, picks_slot, use_q8 ? rin : NULL, lat,
                                                   f->xq, f->xqd, f->st)
                             : f->whole ? route_tok(f->idx, f->wtok, n, K, E, chunk, tab, f->gidx, f->sidx, f->wsel,
                                                    f->cnt, f->xrow, dt.wg, f->fault, f->st)

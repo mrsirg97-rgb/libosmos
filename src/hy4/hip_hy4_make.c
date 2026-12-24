@@ -58,7 +58,7 @@ void hy4_forward_destroy(Hy4Forward *f)
     if (f->xfds[i] >= 0)
       close(f->xfds[i]);
   free(f->xfds);
-  free((void *)f->h_tab), free(f->h_ex);
+  free((void *)f->h_tab), free(f->h_ex), free(f->picks_all);
   gpu_free_table(f->ledger, f->w->model, f->dev, f->in_joint);
   free(f->w4_m), free(f->dq_m);
   rowread_destroy(f->eg_read);
@@ -273,7 +273,9 @@ Hy4Forward *hy4_forward_create(const Hy4Weights *w, const int *fds, const Hy4Opt
                                 f->w4_dense_delta) +
                      f->bufs.bytes + hy4_dfly_bytes(f) + rowread_cache_bytes(f->eg_read) + f->ad.bytes;
   const uint64_t bufs_before = f->bufs.bytes;
+  f->picks = o->picks;
   ok = ok && hy4_experts(f, o->budget == FIT_BUDGET_NOW ? experts_fit_now(f->ledger, f->fixed_bytes) : o->budget, err);
+  f->picks = NULL;
   ok = ok && hy4_stream_bufs_make(f, err);
   if (ok)
   {
@@ -292,6 +294,30 @@ bool hy4_forward_whole(const Hy4Forward *f) { return f && f->whole; }
 float hy4_forward_resident_frac(const Hy4Forward *f)
 {
   return !f ? 0.0f : experts_resident_frac(&f->ex, f->whole);
+}
+const uint64_t *hy4_forward_picks(const Hy4Forward *f)
+{
+  if (!f || !f->picks_all)
+    return NULL;
+  const Hy4Geometry *g = &f->w->geo;
+  const uint32_t E = (uint32_t)g->n_experts;
+  const uint32_t ML = (uint32_t)(g->n_layers - g->n_dense);
+  if (!ML || !E)
+    return NULL;
+  if (f->whole && f->picks_d)
+  {
+    const size_t np = (size_t)ML * E;
+    uint32_t *tmp = malloc(np * sizeof *tmp);
+    if (tmp && gpu_stream_drain(f->st) &&
+        hipMemcpy(tmp, f->picks_d, np * sizeof *tmp, hipMemcpyDeviceToHost) == hipSuccess)
+    {
+      for (size_t i = 0; i < np; i++)
+        f->picks_all[i] += tmp[i];
+      (void)hipMemset(f->picks_d, 0, np * sizeof *tmp);
+    }
+    free(tmp);
+  }
+  return f->picks_all;
 }
 uint64_t hy4_forward_kv_bytes(const Hy4Forward *f) { return f ? f->kv_bytes : 0; }
 uint32_t hy4_forward_kv_pages(const Hy4Forward *f) { return f && f->kv_pool ? kv_pool_total(f->kv_pool) : 0; }

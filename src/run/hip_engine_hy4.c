@@ -30,6 +30,7 @@ typedef struct Eng
   Hy4Forward *f;
   uint32_t drafts;
   uint32_t round_tokens;
+  uint64_t *picks; /* or NULL: held while the forward is */
 } Eng;
 
 static void m_close(void *p)
@@ -92,6 +93,7 @@ static void e_destroy(void *p)
   if (!e)
     return;
   hy4_forward_destroy(e->f);
+  free(e->picks);
   free(e);
 }
 
@@ -106,6 +108,15 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
   {
     const uint64_t page_b = hy4_kv_page_bytes(&m->w->geo, false);
     if (!kv_tokens_from_bytes(o->kv_bytes, page_b, &kv_tokens, err))
+      return e_destroy(e), NULL;
+  }
+  const Hy4Geometry *geo = &m->w->geo;
+  const size_t n_picks = (size_t)(geo->n_layers - geo->n_dense) * (size_t)geo->n_experts;
+  if (o->picks)
+  {
+    if (!n_picks)
+      return osmos_fail(err, "picks: model has no MoE experts"), e_destroy(e), NULL;
+    if (!(e->picks = osmos_read_picks(o->picks, n_picks, err)))
       return e_destroy(e), NULL;
   }
   OsmosCalib *calib = NULL;
@@ -129,7 +140,8 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
                          .calib = calib,
                          .adapter = m->ad,
                          .adapter_ov = {o->adapter_strength, o->adapter_rank, o->adapter_layers},
-                         .lanes = o->lanes};
+                         .lanes = o->lanes,
+                         .picks = e->picks};
   e->f = hy4_forward_create(m->w, m->fds, &ho, err);
   osmos_calib_destroy(calib);
   if (!e->f)
@@ -241,7 +253,7 @@ static void e_tap(void *p, OsmosTapFn fn, void *ctx) { hy4_forward_tap(((Eng *)p
 
 const OsmosFamily osmos_hy4 = {
     "hy_v4_flash",
-    OSMOS_TAKES_BUDGET | OSMOS_TAKES_DRAFTER | OSMOS_TAKES_INT4,
+    OSMOS_TAKES_BUDGET | OSMOS_TAKES_PICKS | OSMOS_TAKES_DRAFTER | OSMOS_TAKES_INT4,
     OSMOS_FILES_ADAPTER,
     m_open, m_close, e_create, e_destroy, e_identity, e_stats,
     e_step, e_kept, e_block, s_create, s_destroy, s_reset, s_prompt, s_rollback,

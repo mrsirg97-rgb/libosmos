@@ -51,6 +51,7 @@ typedef struct Hy4Options
   const OsmosAdapter *adapter;     /* optional runtime residual-direction adapter (borrowed) */
   OsmosAdapterOverride adapter_ov; /* runtime adapter overrides (0/NULL = file defaults) */
   uint32_t lanes;                  /* concurrent sequences reserved past experts on discrete GPUs (0: 1) */
+  const uint64_t *picks;           /* optional [(n_layers - n_dense) * n_experts] hot-expert ranking counts */
 } Hy4Options;
 
 /* the weights to the GPU (every tensor but the Engram table, read from `fds`' files as the step needs its rows: the
@@ -62,6 +63,7 @@ void hy4_forward_destroy(Hy4Forward *f);
 uint64_t hy4_forward_bytes(const Hy4Forward *f);
 bool hy4_forward_whole(const Hy4Forward *f);
 float hy4_forward_resident_frac(const Hy4Forward *f);
+const uint64_t *hy4_forward_picks(const Hy4Forward *f);
 uint64_t hy4_forward_kv_bytes(const Hy4Forward *f);
 uint64_t hy4_kv_page_bytes(const Hy4Geometry *g, bool kv_f32);
 uint32_t hy4_forward_kv_pages(const Hy4Forward *f);

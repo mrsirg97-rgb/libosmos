@@ -141,6 +141,9 @@ struct Hy4Forward
   int *xfds;
   const void **exp_tab, **h_tab;
   const void *(*h_ex)[POOL_PARTS];
+  const uint64_t *picks; /* transient during hy4_experts (borrowed from Hy4Options) */
+  uint32_t *picks_d;     /* [(n_layers - n_dense) * E] device pick counters (when whole) */
+  uint64_t *picks_all;   /* [(n_layers - n_dense) * E] host cumulative pick counters */
   uint64_t fixed_bytes, pinned_bytes;
 
   struct

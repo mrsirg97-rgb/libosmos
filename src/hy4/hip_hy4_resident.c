@@ -75,24 +75,35 @@ bool hy4_experts(Hy4Forward *f, uint64_t budget, char *err)
     const Hy4Layer *L = &w->layer[D0 + l];
     t[l] = (ExpertTensors){L->exp_gate, L->exp_up, L->exp_down, false, false};
   }
+  bool ok = true;
   if (f->int4 && !f->int4_dense)
   {
-    if (!experts_try_w4a4_tensors(w->model, t, ML, E, K, 0, budget, f->fixed_bytes, 0, f->ledger, &f->bufs, f->st,
-                                  &f->ex.w4, &f->exp_tab, NULL, &f->w4a4_experts, err))
-      return false;
-    if (f->w4a4_experts)
+    const uint64_t picks_b = (uint64_t)ML * (uint64_t)E * 4u + GPU_BUFS_PAD;
+    ok = experts_try_w4a4_tensors(w->model, t, ML, E, K, 0, budget, f->fixed_bytes, picks_b, f->ledger, &f->bufs, f->st,
+                                  &f->ex.w4, &f->exp_tab, NULL, &f->w4a4_experts, err);
+    if (ok && f->w4a4_experts)
     {
       f->whole = true;
       f->pinned_bytes = 0;
-      return true;
     }
   }
-  const uint32_t nl = f->lanes ? f->lanes : 1u;
-  const uint64_t vres = (uint64_t)nl * hy4_seq_vram_bytes(f) + (256ull << 20);
-  const ExpertsSetup s = {w->model, t, ML, E, budget, f->fixed_bytes, OSMOS_EXPERT_READERS, f->ledger, &f->bufs,
-                          &f->xfds, &f->ex, &f->pinned_bytes, &f->whole, &f->exp_tab, &f->h_tab, &f->h_ex, NULL, false,
-                          vres};
-  return experts_setup_tensors(&s, err);
+  if (ok && !f->w4a4_experts)
+  {
+    const uint32_t nl = f->lanes ? f->lanes : 1u;
+    const uint64_t vres = (uint64_t)nl * hy4_seq_vram_bytes(f) + (256ull << 20);
+    const ExpertsSetup s = {w->model, t, ML, E, budget, f->fixed_bytes, OSMOS_EXPERT_READERS, f->ledger, &f->bufs,
+                            &f->xfds, &f->ex, &f->pinned_bytes, &f->whole, &f->exp_tab, &f->h_tab, &f->h_ex, f->picks,
+                            false, vres};
+    ok = experts_setup_tensors(&s, err);
+  }
+  if (!ok)
+    return false;
+  const size_t np = (size_t)ML * E;
+  if (!(f->picks_all = calloc(np, sizeof *f->picks_all)))
+    return osmos_fail(err, "out of memory (expert pick counters)");
+  if (f->whole && (!hy4_alloc(&f->bufs, &f->picks_d, np * 4u) || hipMemset(f->picks_d, 0, np * 4u) != hipSuccess))
+    return gpu_fail_alloc(f->ledger, err, "hy4: GPU memory refused (expert pick counters)");
+  return true;
 }
 
 static bool hy4_w4_will_take(const Hy4Forward *f, const GgufTensor *t)

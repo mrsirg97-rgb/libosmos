@@ -511,11 +511,12 @@ static void test_attn_core_mla_safety() {
   printf("  attn_core_mla alignment & finite ok\n");
 }
 
-// 9. Public NULL pointer guards on hy4_forward_tap / hy4_forward_probe
+// 9. Public NULL pointer guards on hy4_forward_tap / hy4_forward_probe / hy4_forward_picks
 static void test_forward_null_guards() {
   hy4_forward_tap(nullptr, nullptr, nullptr);
   hy4_forward_probe(nullptr, nullptr, nullptr);
-  printf("  hy4_forward_tap/probe NULL guards ok\n");
+  CHECK(hy4_forward_picks(nullptr) == nullptr);
+  printf("  hy4_forward_tap/probe/picks NULL guards ok\n");
 }
 
 // 10. Wave B 0-ULP parity: rms_hc_post_dot + hc_pre_from_dot, mla_q/out wide tiles, ix_k_norm_put_runs,

@@ -12,6 +12,9 @@
 //              matrices read BF16, not Q8_0 (Hy4Options' dfly_q8 off)
 //   HEAD_Q8=1  the head read as its Q8_0 copy (Hy4Options' head_q8)
 //   BUDGET=GiB the build's budget (Hy4Options' budget: the routed experts streamed past it); else every one resident
+//   LEDGER=1   use a discrete/unified OsmosLedger (enables VRAM Tier-0 + pinned RAM Tier-1 on discrete GPUs)
+//   PICKS=path optional [n_moe_layers * n_experts] uint64 pick counts to rank hot experts into VRAM/warm slots
+//   PICKS_OUT=path write this run's cumulative [n_moe_layers * n_experts] uint64 pick counts to path
 //   STATS=1    with DFLY: each draft reached (all before it accepted) - its acceptance by place and by probability
 //   NLL=1      the prompt's every row kept: the mean NLL of each next id (teacher-forced), a cache's or a math's cost
 //              over the whole text (KV_F32: the reference's F32 cache against the engine's Q8_0)
@@ -33,6 +36,7 @@
 
 extern "C" {
 #include "osmos/hy4/forward.h"
+#include "osmos/mem/ledger.h"
 #include "osmos/model/gguf.h"
 }
 
@@ -72,17 +76,39 @@ int main(int argc, char** argv) {
   const char* dfly = getenv("DFLY");
   const double t0 = now();
   const bool nll_mode = getenv("NLL") != nullptr;
-  const Hy4Options o = {S, P + D + 2 * HY4_DFLY_MAX_DRAFTS + HY4_MAX_BACK,
-                        nll_mode ? S : dfly ? (uint32_t) HY4_DFLY_MAX_DRAFTS + 1 : 1u,
-                       getenv("KV_F32") != nullptr, getenv("HEAD_Q8") != nullptr,  // (KV_F32: F32 cache; else Q8_0)
-                       getenv("BUDGET") ? (uint64_t) (atof(getenv("BUDGET")) * (1ull << 30)) : FIT_BUDGET_NOW,
-                       nullptr, dfly, !getenv("DFLY_BF16")};  // (DFly2 made with the forward)
+  const uint32_t ml = (uint32_t) (w->geo.n_layers - w->geo.n_dense);
+  const size_t n_picks = (size_t) ml * (size_t) w->geo.n_experts;
+  std::vector<uint64_t> picks_in;
+  if (const char* pp = getenv("PICKS")) {
+    picks_in.resize(n_picks);
+    FILE* pf = std::fopen(pp, "rb");
+    CHECK(pf && std::fread(picks_in.data(), 8, n_picks, pf) == n_picks && std::fgetc(pf) == EOF);
+    std::fclose(pf);
+  }
+  OsmosLedger* ledger = getenv("LEDGER") ? ledger_create(FIT_RAM_FREE, err) : nullptr;
+  if (getenv("LEDGER")) {
+    if (!ledger) std::fprintf(stderr, "%s\n", err);
+    CHECK(ledger);
+  }
+  Hy4Options o = {};
+  o.max_tokens = S;
+  o.max_ctx = P + D + 2 * HY4_DFLY_MAX_DRAFTS + HY4_MAX_BACK;
+  o.logit_rows = nll_mode ? S : dfly ? (uint32_t) HY4_DFLY_MAX_DRAFTS + 1 : 1u;
+  o.kv_f32 = getenv("KV_F32") != nullptr;
+  o.head_q8 = getenv("HEAD_Q8") != nullptr;
+  o.budget = getenv("BUDGET") ? (uint64_t) (atof(getenv("BUDGET")) * (1ull << 30)) : FIT_BUDGET_NOW;
+  o.ledger = ledger;
+  o.dfly = dfly;
+  o.dfly_q8 = !getenv("DFLY_BF16");
+  o.picks = picks_in.empty() ? nullptr : picks_in.data();
   Hy4Forward* f = hy4_forward_create(w, fds.data(), &o, err);
   if (!f) std::fprintf(stderr, "%s\n", err);
   CHECK(f);
   Hy4Seq* s = hy4_seq_create(f, err);
   CHECK(s);
-  std::printf("hy4_run: loaded in %.1f s; prompt %u in steps of %u, decode %u\n", now() - t0, P, S, D);
+  std::printf("hy4_run: loaded in %.1f s (whole=%d, resident=%.1f%%, %.2f GiB); prompt %u in steps of %u, decode %u\n",
+              now() - t0, (int) hy4_forward_whole(f), 100.0f * hy4_forward_resident_frac(f),
+              (double) hy4_forward_bytes(f) / (1024.0 * 1024.0 * 1024.0), P, S, D);
   const double t1 = now();
   uint32_t n = 0;
   double nll = 0, kl = 0;
@@ -190,8 +216,21 @@ int main(int argc, char** argv) {
               "ids hash %016llx\n", P, t2 - t1, P / (t2 - t1), D, t4 - t3, D / (t4 - t3), 1000 * (t4 - t3) / D,
               (unsigned long long) hash);
   if (!dfly) std::printf("logits hash %016llx (the plain decode's rows)\n", (unsigned long long) lhash);
+  if (const char* po = getenv("PICKS_OUT")) {
+    const uint64_t* pk = hy4_forward_picks(f);
+    CHECK(pk != nullptr);
+    FILE* pf = std::fopen(po, "wb");
+    CHECK(pf && std::fwrite(pk, 8, n_picks, pf) == n_picks && std::fclose(pf) == 0);
+    uint64_t total = 0;
+    for (size_t i = 0; i < n_picks; i++) total += pk[i];
+    std::printf("picks: %llu to %s\n", (unsigned long long) total, po);
+  }
   hy4_seq_destroy(s);
   hy4_forward_destroy(f);
+  if (ledger) {
+    CHECK(ledger_taken(ledger) == 0);
+    ledger_destroy(ledger);
+  }
   hy4_weights_destroy(w);
   gguf_destroy(g);
   return 0;
