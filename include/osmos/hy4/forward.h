@@ -12,6 +12,7 @@
 
 #include "osmos/hy4/weights.h"
 #include "osmos/gpu/kept.h"
+#include "osmos/mem/tier.h"
 #include "osmos/model/adapter.h"
 #include "osmos/model/dense_quant.h"
 #include "osmos/model/state_io.h"
@@ -52,6 +53,8 @@ typedef struct Hy4Options
   OsmosAdapterOverride adapter_ov; /* runtime adapter overrides (0/NULL = file defaults) */
   uint32_t lanes;                  /* concurrent sequences reserved past experts on discrete GPUs (0: 1) */
   const uint64_t *picks;           /* optional [(n_layers - n_dense) * n_experts] hot-expert ranking counts */
+  int devices[OSMOS_MAX_GPUS];     /* GPU device IDs for multi-GPU pipeline split (n_devices <= 1: single GPU) */
+  uint32_t n_devices;              /* 0 or 1: current device; 2..OSMOS_MAX_GPUS: pipeline layer split */
 } Hy4Options;
 
 /* the weights to the GPU (every tensor but the Engram table, read from `fds`' files as the step needs its rows: the
@@ -72,6 +75,8 @@ bool hy4_forward_kv_full(const Hy4Forward *f);
 void hy4_forward_kv_shuffle(Hy4Forward *f, uint64_t seed);
 struct OsmosCalibTap;
 void hy4_forward_dq_note(const Hy4Forward *f, char *out, size_t cap);
+void hy4_forward_extra_mem(const Hy4Forward *f, uint64_t *vram, uint64_t *ram, uint64_t *held, char *note,
+                           size_t note_cap);
 bool hy4_calib_register(const Hy4Forward *f, struct OsmosCalibTap *tap, char err[OSMOS_ERR]);
 
 Hy4Seq *hy4_seq_create(Hy4Forward *f, char err[OSMOS_ERR]);

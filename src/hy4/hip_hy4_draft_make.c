@@ -93,8 +93,16 @@ static bool matrix(struct Hy4Dfly *d, const GgufTensor *t, void *pin, const void
   return true;
 }
 
-uint64_t hy4_dfly_bytes(const Hy4Forward *f) { return f && f->dfly ? f->dfly->bufs.bytes : 0; }
-uint32_t hy4_dfly_max_drafts(const Hy4Forward *f) { return f && f->dfly ? f->dfly->max_drafts : 0u; }
+uint64_t hy4_dfly_bytes(const Hy4Forward *f)
+{
+  const Hy4Forward *df = hy4_dfly_stage(f);
+  return df && df->dfly ? df->dfly->bufs.bytes : 0;
+}
+uint32_t hy4_dfly_max_drafts(const Hy4Forward *f)
+{
+  const Hy4Forward *df = hy4_dfly_stage(f);
+  return df && df->dfly ? df->dfly->max_drafts : 0u;
+}
 
 void hy4_dfly_free(Hy4Forward *f)
 {
@@ -128,10 +136,12 @@ bool hy4_dfly_load(Hy4Forward *f, const char *path, bool q8, char err[OSMOS_ERR]
   const Hy4Geometry *g = &f->w->geo;
   const uint32_t D = (uint32_t)g->n_embd, ql = (uint32_t)g->q_lora, lat = (uint32_t)g->kv_lora;
   const uint32_t nope = (uint32_t)g->nope_dim, rd = (uint32_t)g->rope_dim, vd = (uint32_t)g->v_dim;
+  const int l_lo = f->layer_hi > f->layer_lo ? f->layer_lo : 0;
+  const int l_hi = f->layer_hi > f->layer_lo ? f->layer_hi : g->n_layers;
   for (int i = 0; i < HY4_DFLY_LAYERS; i++)
-    if (HY4_DFLY_TARGETS[i] >= g->n_layers || g->sliding[HY4_DFLY_TARGETS[i]] ||
-        g->n_heads[HY4_DFLY_TARGETS[i]] != g->n_heads[HY4_DFLY_TARGETS[0]])
-      return osmos_fail(err, "DFly2: a target layer not one of this model's sparse layers (each the same heads)");
+    if (HY4_DFLY_TARGETS[i] >= g->n_layers || HY4_DFLY_TARGETS[i] < l_lo || HY4_DFLY_TARGETS[i] >= l_hi ||
+        g->sliding[HY4_DFLY_TARGETS[i]] || g->n_heads[HY4_DFLY_TARGETS[i]] != g->n_heads[HY4_DFLY_TARGETS[0]])
+      return osmos_fail(err, "DFly2: a target layer not one of this stage's sparse layers (each the same heads)");
   if (HY4_DFLY_MASK_TOKEN >= g->n_vocab)
     return osmos_fail(err, "DFly2: its mask token past this model's vocabulary");
 

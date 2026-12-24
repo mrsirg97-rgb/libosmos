@@ -19,14 +19,20 @@ bool hy4_pinned(GpuBufs *b, void *p, uint64_t bytes) { return gpu_bufs_host(b, b
 
 void hy4_forward_tap(Hy4Forward *f, hy4_tap_fn fn, void *arg)
 {
-  if (f)
-    f->tap = fn, f->tap_arg = arg;
+  if (!f)
+    return;
+  for (uint32_t d = 0; d < (f->n_stages ? f->n_stages : 1u); d++)
+    if (f->stages[d])
+      f->stages[d]->tap = fn, f->stages[d]->tap_arg = arg;
 }
 
 void hy4_forward_probe(Hy4Forward *f, OsmosProbe fn, void *arg)
 {
-  if (f)
-    f->probe = fn, f->probe_arg = arg;
+  if (!f)
+    return;
+  for (uint32_t d = 0; d < (f->n_stages ? f->n_stages : 1u); d++)
+    if (f->stages[d])
+      f->stages[d]->probe = fn, f->stages[d]->probe_arg = arg;
 }
 
 bool hy4_seen(Hy4Forward *f, const char *step, int layer, void *dev, uint64_t n, bool ints)
@@ -54,27 +60,82 @@ static bool routed_expert(const Hy4Weights *w, const GgufTensor *t)
   return false;
 }
 
+bool hy4_tensor_in_layer(const Hy4Layer *L, const GgufTensor *t)
+{
+  const GgufTensor *const *p = (const GgufTensor *const *)L;
+  const size_t n = sizeof(*L) / sizeof(*p);
+  for (size_t i = 0; i < n; i++)
+    if (p[i] == t)
+      return true;
+  return false;
+}
+
+uint64_t hy4_stage_moe_bytes(const Hy4Forward *f)
+{
+  const Hy4Weights *w = f->w;
+  const Hy4Geometry *g = &w->geo;
+  uint64_t b = 0;
+  for (int l = f->layer_lo; l < f->layer_hi; l++)
+    if (l >= g->n_dense)
+    {
+      const Hy4Layer *L = &w->layer[l];
+      if (L->exp_gate)
+        b += L->exp_gate->bytes;
+      if (L->exp_up)
+        b += L->exp_up->bytes;
+      if (L->exp_down)
+        b += L->exp_down->bytes;
+    }
+  return b;
+}
+
 static bool not_resident(const GgufTensor *t, void *arg)
 {
   const Hy4Forward *f = (const Hy4Forward *)arg;
   const Hy4Weights *w = f->w;
-  return !resident(w, t) || routed_expert(w, t) || (f->skip_output && t == w->output);
+  if (!resident(w, t) || routed_expert(w, t))
+    return true;
+  if (t == w->embed)
+    return !(f->is_primary || (f->is_last && f->want_dfly));
+  if (t == w->output)
+    return f->skip_output || !(f->is_primary || (f->is_last && f->want_dfly));
+  if (t == w->out_hc_fn || t == w->out_hc_scale || t == w->out_hc_base || t == w->output_norm)
+    return !f->is_last;
+  for (int l = 0; l < w->geo.n_layers; l++)
+    if (hy4_tensor_in_layer(&w->layer[l], t))
+      return l < f->layer_lo || l >= f->layer_hi;
+  return !f->is_primary;
 }
 
 /* Routed experts behind the membrane; budget == 0 requests the minimum (one layer's experts) per forward.h */
 bool hy4_experts(Hy4Forward *f, uint64_t budget, char *err)
 {
   const Hy4Weights *w = f->w;
-  const uint32_t E = (uint32_t)w->geo.n_experts, K = (uint32_t)w->geo.n_used, D0 = (uint32_t)w->geo.n_dense,
-                 ML = (uint32_t)w->geo.n_layers - D0;
+  const Hy4Geometry *g = &w->geo;
+  const uint32_t E = (uint32_t)g->n_experts, K = (uint32_t)g->n_used, D0 = (uint32_t)g->n_dense;
+  const uint32_t total_ml = g->n_layers > g->n_dense ? (uint32_t)(g->n_layers - g->n_dense) : 0u;
+  const int lo = f->layer_lo > g->n_dense ? f->layer_lo : g->n_dense;
+  const int hi = f->layer_hi > lo ? f->layer_hi : lo;
+  const uint32_t ML = (uint32_t)(hi - lo);
+  f->n_moe_slots = ML;
+  f->moe_slot0 = lo > g->n_dense ? (uint32_t)(lo - g->n_dense) : 0u;
   if (!ML)
-    return f->whole = true, true;
+  {
+    f->whole = true;
+    if (f->is_primary && total_ml > 0u)
+    {
+      if (!(f->picks_all = calloc((size_t)total_ml * E, sizeof *f->picks_all)))
+        return osmos_fail(err, "out of memory (expert pick counters)");
+    }
+    return true;
+  }
   ExpertTensors t[HY4_MAX_LAYERS];
   for (uint32_t l = 0; l < ML; l++)
   {
-    const Hy4Layer *L = &w->layer[D0 + l];
+    const Hy4Layer *L = &w->layer[D0 + f->moe_slot0 + l];
     t[l] = (ExpertTensors){L->exp_gate, L->exp_up, L->exp_down, false, false};
   }
+  const uint64_t *stage_picks = f->picks ? f->picks + (size_t)f->moe_slot0 * E : NULL;
   bool ok = true;
   if (f->int4 && !f->int4_dense)
   {
@@ -92,16 +153,17 @@ bool hy4_experts(Hy4Forward *f, uint64_t budget, char *err)
     const uint32_t nl = f->lanes ? f->lanes : 1u;
     const uint64_t vres = (uint64_t)nl * hy4_seq_vram_bytes(f) + (256ull << 20);
     const ExpertsSetup s = {w->model, t, ML, E, budget, f->fixed_bytes, OSMOS_EXPERT_READERS, f->ledger, &f->bufs,
-                            &f->xfds, &f->ex, &f->pinned_bytes, &f->whole, &f->exp_tab, &f->h_tab, &f->h_ex, f->picks,
-                            false, vres};
+                            &f->xfds, &f->ex, &f->pinned_bytes, &f->whole, &f->exp_tab, &f->h_tab, &f->h_ex,
+                            stage_picks, false, vres};
     ok = experts_setup_tensors(&s, err);
   }
   if (!ok)
     return false;
-  const size_t np = (size_t)ML * E;
-  if (!(f->picks_all = calloc(np, sizeof *f->picks_all)))
+  const size_t np_host = f->is_primary ? (size_t)total_ml * E : (size_t)ML * E;
+  const size_t np_dev = (size_t)ML * E;
+  if (!(f->picks_all = calloc(np_host ? np_host : 1u, sizeof *f->picks_all)))
     return osmos_fail(err, "out of memory (expert pick counters)");
-  if (f->whole && (!hy4_alloc(&f->bufs, &f->picks_d, np * 4u) || hipMemset(f->picks_d, 0, np * 4u) != hipSuccess))
+  if (f->whole && (!hy4_alloc(&f->bufs, &f->picks_d, np_dev * 4u) || hipMemset(f->picks_d, 0, np_dev * 4u) != hipSuccess))
     return gpu_fail_alloc(f->ledger, err, "hy4: GPU memory refused (expert pick counters)");
   return true;
 }
@@ -113,7 +175,7 @@ static bool hy4_w4_will_take(const Hy4Forward *f, const GgufTensor *t)
     return false;
   const Hy4Weights *w = f->w;
   const Hy4Geometry *g = &w->geo;
-  for (int l = 0; l < g->n_layers; l++)
+  for (int l = f->layer_lo; l < f->layer_hi; l++)
   {
     const Hy4Layer *L = &w->layer[l];
     if (t == L->q_a || t == L->gate || t == L->q_b)
@@ -135,9 +197,9 @@ static bool hy4_dq_eligible(const Hy4Forward *f, const GgufTensor *t)
   const Hy4Geometry *g = &w->geo;
   if (!t || t->n_dims != 2 || t == w->embed)
     return false;
-  if (!f->skip_output && t == w->output)
+  if (!f->skip_output && (f->is_primary || (f->is_last && f->want_dfly)) && t == w->output)
     return true;
-  for (int l = 0; l < g->n_layers; l++)
+  for (int l = f->layer_lo; l < f->layer_hi; l++)
   {
     const Hy4Layer *L = &w->layer[l];
     if (t == L->q_a || t == L->q_b || t == L->gate || t == L->out)
@@ -175,7 +237,7 @@ static bool repack_dense_w4a4(Hy4Forward *f, char *err)
   f->w4_m = calloc(m->n_tensors ? m->n_tensors : 1, 1);
   if (!want || !f->w4_m)
     return free(want), osmos_fail(err, "out of memory (W4A4 dense mask)");
-  for (int l = 0; l < g->n_layers; l++)
+  for (int l = f->layer_lo; l < f->layer_hi; l++)
   {
     const Hy4Layer *L = &w->layer[l];
     /* Keep state-boundary projections (MLA KV writer kv_a, post-attention out, and sparse indexer ix_k/ix_q_b)
@@ -213,7 +275,7 @@ bool hy4_joints_make(Hy4Forward *f, uint32_t *most)
   if (!(f->joints = calloc(3 * (size_t)g->n_layers * GPU_JOINT_MAX, sizeof *f->joints)))
     return false;
   uint32_t n_joints = 0;
-  for (int l = 0; l < g->n_layers; l++)
+  for (int l = f->layer_lo; l < f->layer_hi; l++)
   {
     const Hy4Layer *L = &f->w->layer[l];
     const bool sw = g->sliding[l];
@@ -304,7 +366,8 @@ bool hy4_engram_reader(Hy4Forward *f, const int *fds, char *err)
   const uint64_t rows = one * (uint64_t)g->n_engram;
   const bool ok =
       (f->eg_read = rowread_create_cached(HY4_ROW_THREADS, (uint32_t)f->eg_row_bytes, ROWREAD_CACHE_DEFAULT)) &&
-      (f->eg_off = malloc(rows * 8)) && hy4_pinned(&f->bufs, &f->eg_stage, rows * f->eg_row_bytes);
+      (f->eg_off = malloc(rows * 8)) &&
+      gpu_bufs_host_portable(&f->bufs, f->ledger, &f->eg_stage, rows * f->eg_row_bytes);
   f->eg_rs = (RowStream){f->eg_read, fd, f->eg_off, f->eg_stage, f->eg_row_bytes, 0, 0, false};
   if (!ok)
     return gpu_fail_alloc(f->ledger, err, "out of memory (the Engram rows' buffers)");

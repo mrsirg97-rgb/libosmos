@@ -19,11 +19,15 @@ static MoeHostScratch host_scratch(Hy4Forward *f)
   return sc;
 }
 
+static uint32_t moe_local_slot(const Hy4Forward *f, int l)
+{
+  return (uint32_t)(l - f->w->geo.n_dense) - f->moe_slot0;
+}
+
 static void count_host_picks(Hy4Forward *f, int l, uint32_t nk, uint32_t E)
 {
-  const uint32_t ml = (uint32_t)(l - f->w->geo.n_dense);
-  const uint32_t ML = (uint32_t)(f->w->geo.n_layers - f->w->geo.n_dense);
-  if (!f->picks_all || ml >= ML || !f->moe_sc.pin_idx)
+  const uint32_t ml = moe_local_slot(f, l);
+  if (!f->picks_all || ml >= f->n_moe_slots || !f->moe_sc.pin_idx)
     return;
   uint64_t *dst = f->picks_all + (size_t)ml * E;
   for (uint32_t i = 0; i < nk; i++)
@@ -40,7 +44,7 @@ static bool route(Hy4Forward *f, int l, uint32_t n, uint32_t *entries, uint32_t 
   if (!moe_stage_picks(f->idx, f->wtok, nk, K, E, &sc, f->st, f->wait_ev, true, &rt, NULL))
     return false;
   count_host_picks(f, l, nk, E);
-  if (!moe_stage_read(f->ex.mem, f->whole, f->h_tab, (uint32_t)(l - g->n_dense), E, nk, (uint32_t)g->latent,
+  if (!moe_stage_read(f->ex.mem, f->whole, f->h_tab, moe_local_slot(f, l), E, nk, (uint32_t)g->latent,
                       (uint32_t)g->ff_exp, &rt, &sc, f->st, entries, out, NULL))
     return false;
   *slots = rt.slots;
@@ -63,8 +67,8 @@ static bool decode_tables(Hy4Forward *f, int l, uint32_t n, uint32_t chunk, MoeD
   if (!moe_stage_picks(f->idx, f->wtok, nk, K, E, &sc, f->st, f->wait_ev, false, &rt, NULL))
     return false;
   count_host_picks(f, l, nk, E);
-  return moe_stage_decode(f->ex.mem, f->whole, f->h_tab, (uint32_t)(l - g->n_dense), E, nk, K, chunk, &rt, &sc, f->st,
-                          out, NULL);
+  return moe_stage_decode(f->ex.mem, f->whole, f->h_tab, moe_local_slot(f, l), E, nk, K, chunk, &rt, &sc, f->st, out,
+                          NULL);
 }
 
 static bool seen_experts(Hy4Forward *f, int l, uint32_t nk, const float *wsel, const int32_t *rows)
@@ -84,12 +88,13 @@ static bool routed(Hy4Forward *f, int l, uint32_t n, bool read, const float *log
   const Hy4Layer *L = &f->w->layer[l];
   const uint32_t K = (uint32_t)g->n_used, E = (uint32_t)g->n_experts, nk = n * K;
   const uint32_t lat = (uint32_t)g->latent, ffe = (uint32_t)g->ff_exp;
-  uint32_t *picks_slot = f->picks_d ? f->picks_d + (uint64_t)(l - g->n_dense) * E : NULL;
+  const uint32_t ml = moe_local_slot(f, l);
+  uint32_t *picks_slot = f->picks_d ? f->picks_d + (uint64_t)ml * E : NULL;
   if (f->w4a4_experts)
   {
     const uint32_t chunk = n < W4A4_GROUP_CHUNK ? n : W4A4_GROUP_CHUNK;
     const uint32_t max_ent = w4a4_route_max_entries(nk, E, chunk);
-    const void *const *tab = f->exp_tab + (uint64_t)(l - g->n_dense) * 3 * E;
+    const void *const *tab = f->exp_tab + (uint64_t)ml * 3 * E;
     const W4a4Act x_act = {f->w4_x_q, f->w4_x_sx, lat, f->max_tokens};
     const W4a4Act h_act = {f->w4_q, f->w4_sx, ffe, f->max_tokens * K};
     double t = f->pf.on > 1 ? osmos_now_s() : 0;
@@ -120,7 +125,7 @@ static bool routed(Hy4Forward *f, int l, uint32_t n, bool read, const float *log
     const bool use_q8 = f->q8 && q8_enabled() && !(lat % 32) && !(ffe % 32) && q8_takes(L->exp_gate->type) &&
                         q8_takes(L->exp_up->type) && q8_takes(L->exp_down->type);
     const uint32_t chunk = use_q8 ? q8_decode_chunk(n) : (n < MV_MAX_TOKENS ? n : MV_MAX_TOKENS);
-    const void *const *tab = f->exp_tab + (uint64_t)(l - g->n_dense) * 3 * E;
+    const void *const *tab = f->exp_tab + (uint64_t)ml * 3 * E;
     double t = f->pf.on > 1 ? osmos_now_s() : 0;
     MoeDecTab dt = {(const void **)f->wptr, (const void **)f->wptr + nk, (const void **)f->wptr + 2 * nk,
                     f->gidx, f->sidx, f->cnt, f->xrow, f->wsel, nk};
@@ -160,9 +165,8 @@ static bool routed(Hy4Forward *f, int l, uint32_t n, bool read, const float *log
     Q4xExpertBounds bd;
     q4x_expert_bounds(nk, E, &bd);
     Q4xExpertTiles et = {.where = f->sidx, .fault = f->fault};
-    const uint64_t ml = (uint64_t)(l - g->n_dense);
     for (int j = 0; j < Q4X_GROUP_TENSORS; j++)
-      et.tab[j] = f->exp_tab + (ml * 3 + (uint64_t)j) * E;
+      et.tab[j] = f->exp_tab + ((uint64_t)ml * 3 + (uint64_t)j) * E;
     MoeStage st = {NULL, f->moe_dev, 0, f->moe_dev_cap};
     if (!moe_stage_carve_tiles(&st, &bd, E, &et))
       return false;

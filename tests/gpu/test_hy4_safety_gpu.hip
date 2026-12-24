@@ -511,12 +511,16 @@ static void test_attn_core_mla_safety() {
   printf("  attn_core_mla alignment & finite ok\n");
 }
 
-// 9. Public NULL pointer guards on hy4_forward_tap / hy4_forward_probe / hy4_forward_picks
+// 9. Public NULL pointer guards on hy4_forward_tap / hy4_forward_probe / hy4_forward_picks / hy4_forward_extra_mem
 static void test_forward_null_guards() {
   hy4_forward_tap(nullptr, nullptr, nullptr);
   hy4_forward_probe(nullptr, nullptr, nullptr);
   CHECK(hy4_forward_picks(nullptr) == nullptr);
-  printf("  hy4_forward_tap/probe/picks NULL guards ok\n");
+  uint64_t ev = 99, er = 99, eh = 99;
+  char note[32] = "x";
+  hy4_forward_extra_mem(nullptr, &ev, &er, &eh, note, sizeof note);
+  CHECK(ev == 0 && er == 0 && eh == 0 && note[0] == '\0');
+  printf("  hy4_forward_tap/probe/picks/extra_mem NULL guards ok\n");
 }
 
 // 10. Wave B 0-ULP parity: rms_hc_post_dot + hc_pre_from_dot, mla_q/out wide tiles, ix_k_norm_put_runs,
@@ -1101,6 +1105,8 @@ static void test_hy4_moe_dev_disjoint() {
 
   Hy4Forward f = {};
   f.w = &w;
+  f.layer_hi = g->n_layers;
+  f.is_primary = f.is_last = true;
   f.max_ctx = 64;
   f.max_tokens = 1;
   f.x16_tokens = 1;

@@ -38,19 +38,20 @@ bool hy4_engram_offsets(Hy4Forward *f, const Hy4Run *run, uint32_t runs, uint32_
 
 bool hy4_engram_layer(Hy4Forward *f, int e, uint32_t n)
 {
+  Hy4Forward *root = f->root ? f->root : f;
   const Hy4Geometry *g = &f->w->geo;
   const GgufTensor *t = f->w->engram_table;
-  const uint64_t cols = (uint64_t)engram_cols(f->eg), count = n * cols, at = (uint64_t)e * count;
-  const double t0 = f->pf.on ? osmos_now_s() : 0;
-  bool ok = rowstream_wait(&f->eg_rs);
+  const uint64_t cols = (uint64_t)engram_cols(root->eg), count = n * cols, at = (uint64_t)e * count;
+  const double t0 = root->pf.on ? osmos_now_s() : 0;
+  bool ok = rowstream_wait(&root->eg_rs);
   if (ok && e + 1 < g->n_engram)
-    ok = rowstream_issue(&f->eg_rs, at + count, (uint32_t)count, f->eg_row_bytes);
-  const double t1 = f->pf.on ? osmos_now_s() : 0;
-  ok = ok && hipMemcpyAsync(f->eg_raw, rowstream_rows(&f->eg_rs, at), count * f->eg_row_bytes,
+    ok = rowstream_issue(&root->eg_rs, at + count, (uint32_t)count, root->eg_row_bytes);
+  const double t1 = root->pf.on ? osmos_now_s() : 0;
+  ok = ok && hipMemcpyAsync(f->eg_raw, rowstream_rows(&root->eg_rs, at), count * root->eg_row_bytes,
                             hipMemcpyHostToDevice, (hipStream_t)f->st) == hipSuccess &&
        quant_dequant(t->type, f->eg_raw, count * (uint64_t)g->engram_dim, f->eg_rows, f->st);
-  if (f->pf.on)
-    f->pf.rowread_s += t1 - t0, f->pf.copy_s += osmos_now_s() - t1, f->pf.rows += count,
-        f->pf.bytes += count * f->eg_row_bytes;
+  if (root->pf.on)
+    root->pf.rowread_s += t1 - t0, root->pf.copy_s += osmos_now_s() - t1, root->pf.rows += count,
+        root->pf.bytes += count * root->eg_row_bytes;
   return ok;
 }

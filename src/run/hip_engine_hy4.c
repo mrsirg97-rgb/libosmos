@@ -5,9 +5,12 @@
 
 #include "engine_impl.h"
 #include "osmos/gpu/hy4_ops.h"
+#include "osmos/gpu/w4a4.h"
 #include "osmos/hy4/forward.h"
 #include "osmos/model/adapter.h"
+#include "osmos/model/dense_quant.h"
 #include "osmos/model/gguf.h"
+#include "osmos/model/qtype.h"
 
 _Static_assert(HY4_MAX_BACK >= HY4_DFLY_MAX_DRAFTS, "a drafted round's tokens within a rollback's reach");
 
@@ -97,6 +100,41 @@ static void e_destroy(void *p)
   free(e);
 }
 
+static uint64_t hy4_total_need_est(const Hy4Weights *w, const OsmosOptions *o)
+{
+  const Hy4Geometry *g = &w->geo;
+  const Gguf *m = w->model;
+  const bool w4_exp = o->int4 && !o->int4_dense;
+  uint64_t b = 0;
+  for (size_t i = 0; i < m->n_tensors; i++)
+  {
+    const GgufTensor *t = &m->tensors[i];
+    if (t == w->engram_table || hy4_is_nextn_tensor(t->name, g->n_layers, g->n_nextn))
+      continue;
+    uint64_t tb = t->bytes;
+    if (t == w->output && t->type == QTYPE_BF16 && o->dense_quant != OSMOS_DQ_Q5K)
+      tb = (t->dims[0] * t->dims[1]) / QTYPE_Q8_0_VALUES * QTYPE_Q8_0_BYTES;
+    else if (t->n_dims == 3 && w4_exp && t->dims[0] <= UINT32_MAX && t->dims[1] <= UINT32_MAX &&
+             w4a4_takes(t->type, (uint32_t)t->dims[1], (uint32_t)t->dims[0]))
+      tb = t->dims[2] * w4a4_mat_bytes((uint32_t)t->dims[1], (uint32_t)t->dims[0]);
+    else if (t->n_dims == 2 && o->dense_quant != OSMOS_DQ_NONE && t != w->embed)
+    {
+      const uint32_t ty = osmos_dq_target_type(o->dense_quant, t->type, t->dims[1], t->dims[0]);
+      const uint64_t dq_b = ty ? osmos_dq_bytes(ty, t->dims[1], t->dims[0]) : 0;
+      if (dq_b && dq_b < tb)
+        tb = dq_b;
+    }
+    b += tb;
+  }
+  const uint32_t kvt = o->kv_tokens ? o->kv_tokens : o->max_ctx;
+  b += (uint64_t)kv_pages_for(kvt, KV_PAGE_TOKENS) * hy4_kv_page_bytes(g, false);
+  if (o->drafter)
+    b += (osmos_file_bytes(o->drafter) * 3ull) / 5ull + (512ull << 20);
+  const uint32_t nl = o->lanes ? o->lanes : 1u;
+  b += (uint64_t)nl * (128ull << 20) + (1536ull << 20);
+  return b;
+}
+
 static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger, char err[OSMOS_ERR])
 {
   const Model *m = pm;
@@ -123,25 +161,27 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
   if (o->calib && o->calib[0] && !(calib = osmos_calib_open(o->calib, "hy_v4_flash", err)))
     return e_destroy(e), NULL;
   const uint32_t steps = osmos_step_tokens(o, HY4_STEP_TOKENS);
-  const Hy4Options ho = {.max_tokens = steps,
-                         .max_ctx = o->max_ctx,
-                         .logit_rows = HY4_LOGIT_ROWS,
-                         .kv_f32 = false,
-                         .head_q8 = true,
-                         .budget = o->budget,
-                         .ledger = ledger,
-                         .dfly = o->drafter,
-                         .dfly_q8 = true,
-                         .no_int8 = o->no_int8,
-                         .int4 = o->int4,
-                         .int4_dense = o->int4_dense,
-                         .kv_tokens = kv_tokens,
-                         .dense_quant = o->dense_quant,
-                         .calib = calib,
-                         .adapter = m->ad,
-                         .adapter_ov = {o->adapter_strength, o->adapter_rank, o->adapter_layers},
-                         .lanes = o->lanes,
-                         .picks = e->picks};
+  Hy4Options ho = {.max_tokens = steps,
+                   .max_ctx = o->max_ctx,
+                   .logit_rows = HY4_LOGIT_ROWS,
+                   .kv_f32 = false,
+                   .head_q8 = true,
+                   .budget = o->budget,
+                   .ledger = ledger,
+                   .dfly = o->drafter,
+                   .dfly_q8 = true,
+                   .no_int8 = o->no_int8,
+                   .int4 = o->int4,
+                   .int4_dense = o->int4_dense,
+                   .kv_tokens = kv_tokens,
+                   .dense_quant = o->dense_quant,
+                   .calib = calib,
+                   .adapter = m->ad,
+                   .adapter_ov = {o->adapter_strength, o->adapter_rank, o->adapter_layers},
+                   .lanes = o->lanes,
+                   .picks = e->picks};
+  if (!osmos_resolve_devices(o->devices, hy4_total_need_est(m->w, o), ho.devices, &ho.n_devices, err))
+    return osmos_calib_destroy(calib), e_destroy(e), NULL;
   e->f = hy4_forward_create(m->w, m->fds, &ho, err);
   osmos_calib_destroy(calib);
   if (!e->f)
@@ -163,6 +203,7 @@ static void e_stats(const void *p, OsmosStats *s)
   s->resident_frac = hy4_forward_resident_frac(f);
   hy4_forward_dq_note(f, s->dense_quant, sizeof s->dense_quant);
   hy4_forward_adapter_note(f, s->adapter, sizeof s->adapter);
+  hy4_forward_extra_mem(f, &s->vram_held, &s->ram_held, &s->held, s->devices_note, sizeof s->devices_note);
 }
 
 static bool e_step(void *p, void *const *run, const uint32_t *len, uint32_t runs, const int32_t *tokens, bool read,
@@ -253,7 +294,7 @@ static void e_tap(void *p, OsmosTapFn fn, void *ctx) { hy4_forward_tap(((Eng *)p
 
 const OsmosFamily osmos_hy4 = {
     "hy_v4_flash",
-    OSMOS_TAKES_BUDGET | OSMOS_TAKES_PICKS | OSMOS_TAKES_DRAFTER | OSMOS_TAKES_INT4,
+    OSMOS_TAKES_BUDGET | OSMOS_TAKES_PICKS | OSMOS_TAKES_DRAFTER | OSMOS_TAKES_INT4 | OSMOS_TAKES_DEVICES,
     OSMOS_FILES_ADAPTER,
     m_open, m_close, e_create, e_destroy, e_identity, e_stats,
     e_step, e_kept, e_block, s_create, s_destroy, s_reset, s_prompt, s_rollback,

@@ -40,6 +40,19 @@ struct Hy4Forward
 {
   OsmosLedger *ledger;
   const Hy4Weights *w;
+  int device_id;
+  int layer_lo, layer_hi; /* [layer_lo, layer_hi) owned by this stage (0..n_layers on single GPU) */
+  bool is_primary;        /* stage 0: embed, output/head8, logits, kept, kv_pool, Engram RowStream */
+  bool is_last;           /* stage n_stages-1: out_hc/output_norm + DFly2/DFly2.1 drafter */
+  bool want_dfly;         /* true when DFly2/DFly2.1 is requested (is_last also keeps embed + output/head8) */
+  uint32_t n_stages;      /* 1 on single GPU, 2..OSMOS_MAX_GPUS on root */
+  struct Hy4Forward *stages[OSMOS_MAX_GPUS];
+  struct Hy4Forward *root;
+  OsmosLedger *stage_ledger; /* owned by secondary stages d >= 1 (shares primary's RAM pool) */
+  uint32_t n_moe_slots;      /* MoE layers owned by this stage */
+  uint32_t moe_slot0;        /* global MoE index of this stage's local slot 0 */
+  uint64_t stage_moe_bytes;  /* raw routed expert bytes owned by this stage */
+  float *h_bounce_h;         /* root portable pinned [max_tokens * hc * D] inter-stage activation bounce */
   uint32_t max_tokens, max_ctx, logit_rows, ring, kring, lanes;
   uint32_t x16_tokens; /* min(max_tokens, MM_X16_ROWS_MAX) */
   uint32_t joint_most;
@@ -178,6 +191,8 @@ struct Hy4Seq
   GpuBufs bufs;
   Hy4Forward *f;
   KvSeqPages kv;
+  struct Hy4Seq *stage_seq[OSMOS_MAX_GPUS]; /* stage_seq[0] == self; secondary stages hold their own GPU slabs */
+  uint32_t kv_synced;                       /* secondary stage: entries of root->kv.h_pages synced to kv.d_pages */
   int32_t pos;
   uint32_t back, prompt_end;
   bool broken;
@@ -251,7 +266,7 @@ static inline uint32_t hy4_type(const Hy4Forward *f, const GgufTensor *t)
   return dqt ? dqt : t->type;
 }
 
-/* Resident weights & setup (hip_hy4_resident.c / hip_hy4_seq.c) */
+/* Resident weights & setup (hip_hy4_resident.c / hip_hy4_seq.c / hip_hy4_make.c / hip_hy4_mgpu.c) */
 uint64_t hy4_seq_vram_bytes(const Hy4Forward *f);
 bool hy4_as_f32(Hy4Forward *f, const GgufTensor *t, float **out, bool *needs_sync);
 bool hy4_engram_reader(Hy4Forward *f, const int *fds, char *err);
@@ -259,6 +274,30 @@ bool hy4_experts(Hy4Forward *f, uint64_t budget, char *err);
 bool hy4_freqs(Hy4Forward *f, float base, uint32_t dim, float **out);
 bool hy4_joints_make(Hy4Forward *f, uint32_t *most);
 bool hy4_upload(Hy4Forward *f, char *err);
+bool hy4_tensor_in_layer(const Hy4Layer *L, const GgufTensor *t);
+uint64_t hy4_stage_moe_bytes(const Hy4Forward *f);
+void hy4_stage_init_fields(Hy4Forward *f, Hy4Forward *root, const Hy4Weights *w, const Hy4Options *o,
+                           OsmosLedger *ledger, int device_id, int layer_lo, int layer_hi, bool is_primary,
+                           bool is_last);
+bool hy4_stage_build_resident(Hy4Forward *f, const int *fds, const Hy4Options *o, char *err);
+void hy4_stage_destroy_body(Hy4Forward *f);
+bool hy4_mgpu_plan(const Hy4Forward *f, const Hy4Options *o, uint32_t kv_pages, uint32_t layer_lo[OSMOS_MAX_GPUS],
+                   uint32_t layer_hi[OSMOS_MAX_GPUS], char err[OSMOS_ERR]);
+bool hy4_mgpu_create_stages(Hy4Forward *f, const int *fds, const Hy4Options *o, const uint32_t layer_lo[OSMOS_MAX_GPUS],
+                            const uint32_t layer_hi[OSMOS_MAX_GPUS], char err[OSMOS_ERR]);
+void hy4_mgpu_destroy_stages(Hy4Forward *f);
+bool hy4_mgpu_drain_all(const Hy4Forward *f);
+const Hy4Forward *hy4_mgpu_stage_for_layer(const Hy4Forward *f, int l, uint32_t *idx_out);
+bool hy4_mgpu_seq_create(Hy4Forward *f, Hy4Seq *s, char err[OSMOS_ERR]);
+void hy4_mgpu_seq_destroy(Hy4Seq *s);
+bool hy4_mgpu_step(Hy4Forward *f, const Hy4Run *run, uint32_t runs, uint32_t n, uint32_t kept, bool read,
+                   char err[OSMOS_ERR]);
+static inline Hy4Forward *hy4_dfly_stage(const Hy4Forward *f)
+{
+  if (!f)
+    return NULL;
+  return f->n_stages > 1u ? f->stages[f->n_stages - 1u] : (Hy4Forward *)f;
+}
 
 bool hy4_seen(Hy4Forward *f, const char *step, int layer, void *dev, uint64_t n, bool ints);
 

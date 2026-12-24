@@ -90,10 +90,17 @@ bool hy4_bufs_make(Hy4Forward *f, uint32_t kv_tokens, char *err)
   const uint64_t scores_b =
       (n < HY4_SCORE_ROWS ? n : HY4_SCORE_ROWS) * ((uint64_t)f->max_ctx / (uint64_t)g->ix_pool + 1) * F;
 
+  const int l_lo = f->layer_hi > f->layer_lo ? f->layer_lo : 0;
+  const int l_hi = f->layer_hi > f->layer_lo ? f->layer_hi : g->n_layers;
+  const bool is_primary = f->layer_hi > f->layer_lo ? f->is_primary : true;
+  const bool is_last = f->layer_hi > f->layer_lo ? f->is_last : true;
   uint64_t h_sw = 0, h_sp = 0;
+  bool has_engram = false;
   f->attn_part_sw_bytes = 0, f->attn_part_sp_bytes = 0;
-  for (int l = 0; l < g->n_layers; l++)
+  for (int l = l_lo; l < l_hi; l++)
   {
+    if (g->engram[l])
+      has_engram = true;
     const AttnCoreDesc d = hy4_mla_desc(f, l);
     const uint64_t need = attn_core_scratch(&d);
     if (g->sliding[l])
@@ -124,19 +131,19 @@ bool hy4_bufs_make(Hy4Forward *f, uint32_t kv_tokens, char *err)
       {&f->xn, n * D * F},
       {&f->post, n * hc * F},
       {&f->hcs, hy4_hc_scratch((uint32_t)n) * F},
-      {&f->logits, lr * (uint64_t)g->n_vocab * F},
-      {&f->ids, lr * 4},
-      {&f->argmax, ops_argmax_scratch((uint32_t)lr)},
+      {&f->logits, is_primary ? lr * (uint64_t)g->n_vocab * F : 0},
+      {&f->ids, is_primary ? lr * 4 : 0},
+      {&f->argmax, is_primary ? ops_argmax_scratch((uint32_t)lr) : 0},
   };
   if (!gpu_bufs_alloc(&f->bufs, f->ledger, persist, sizeof persist / sizeof *persist) ||
       (f->int4 && /* (--int4's alone: the default build's bytes as they were) */
        (!gpu_bufs_one(&f->bufs, f->ledger, &f->w4_x_q, w4a4_act_q_bytes((uint32_t)n, (uint32_t)w4_dcols)) ||
         !gpu_bufs_one(&f->bufs, f->ledger, &f->w4_x_sx, w4a4_act_sx_bytes((uint32_t)n, (uint32_t)w4_dcols)))) ||
-      !hy4_pinned(&f->bufs, &f->pin_ids, lr * 4))
+      (is_primary && !hy4_pinned(&f->bufs, &f->pin_ids, lr * 4)))
     return fail_alloc(f, err, "GPU memory refused (a step's persistent buffers)");
 
-  /* 2. Coherent mapped controls: tok, pos, overflow+fault (zero H2D/D2H SDMA copies per step) */
-  if (!gpu_bufs_mapped_ptr(&f->bufs, f->ledger, &f->pin_tok, &f->tok, n * 4) ||
+  /* 2. Coherent mapped controls: tok (primary), pos, overflow+fault (zero H2D/D2H SDMA copies per step) */
+  if ((is_primary && !gpu_bufs_mapped_ptr(&f->bufs, f->ledger, &f->pin_tok, &f->tok, n * 4)) ||
       !gpu_bufs_mapped_ptr(&f->bufs, f->ledger, &f->pin_pos, &f->pos, n * 4) ||
       !gpu_bufs_mapped_ptr(&f->bufs, f->ledger, &f->pin_flags, &f->overflow, 8))
     return fail_alloc(f, err, "mapped host memory refused (step controls)");
@@ -149,25 +156,26 @@ bool hy4_bufs_make(Hy4Forward *f, uint32_t kv_tokens, char *err)
   /* 3. Phase-aliased device scratch arena */
   const uint64_t one_eg = n * eg_cols;
   const GpuArenaSlice ph_engram[] = {
-      {(void **)&f->eg_raw, one_eg * f->eg_row_bytes},
-      {(void **)&f->eg_rows, one_eg * (uint64_t)g->engram_dim * F},
-      {(void **)&f->emb, n * eg_in * F},
-      {(void **)&f->ekv, n * (hc + 1) * D * F},
+      {(void **)&f->eg_raw, has_engram ? one_eg * f->eg_row_bytes : 0},
+      {(void **)&f->eg_rows, has_engram ? one_eg * (uint64_t)g->engram_dim * F : 0},
+      {(void **)&f->emb, has_engram ? n * eg_in * F : 0},
+      {(void **)&f->ekv, has_engram ? n * (hc + 1) * D * F : 0},
   };
   const uint64_t lr16 = ((lr < MM_MAX_TOKENS ? lr : MM_MAX_TOKENS) + MM_TILE - 1) / MM_TILE * MM_TILE;
   const GpuArenaSlice ph_head[] = {
-      {(void **)&f->hx, lr * hc * D * F},
-      {(void **)&f->x16_head, lr16 * D * 2},
+      {(void **)&f->hx, is_last ? lr * hc * D * F : 0},
+      {(void **)&f->x16_head, is_primary ? lr16 * D * 2 : 0},
   };
+  const bool has_dense = l_lo < g->n_dense && l_hi > l_lo;
   const uint64_t dense_w = max_u64(D, (uint64_t)g->n_ff);
-  const bool w4_dense_h = f->int4 && g->n_dense && ((uint64_t)g->n_ff % W4A4_GROUP) == 0;
+  const bool w4_dense_h = f->int4 && has_dense && ((uint64_t)g->n_ff % W4A4_GROUP) == 0;
   const GpuArenaSlice ph_dense[] = {
-      {(void **)&f->dense_ga, g->n_dense ? n * (uint64_t)g->n_ff * F : 0},
-      {(void **)&f->dense_up, g->n_dense ? n * (uint64_t)g->n_ff * F : 0},
-      {(void **)&f->dense_act, g->n_dense ? n * (uint64_t)g->n_ff * F : 0},
-      {(void **)&f->dense_out, g->n_dense ? n * D * F : 0},
-      {(void **)&f->x16_dense, g->n_dense ? x16_t * dense_w * 2 : 0},
-      {(void **)&f->jo_dense, g->n_dense ? (uint64_t)f->joint_most * F : 0},
+      {(void **)&f->dense_ga, has_dense ? n * (uint64_t)g->n_ff * F : 0},
+      {(void **)&f->dense_up, has_dense ? n * (uint64_t)g->n_ff * F : 0},
+      {(void **)&f->dense_act, has_dense ? n * (uint64_t)g->n_ff * F : 0},
+      {(void **)&f->dense_out, has_dense ? n * D * F : 0},
+      {(void **)&f->x16_dense, has_dense ? x16_t * dense_w * 2 : 0},
+      {(void **)&f->jo_dense, has_dense ? (uint64_t)f->joint_most * F : 0},
       {(void **)&f->w4_h_q, w4_dense_h ? w4a4_act_q_bytes((uint32_t)n, (uint32_t)g->n_ff) : 0},
       {(void **)&f->w4_h_sx, w4_dense_h ? w4a4_act_sx_bytes((uint32_t)n, (uint32_t)g->n_ff) : 0},
   };
@@ -243,7 +251,7 @@ bool hy4_bufs_make(Hy4Forward *f, uint32_t kv_tokens, char *err)
   const uint64_t sp_end = max_u64(sp_p1_end, sp_p2_end);
 
   /* MoE phase: moe_base + slot0(eg_y/eg_g) + slot1(eg_u) + slot2(eg_h/xg) + max(Read_tail, Decode_tail) */
-  const bool has_moe = g->n_dense < g->n_layers;
+  const bool has_moe = l_hi > g->n_dense && l_hi > l_lo;
   const uint64_t moe_w = max_u64(max_u64(D, sh), L);
   const uint64_t slot0_b = has_moe ? max_u64(nk * L, nk * ffe) * F : 0;
   const uint64_t slot1_b = has_moe ? nk * ffe * F : 0;
@@ -339,7 +347,7 @@ bool hy4_bufs_make(Hy4Forward *f, uint32_t kv_tokens, char *err)
   f->xg = f->eg_h;   /* disjoint lifetimes: xg dies at up before ops_swiglu writes eg_h */
 
   /* 4. Per-layer MLA attention cores borrowing attn_part_sw / attn_part_sp */
-  for (int l = 0; l < g->n_layers; l++)
+  for (int l = l_lo; l < l_hi; l++)
   {
     const AttnCoreDesc d = hy4_mla_desc(f, l);
     void *part = g->sliding[l] ? (void *)f->attn_part_sw : (void *)f->attn_part_sp;
@@ -351,12 +359,12 @@ bool hy4_bufs_make(Hy4Forward *f, uint32_t kv_tokens, char *err)
   /* 5. Shared paged KV + indexer-group pool for sparse layers */
   const uint32_t kvt = kv_tokens ? kv_tokens : f->max_ctx;
   const uint32_t pages = kv_pages_for(kvt, KV_PAGE_TOKENS);
-  if (!(f->kv_pool = kv_pool_create(pages, KV_PAGE_TOKENS, err)))
+  if (is_primary && !(f->kv_pool = kv_pool_create(pages, KV_PAGE_TOKENS, err)))
     return false;
   const uint64_t mla_row = hy4_mla_row_bytes((uint32_t)g->kv_lora, (uint32_t)g->rope_dim, f->kv8);
   const uint64_t cache_slab = (uint64_t)pages * KV_PAGE_TOKENS * mla_row;
   const uint64_t groups_slab = (uint64_t)pages * (KV_PAGE_TOKENS / (uint32_t)g->ix_pool) * (uint32_t)g->ix_dim * F;
-  for (int l = 0; l < g->n_layers; l++)
+  for (int l = l_lo; l < l_hi; l++)
     if (!g->sliding[l])
     {
       if (!hy4_alloc(&f->bufs, &f->cache_pool[l], cache_slab) ||
@@ -365,7 +373,7 @@ bool hy4_bufs_make(Hy4Forward *f, uint32_t kv_tokens, char *err)
       f->kv_bytes += cache_slab + groups_slab;
     }
 
-  if (!(f->slot = malloc(n * 4)))
+  if (is_primary && !(f->slot = malloc(n * 4)))
     return osmos_fail(err, "out of memory (kept slot table)");
   return true;
 }
@@ -374,7 +382,7 @@ bool hy4_bufs_make(Hy4Forward *f, uint32_t kv_tokens, char *err)
 bool hy4_stream_bufs_make(Hy4Forward *f, char *err)
 {
   const Hy4Geometry *g = &f->w->geo;
-  if (f->whole || g->n_dense >= g->n_layers)
+  if (f->whole || !f->n_moe_slots)
     return true;
   return moe_stage_host_alloc(&f->moe_sc, &f->bufs, f->ledger, f->max_tokens, (uint32_t)g->n_used,
                               (uint32_t)g->n_experts, f->moe_cap, err);

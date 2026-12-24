@@ -13,6 +13,7 @@
 //   HEAD_Q8=1  the head read as its Q8_0 copy (Hy4Options' head_q8)
 //   BUDGET=GiB the build's budget (Hy4Options' budget: the routed experts streamed past it); else every one resident
 //   LEDGER=1   use a discrete/unified OsmosLedger (enables VRAM Tier-0 + pinned RAM Tier-1 on discrete GPUs)
+//   DEVICES=0,1 multi-GPU pipeline layer split (comma-separated GPU device ids; implies LEDGER=1 unless LEDGER=0)
 //   PICKS=path optional [n_moe_layers * n_experts] uint64 pick counts to rank hot experts into VRAM/warm slots
 //   PICKS_OUT=path write this run's cumulative [n_moe_layers * n_experts] uint64 pick counts to path
 //   STATS=1    with DFLY: each draft reached (all before it accepted) - its acceptance by place and by probability
@@ -37,7 +38,9 @@
 extern "C" {
 #include "osmos/hy4/forward.h"
 #include "osmos/mem/ledger.h"
+#include "osmos/mem/tier.h"
 #include "osmos/model/gguf.h"
+#include "osmos/run/gpu.h"
 }
 
 #include "bench_common.h"
@@ -85,8 +88,24 @@ int main(int argc, char** argv) {
     CHECK(pf && std::fread(picks_in.data(), 8, n_picks, pf) == n_picks && std::fgetc(pf) == EOF);
     std::fclose(pf);
   }
-  OsmosLedger* ledger = getenv("LEDGER") ? ledger_create(FIT_RAM_FREE, err) : nullptr;
-  if (getenv("LEDGER")) {
+  int devs[OSMOS_MAX_GPUS] = {0};
+  uint32_t n_devs = 0;
+  bool is_auto = false;
+  if (const char* ds = getenv("DEVICES")) {
+    const int ng = gpu_device_count();
+    if (!mem_parse_devices(ds, ng, devs, &n_devs, &is_auto, err)) {
+      std::fprintf(stderr, "DEVICES=%s: %s\n", ds, err);
+      return 1;
+    }
+    if (is_auto) {
+      n_devs = (uint32_t) (ng < OSMOS_MAX_GPUS ? ng : OSMOS_MAX_GPUS);
+      for (uint32_t d = 0; d < n_devs; d++) devs[d] = (int) d;
+    }
+    if (n_devs >= 1u) CHECK(hipSetDevice(devs[0]) == hipSuccess);
+  }
+  const bool use_ledger = getenv("LEDGER") ? atoi(getenv("LEDGER")) != 0 : n_devs >= 2u;
+  OsmosLedger* ledger = use_ledger ? ledger_create(FIT_RAM_FREE, err) : nullptr;
+  if (use_ledger) {
     if (!ledger) std::fprintf(stderr, "%s\n", err);
     CHECK(ledger);
   }
@@ -101,14 +120,18 @@ int main(int argc, char** argv) {
   o.dfly = dfly;
   o.dfly_q8 = !getenv("DFLY_BF16");
   o.picks = picks_in.empty() ? nullptr : picks_in.data();
+  for (uint32_t d = 0; d < n_devs; d++) o.devices[d] = devs[d];
+  o.n_devices = n_devs;
   Hy4Forward* f = hy4_forward_create(w, fds.data(), &o, err);
   if (!f) std::fprintf(stderr, "%s\n", err);
   CHECK(f);
   Hy4Seq* s = hy4_seq_create(f, err);
   CHECK(s);
-  std::printf("hy4_run: loaded in %.1f s (whole=%d, resident=%.1f%%, %.2f GiB); prompt %u in steps of %u, decode %u\n",
+  char dev_note[256] = "";
+  hy4_forward_extra_mem(f, nullptr, nullptr, nullptr, dev_note, sizeof dev_note);
+  std::printf("hy4_run: loaded in %.1f s (whole=%d, resident=%.1f%%, %.2f GiB%s%s); prompt %u in steps of %u, decode %u\n",
               now() - t0, (int) hy4_forward_whole(f), 100.0f * hy4_forward_resident_frac(f),
-              (double) hy4_forward_bytes(f) / (1024.0 * 1024.0 * 1024.0), P, S, D);
+              (double) hy4_forward_bytes(f) / (1024.0 * 1024.0 * 1024.0), dev_note[0] ? ", " : "", dev_note, P, S, D);
   const double t1 = now();
   uint32_t n = 0;
   double nll = 0, kl = 0;
