@@ -78,6 +78,7 @@ Here are the main packs, roughly smallest to largest (all of them support `--ser
 | `nemochonk-nano-liberated-q1` | NemoChonk-Nano 95B (`IQ1_M` + Q4 KV) | 31 GB | 1M | 95B on a single 32 GB GPU |
 | `qwen4-35b-a3b-q4` | Qwen4-35B-A3B (Q4 + SSD Engram) | 65 GB | 1M | Fast multi-agent coding (`-gsq-iq3xxs`, `-fp8`, `osmos35b` also available) |
 | `nemochonk-nano --q8-dense` | NemoChonk-Nano 95B (Mistral 5) | 61.6 GB | 1M | Best all-resident 95B on Strix Halo / 2×5090 |
+| `hy4.1-flash` | Hy4.1-Flash 180B-A12B (`Q3_K` + DFly2.1) | 157 GB | 1M | 180B latent MoE on Strix Halo / 2×5090 |
 | `osmos-evo-1214-s --q5k-dense` | DeepSeek-V4.1-1214 768B | 336 GB | 1M | Flagship 768B streamed from NVMe (also `ud-iq1_m-1214`, `osmos-evo-1214`, `ud-q2_k_xl-1214`) |
 
 Run `python3 tools/install/osmos_install.py --list` for the full catalog (including `nemochonk-flash` 422B, `osmos-evo-inkling` 158 GB, `--dflash2`, `--recur`, and `--npu`). For a 100% lossless 502 GB DeepSeek-V4.1-1214 pack from upstream safetensors, see `tools/convert/ds4_lossless_gguf.py`.
@@ -136,7 +137,7 @@ Most of the speed comes from doing less work: reading less from memory, sharing 
 - **Pure C11, HIP, and CUDA:** Custom GPU kernels replace rocBLAS/hipBLASLt/cuBLAS on the hot path, and a strict memory ledger tracks every GPU allocation so the engine fails closed cleanly instead of OOMing.
 - **0-ULP bit-exactness:** Fixed accumulation orders and overflow guards keep outputs bit-identical across batch sizes (`1–16` streams), plain vs speculative drafting, and single- vs multi-GPU execution.
 - **Tiered NVMe/RAM/VRAM streaming:** Models larger than RAM (125–502 GB) keep their hottest MoE experts resident by activation frequency while cold experts and large Engram tables stream over `O_DIRECT` NVMe with priority preemption, speculative prefetch, and GPU lookahead, without cache state ever depending on SSD timing.
-- **Batched speculative drafting & 1M paged KV:** All active lanes draft together (DSpark, DFlash2, inline MTP, DFly2) and share one dynamically paged KV pool running each model family's native long-context attention (sparse MLA, hybrid SWA + global NoPE, Gated DeltaProduct + Lightning Indexer, DeltaNet/SSM, D-LSA).
+- **Batched speculative drafting & 1M paged KV:** All active lanes draft together (DSpark, DFlash2, inline MTP, DFly2 / DFly2.1) and share one dynamically paged KV pool running each model family's native long-context attention (sparse MLA, hybrid SWA + global NoPE, Gated DeltaProduct + Lightning Indexer, DeltaNet/SSM, D-LSA).
 - **Two-process serving & prefix slots:** `osmos-api` (OpenAI HTTP/SSE frontend) drives `osmos-serve` (GPU worker) with shortest-remaining-first chunked prefill and RAM/NVMe conversation prefix slots so concurrent coding agents skip re-reading shared prompts.
 
 For the full story, see [DESIGN.md](DESIGN.md).

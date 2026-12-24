@@ -1,5 +1,50 @@
 # Changelog
 
+## [0.38.0]: Day-1 Tencent Hy4.1-Flash & DFly2.1 Drafter, Hy4 `--picks`, Multi-GPU Pipeline Split & CUDA Prefill Engine
+
+Adds day-1 support for **Tencent `Hy4.1-flash`** (`180B-A12B` latent MoE + compressed sparse MLA + Engram, `AngelSlim/Hy4.1-flash-GGUF` `Q3_K` + official `tencent/Hy4.1-flash` **DFly2.1** parallel drafter), brings **`--picks`** hot-expert ranking and **`--devices`** multi-GPU pipeline layer splitting to the `hy4` family, and delivers a **5.8×–9.2× prefill speedup** on discrete CUDA GPUs via double-buffered async Tier-1 RAM → VRAM MoE DMA staging and a zero-spill CUDA `sm_120` `mla_mm_kernel` — all while maintaining strict **0-ULP determinism** (`1 GPU == 2 GPU`, `plain == DFly2.1`, `S=1 == S=4 == S=8`), **0 new register spills (`STACK:0`)**, and **0 leaked GPU bytes**.
+
+### Day-1 `Hy4.1-flash`, DFly2.1 Drafter & Pack (`src/hy4/`, `kernels/hy4.hip`, `include/osmos/gpu/hy4_ops.h`, `tools/install/packs.json`)
+
+- **Official `hy4.1-flash` pack (`tools/install/packs.json`, `tools/install/test_install.py`):**
+  - Added SHA-256-pinned `hy4.1-flash` pack (`157.1 GB` total: `155.4 GB` `Q3_K` incl. inline SSD-streamed Engram + `1.7 GB` DFly2.1, `~80.5 GiB` resident, `1M` context) tracking `AngelSlim/Hy4.1-flash-GGUF` (`Hy4.1-flash-Q3_K` 2 shards) and `tencent/Hy4.1-flash` (`model-00132-of-00132.safetensors` DFly2.1 drafter), bringing the active catalog to **21 packs** while keeping the retired `hy4-flash` and `osmos-evo-hy4` entries untouched in `deprecated`.
+- **DFly2.1 parallel drafter (`src/hy4/{hy4_draft_impl.h,hip_hy4_draft_make.c,hip_hy4_draft.c}`, `kernels/hy4.hip`, `include/osmos/gpu/hy4_ops.h`):**
+  - Auto-detects DFly2.1's `mtp_fusion.gate0/1/2` (`fuse012`), low-rank `logit_correction` (`down_proj`/`up_proj` + `slot_scale`), and `confidence_head` (`conf_with_lc`) while remaining backward-compatible with DFly2 checkpoints.
+  - Added three zero-spill HIP/CUDA kernels (`hy4_dfly_fuse012_add`, `hy4_dfly_lc_scale_conf`, `hy4_dfly_add_pick_fast`) and fail-closed loader guards refusing mixed DFly2/DFly2.1 or incomplete shapes by name (`tests/gpu/test_hy4_safety_gpu.hip`).
+- **Discrete-GPU `osmos-serve --parallel N` auto-sizing fix (`include/osmos/hy4/forward.h`, `src/hy4/{hy4_impl.h,hip_hy4_seq.c,hip_hy4_resident.c}`, `src/run/hip_engine_hy4.c`):**
+  - Wired `Hy4Options.lanes` + `hy4_seq_vram_bytes(f)` into `ExpertsSetup.vram_reserve` so multi-lane discrete-GPU servers reserve per-lane KV/ring VRAM before placing Tier-0 experts instead of OOMing on sequence creation.
+
+### Hy4 Hot-Expert Ranking (`--picks`) & Multi-GPU Pipeline Split (`--devices`) (`src/hy4/`, `src/run/hip_engine_hy4.c`, `tools/bench/hy4_run.hip`)
+
+- **Hot-expert ranking & pick counters (`src/hy4/{hip_hy4_resident.c,hip_hy4_moe.c,hip_hy4_make.c}`, `src/run/hip_engine_hy4.c`, `tools/bench/hy4_run.hip`):**
+  - Enabled `OSMOS_TAKES_PICKS` on `hy4`, wired `picks_d`/`picks_all` router counters through `hy4_forward_picks()`, and added `PICKS`/`PICKS_OUT` to `hy4_run`.
+  - Measured Zipfian routing on `Hy4.1-flash` (`512` experts × `16` active, 4-domain `osmos-picks.bin`): top **24%** experts (1× 5090 VRAM Tier-0) capture **63.81%** of picks (**2.66×** unranked, **+59.0%** plain decode `13.60 → 21.62 tok/s`), and top **65%** (2× 5090 VRAM Tier-0) capture **94.81%** of picks (**+111.6%** plain decode `20.76 → 43.92 tok/s`).
+- **Multi-GPU pipeline layer split (`src/hy4/hip_hy4_mgpu.c`, `src/hy4/{hy4_impl.h,hip_hy4_make.c,hip_hy4_bufs.c,hip_hy4_resident.c,hip_hy4_step.c,hip_hy4_seq.c,hip_hy4_state.c,hip_hy4_draft_make.c,hip_hy4_draft.c}`, `src/run/hip_engine_hy4.c`):**
+  - Enabled `OSMOS_TAKES_DEVICES` (`--devices 0,1` / `auto`, `DEVICES=` in `hy4_run`) with bandwidth-weighted `mem_gpu_layer_split` keeping all 5 DFly2/DFly2.1 target sparse layers (`{25, 29, 33, 37, 41}`) colocated on the last stage (zero cross-GPU KV hops during drafting).
+  - Shared host RAM ledger (`ledger_share_ram` + `experts_fit_now_split`), portable pinned Engram & `[max_tokens, hc, D]` bounce buffers, multi-GPU state save/load/marks (`state_part_dev`/`state_part_paged_dev`), multi-GPU `HY4_PROFILE` aggregation, and 1-GPU-identical `hy4_identity()` & `hy4_forward_dq_note()` (including `OSMOS_DQ_TYPE_Q5_KR` duplicate-output subtraction fix).
+
+### Hy4 Prefill Engine — Async RAM → VRAM MoE DMA Staging & CUDA `mla_mm_kernel` (`src/hy4/`, `kernels/{hy4.hip,attn_core_mla.h}`)
+
+- **Double-buffered async Tier-1 RAM → VRAM MoE DMA staging (`src/hy4/{hy4_impl.h,hip_hy4_bufs.c,hip_hy4_resident.c,hip_hy4_moe.c,hip_hy4_make.c}`, `kernels/hy4.hip`, `include/osmos/gpu/hy4_ops.h`):**
+  - On discrete GPUs (`ledger_is_discrete` only — unified APUs untouched), precomputes contiguous per-layer Tier-1 pinned RAM batches and streams them via a lazily created non-blocking `copy_st` into the already-allocated, idle `eg_u` (`192 MiB`) and `eg_h` (`192 MiB`) ping-pong slices of `f->scratch` (**0 extra VRAM**, **100% 0-ULP bit-exact**, `moe_stage_remap_kernel`: `REG:20 STACK:0`).
+  - Eliminates 4–8× PCIe UVA amplification in `mm_group` (`Q3_K`/`Q4_K`) and overlaps H2D DMA behind `router`/shared-in + Tier-0 VRAM experts + previous batch GEMMs.
+- **Zero-spill CUDA `sm_120` MLA prefill kernel (`kernels/attn_core_mla.h`):**
+  - Ported `mla_mm_kernel` to CUDA using `mma.sync.m16n8k16` + `ldmatrix.x4` + per-device `cudaFuncSetAttribute` dynamic shared memory, dispatching `G=2`/`G=1` on CUDA (`REG:223/222`, **`STACK:0`**, avoiding `G=4`'s 128-reg cap spill). Cuts `mla attn` by **6.0×** (`758 → 125 ms/step`), matching AMD's existing `read=true` FP16-in/F32-accum path while keeping decode/verify on F32 `mla_split_many_kernel`.
+
+### Benchmarks & Verification (NVIDIA Blackwell — 1× & 2× RTX 5090, CUDA 13.0, Clang 20)
+
+- **Decode (`Hy4.1-flash Q3_K`, held-out C99 `hy4_run P=62 D=256`, `HEAD_Q8=1`, 1 GPU == 2 GPU 0-ULP exact):**
+  - `1× 5090`: plain `13.60 →` **`21.62 tok/s`** with `--picks` (**+59%**); DFly2.1 `14.47 →` **`21.74 tok/s`**.
+  - `2× 5090`: plain `20.76 →` **`43.92 tok/s`** with `--picks` (**3.23×** over 1× unranked); DFly2.1 **`49.14 tok/s`** (**3.61×**).
+- **Live `osmos-api` (`2× 5090`, `ctx=65536`, `--parallel 8`, `--devices auto`, `--picks`, `58.36 GiB VRAM + 27.42 GiB pinned RAM`, `whole=yes`):**
+  - Plain: `code(256)` **`36.0 tok/s`**, `csv(256)` **`21.3 tok/s`**.
+  - **DFly2.1 (0-ULP == plain):** `code(256)` **`48.4–49.4 tok/s`**, `csv(256)` **`39.3 tok/s`** (`40.8 tok/s` with `--q5k-dense`), `math(low)` **`33.6–33.8 tok/s`** (`36.0` with `--q5k-dense`), **`S=4`** **`58.8 tok/s`**, **`S=8`** **`86.0–89.0 agg tok/s`** (**0-ULP `S=1 == S=4 == S=8`**).
+- **Prefill (`Hy4.1-flash Q3_K`, `--picks`, before → after Win A+B+C, `1 GPU == 2 GPU` & `plain == DFly2.1` 0-ULP exact):**
+  - `1× 5090` `hy4_run`: `P=2048, S=2048` **`1,389.0 tok/s`** (`1.47 s`, **~7.7×**); `P=3072, S=2048` `162.2 →` **`1,152.5 tok/s`** (`2.67 s`, **7.11×**).
+  - `2× 5090` `hy4_run`: `P=2048, S=2048` `284.2 →` **`1,650.7 tok/s`** (`1.24 s`, **5.81×**); `P=3072, S=2048` `251.3 →` **`1,451.9 tok/s`** (`2.12 s`, **5.78×**; DFly2.1 **`1,438.5 tok/s`** pp / **`38.56 tok/s`** dec at `4.38 acc/round`, `98%`).
+  - `2× 5090` live `osmos-api` (`8,182`-token cold C code prompt, `cached_tokens=0`): **`2,266–2,369 tok/s`** (`3.45–3.61 s`, **~9.2×** over baseline).
+- **Tests & Audit:** `cuobjdump -res-usage` (`STACK:0` on all new/modified kernels), `make tests`, `tools/install/test_install.py` (`122/122`), `make cuda-tests` (`38/38`, including `test_hy4_safety_gpu` with DFly2.1, `moe_stage_remap`, and `mla_mm_kernel` H=16/32/64 F32/Q8 paged 0-ULP + F32 parity), and `bin/cuda/test_mgpu_pipe_gpu` (2 GPUs, 0 leaked GPU bytes).
+
 ## [0.37.2]: NemoChonk Nano Fused Decode Grids, Contextual Draft Bands & Target-Head Screening
 
 Fast-follow release integrating [@aiordanescu](https://github.com/aiordanescu)'s PR [#172](https://github.com/mrsirg97-rgb/libosmos/pull/172) (inspired by [Crucible](https://github.com/jaedync/crucible-strix-halo), Apache-2.0 — concepts only, zero upstream code) alongside engine hardening fixes and follow-up Strix Halo (`gfx1151`) kernel optimizations across **`--q8-dense`**, **lossless `BF16`**, and **`IQ1_M`/`IQ2_XS`** NemoChonk Nano packs. Preserves strict **0-ULP bit-exactness** (`v0.37.2 == v0.37.1`, `plain == drafted`, `S=1..8`), **0 new register spills** (`TOTAL_SPILLS=121`), **0 compiler warnings**, **0 leaked GPU/pinned bytes**, and keeps discrete GPUs and CUDA unchanged.
