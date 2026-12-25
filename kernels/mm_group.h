@@ -147,14 +147,21 @@ __global__ osmos_launch_256_2 void group_gemm_kernel(const uint8_t* const* __res
   constexpr int RL = kSwiz ? SL : SP * SL + kPad, CPR = SL / quant::kChunk, CH = BM * CPR / 256;  // a thread's chunks a slab
   static_assert((BM * CPR) % 256 == 0, "a slab's chunks whole");
   __shared__ __attribute__((aligned(32))) _Float16 lds2[ONE_BUF ? 1 : 2][BM * RL];
-  const uint32_t m = blockIdx.y;
+#if defined(__CUDACC__)
+  // Schedule all token tiles of the same expert back-to-back so expert weights stay hot in L2 across nz > 1 (0-ULP).
+  const uint32_t lin_yz = blockIdx.z * gridDim.y + blockIdx.y;
+  const uint32_t m = gridDim.z > 1u ? lin_yz / gridDim.z : blockIdx.y;
+  const uint32_t bz = gridDim.z > 1u ? lin_yz % gridDim.z : 0u;
+#else
+  const uint32_t m = blockIdx.y, bz = blockIdx.z;
+#endif
   const int32_t cm = cnt[m];
   if (cm <= 0) return;
   const uint32_t n = (uint32_t) cm;
   const uint8_t* w = wt[m];
   const _Float16* x16 = x16a + (xoff ? xoff[m] : 0u);
   float* y = ya + yoff[m];
-  const uint32_t row0 = blockIdx.x * BM, c0 = blockIdx.z * BN;
+  const uint32_t row0 = blockIdx.x * BM, c0 = bz * BN;
   if (row0 >= rows || c0 >= n) return;  // the whole block: past the matrix's rows or its tokens
   const int wave = threadIdx.x / kWave, lane_r = threadIdx.x & 15;
   const int wr = wave / WC, wc = wave % WC;
@@ -746,11 +753,17 @@ __global__ __launch_bounds__(256) void group_gemm_swiglu_kernel(
   constexpr bool kRawSplit = kDbl && (NR > 1) && quant::RawRun<T, NR>::kSplit;
   static_assert((SL == 128 || SL == 64 || SL == 32) && (BM * SP * CPR) % (kThrPer * NR) == 0, "swizzled/padded slabs");
   __shared__ __attribute__((aligned(32))) _Float16 lds2[kDbl ? 2 : 1][2][BM * RL];
-  const uint32_t m = blockIdx.y;
+#if defined(__CUDACC__)
+  const uint32_t lin_yz = blockIdx.z * gridDim.y + blockIdx.y;
+  const uint32_t m = gridDim.z > 1u ? lin_yz / gridDim.z : blockIdx.y;
+  const uint32_t bz = gridDim.z > 1u ? lin_yz % gridDim.z : 0u;
+#else
+  const uint32_t m = blockIdx.y, bz = blockIdx.z;
+#endif
   const int32_t cm = cnt[m];
   if (cm <= 0) return;
   const uint32_t n = (uint32_t) cm;
-  const uint32_t row0 = blockIdx.x * BM, c0 = blockIdx.z * BN;
+  const uint32_t row0 = blockIdx.x * BM, c0 = bz * BN;
   if (row0 >= rows || c0 >= n) return;
   const uint8_t *wg = wgt[m], *wu = wut[m];
   const uint32_t slot0 = xoff[m] / cols, place0 = yoff[m] / rows;
@@ -1180,11 +1193,17 @@ __global__ osmos_launch_256_2 void group_gemm_crelu2_kernel(
   constexpr int RL = kSwiz ? SL : SP * SL + kPad, CPR = SL / quant::kChunk, CH = BM * CPR / 256;
   static_assert((BM * CPR) % 256 == 0, "a slab's chunks whole");
   __shared__ __attribute__((aligned(32))) _Float16 lds2[ONE_BUF ? 1 : 2][BM * RL];
-  const uint32_t m = blockIdx.y;
+#if defined(__CUDACC__)
+  const uint32_t lin_yz = blockIdx.z * gridDim.y + blockIdx.y;
+  const uint32_t m = gridDim.z > 1u ? lin_yz / gridDim.z : blockIdx.y;
+  const uint32_t bz = gridDim.z > 1u ? lin_yz % gridDim.z : 0u;
+#else
+  const uint32_t m = blockIdx.y, bz = blockIdx.z;
+#endif
   const int32_t cm = cnt[m];
   if (cm <= 0) return;
   const uint32_t n = (uint32_t) cm;
-  const uint32_t row0 = blockIdx.x * BM, c0 = blockIdx.z * BN;
+  const uint32_t row0 = blockIdx.x * BM, c0 = bz * BN;
   if (row0 >= rows || c0 >= n) return;
   const uint8_t* w = wut[m];
   const uint32_t slot0 = xoff[m] / cols, place0 = yoff[m] / rows;

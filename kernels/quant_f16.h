@@ -232,12 +232,67 @@ __device__ __attribute__((noinline)) inline h8 fp8_128_chunk_slow_raw(uint32_t d
   return h;
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+// Exact packed f16 fast path for normal FP16-representable F32 scales (covers 100% of BF16 scales in [2^-14, 65504]):
+// every finite E4M3 code converts exactly to f16 via cvt.rn.f16x2.e4m3x2, and d*e4m3 has <= 15 sig bits (exact in F32),
+// so a single mul.rn.f16x2 matches (_Float16)(d * e4m3_value(c)) bit-for-bit across all 16.7M pairs (0-ULP verified).
+__device__ inline bool fp8_128_fast_ok(uint32_t du) {
+  const uint32_t exp_d = (du >> 23) & 0xFFu;
+  return (du & 0x00001FFFu) == 0u && (exp_d - 113u) <= 29u;
+}
+__device__ inline h8 fp8_128_words_hw_h(uint32_t q0, uint32_t q1, uint32_t d2) {
+  u4 out;
+  uint32_t h0, h1, h2, h3;
+  asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h0) : "h"((uint16_t) q0));
+  asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h1) : "h"((uint16_t) (q0 >> 16)));
+  asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2) : "h"((uint16_t) q1));
+  asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h3) : "h"((uint16_t) (q1 >> 16)));
+  asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(out[0]) : "r"(h0), "r"(d2));
+  asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(out[1]) : "r"(h1), "r"(d2));
+  asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(out[2]) : "r"(h2), "r"(d2));
+  asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(out[3]) : "r"(h3), "r"(d2));
+  return __builtin_bit_cast(h8, out);
+}
+// General F32 scale path on sm_89+ (e.g. Qwen4-FP8): exact hardware E4M3 -> f16x2 -> F32 * d -> f16x2 (0-ULP).
+__device__ __attribute__((noinline)) inline h8 fp8_128_words_f32_hw_h(uint32_t du, uint32_t q0, uint32_t q1) {
+  const float d = __uint_as_float(du);
+  u4 out;
+#pragma unroll
+  for (int w = 0; w < 2; w++) {
+    const uint32_t q = w ? q1 : q0;
+#pragma unroll
+    for (int p = 0; p < 2; p++) {
+      uint32_t h2;
+      asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2) : "h"((uint16_t) (q >> (16 * p))));
+      float x0 = mul(d, __half2float(__ushort_as_half((unsigned short) (h2 & 0xFFFFu))));
+      float x1 = mul(d, __half2float(__ushort_as_half((unsigned short) (h2 >> 16))));
+      osmos_keep(x0);
+      osmos_keep(x1);
+      uint32_t pk;
+      asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(pk) : "f"(x1), "f"(x0));
+      out[2 * w + p] = pk;
+    }
+  }
+  return __builtin_bit_cast(h8, out);
+}
+#endif
+
 __device__ inline h8 fp8_128_chunk_h(const uint8_t* b, int k, uint32_t du, uint32_t exp_d, float d256) {
   const uint32_t q0 = *(const uint32_t*) (b + 4 + k * kChunk);
   const uint32_t q1 = *(const uint32_t*) (b + 8 + k * kChunk);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+  // cvt.rn.f16x2.e4m3x2 maps 0x7F/0xFF -> canonical f16 qNaN (0x7E00), matching rnd::e4m3_value + (_Float16)(d*NaN)
+  // bit-for-bit across all 256 E4M3 codes and both fast-f16 and general F32 scale paths (0-ULP verified).
+  (void) exp_d;
+  (void) d256;
+  if (__builtin_expect(fp8_128_fast_ok(du), 1))
+    return fp8_128_words_hw_h(q0, q1, osmos_f16_splat(__builtin_bit_cast(uint16_t, (_Float16) __uint_as_float(du))));
+  return fp8_128_words_f32_hw_h(du, q0, q1);
+#else
   const uint32_t nan = (((q0 & 0x7F7F7F7Fu) + 0x01010101u) | ((q1 & 0x7F7F7F7Fu) + 0x01010101u)) & 0x80808080u;
   if (nan || exp_d < 16u || exp_d > 238u) return fp8_128_chunk_slow_raw(du, q0, q1);
   return fp8_128_words_h(q0, q1, d256);
+#endif
 }
 
 // Preload two rows (r0 = lane/4, r1 = r0 + 8; c = (lane%4)*4, 4 chunks = 32 vals each) of a 128-col FP8_128 slab
@@ -254,6 +309,31 @@ __device__ __forceinline__ void fp8_128_slab_to_lds(const uint8_t* __restrict__ 
   uint32_t q0[8], q1[8];
 #pragma unroll
   for (int i = 0; i < 8; i++) q0[i] = qp0[i], q1[i] = qp1[i];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+  const bool ok0 = fp8_128_fast_ok(du0);
+  const bool ok1 = fp8_128_fast_ok(du1);
+  if (__builtin_expect(ok0 && ok1, 1)) {
+    const uint32_t d20 = osmos_f16_splat(__builtin_bit_cast(uint16_t, (_Float16) __uint_as_float(du0)));
+    const uint32_t d21 = osmos_f16_splat(__builtin_bit_cast(uint16_t, (_Float16) __uint_as_float(du1)));
+#pragma unroll
+    for (int u = 0; u < 4; u++) {
+      *(h8*) (lds + r0 * row_lds + (c + u) * kChunk) = fp8_128_words_hw_h(q0[2 * u], q0[2 * u + 1], d20);
+      *(h8*) (lds + r1 * row_lds + (c + u) * kChunk) = fp8_128_words_hw_h(q1[2 * u], q1[2 * u + 1], d21);
+    }
+  } else {
+    const uint32_t d20 = osmos_f16_splat(__builtin_bit_cast(uint16_t, (_Float16) __uint_as_float(du0)));
+    const uint32_t d21 = osmos_f16_splat(__builtin_bit_cast(uint16_t, (_Float16) __uint_as_float(du1)));
+#pragma unroll
+    for (int u = 0; u < 4; u++) {
+      *(h8*) (lds + r0 * row_lds + (c + u) * kChunk) =
+          ok0 ? fp8_128_words_hw_h(q0[2 * u], q0[2 * u + 1], d20)
+              : fp8_128_words_f32_hw_h(du0, q0[2 * u], q0[2 * u + 1]);
+      *(h8*) (lds + r1 * row_lds + (c + u) * kChunk) =
+          ok1 ? fp8_128_words_hw_h(q1[2 * u], q1[2 * u + 1], d21)
+              : fp8_128_words_f32_hw_h(du1, q1[2 * u], q1[2 * u + 1]);
+    }
+  }
+#else
   const uint32_t e0 = (du0 >> 23) & 0xFFu, e1 = (du1 >> 23) & 0xFFu;
   uint32_t nan0 = 0, nan1 = 0;
 #pragma unroll
@@ -279,6 +359,7 @@ __device__ __forceinline__ void fp8_128_slab_to_lds(const uint8_t* __restrict__ 
           bad1 ? fp8_128_chunk_h(b1, kk1 + u, du1, e1, f1) : fp8_128_words_h(q1[2 * u], q1[2 * u + 1], f1);
     }
   }
+#endif
 }
 
 template <> __device__ inline h8 decode_h<kFP8_128>(const uint8_t* b, int k) {
@@ -396,6 +477,18 @@ template <> __device__ inline h8 decode_h<kQ4_1>(const uint8_t* b, int k) {
 template <> __device__ inline h8 decode_h<kBF16>(const uint8_t* b, int k) {
   const uint4 w = *(const uint4*) (b + 16 * k);
   const uint32_t u[4] = {w.x, w.y, w.z, w.w};
+#if defined(__CUDACC__)
+  u4 out;
+#pragma unroll
+  for (int i = 0; i < 4; i++) {
+    const float f0 = __uint_as_float((u[i] & 0xFFFFu) << 16);
+    const float f1 = __uint_as_float(u[i] & 0xFFFF0000u);
+    uint32_t pk;
+    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(pk) : "f"(f1), "f"(f0));
+    out[i] = pk;
+  }
+  return __builtin_bit_cast(h8, out);
+#else
   h8 h;
 #pragma unroll
   for (int i = 0; i < 4; i++) {
@@ -407,6 +500,7 @@ template <> __device__ inline h8 decode_h<kBF16>(const uint8_t* b, int k) {
     h[2 * i + 1] = (_Float16) f1;
   }
   return h;
+#endif
 }
 template <> __device__ inline h8 decode_h<kBF16R>(const uint8_t* b, int k) { return decode_h<kBF16>(b, k); }
 
@@ -1104,11 +1198,24 @@ __device__ __attribute__((always_inline)) inline void decode_hn(const uint8_t* b
     uint32_t q[2 * N];
 #pragma unroll
     for (int i = 0; i < 2 * N; i++) q[i] = qp[i];
-    const uint32_t exp_d = (du >> 23) & 0xFFu;
-    const float d256 = __uint_as_float(du + (8u << 23));
     uint32_t nan = 0;
 #pragma unroll
     for (int i = 0; i < 2 * N; i++) nan |= ((q[i] & 0x7F7F7F7Fu) + 0x01010101u);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    if (__builtin_expect((nan & 0x80808080u) == 0u && fp8_128_fast_ok(du), 1)) {
+      const uint32_t d2 = osmos_f16_splat(__builtin_bit_cast(uint16_t, (_Float16) __uint_as_float(du)));
+#pragma unroll
+      for (int i = 0; i < N; i++) out[i] = fp8_128_words_hw_h(q[2 * i], q[2 * i + 1], d2);
+    } else if (__builtin_expect((nan & 0x80808080u) == 0u, 1)) {
+#pragma unroll
+      for (int i = 0; i < N; i++) out[i] = fp8_128_words_f32_hw_h(du, q[2 * i], q[2 * i + 1]);
+    } else {
+#pragma unroll
+      for (int i = 0; i < N; i++) out[i] = fp8_128_chunk_slow_raw(du, q[2 * i], q[2 * i + 1]);
+    }
+#else
+    const uint32_t exp_d = (du >> 23) & 0xFFu;
+    const float d256 = __uint_as_float(du + (8u << 23));
     if ((nan & 0x80808080u) || exp_d < 16u || exp_d > 238u) {
 #pragma unroll
       for (int i = 0; i < N; i++) out[i] = fp8_128_chunk_h(b, k + i, du, exp_d, d256);
@@ -1116,6 +1223,7 @@ __device__ __attribute__((always_inline)) inline void decode_hn(const uint8_t* b
 #pragma unroll
       for (int i = 0; i < N; i++) out[i] = fp8_128_words_h(q[2 * i], q[2 * i + 1], d256);
     }
+#endif
   } else if constexpr (T == kQ2_0 && N > 1) {  // a 64-value block's 4-entry f16 LUT built once for N chunks
     static_assert(N == 2 || N == 4, "a run within one block");
     uint32_t lut_lo, lut_hi;
@@ -1156,9 +1264,15 @@ __device__ __attribute__((always_inline)) inline void decode_hn(const uint8_t* b
     }
   } else if constexpr (T == kQ4_0 && N > 1) {  // a 32-value block's f16 scale and 16 nibble bytes loaded once (0-ULP)
     static_assert(N == 2 || N == 4, "a run within one block");
-    const uint32_t d2 = osmos_f16_splat((uint16_t) ld16(b));
+    uint16_t d_bits;
     uint32_t qw[4];
+#if defined(__CUDACC__)
+    ldg_q4_0_block(b, d_bits, qw);
+#else
+    d_bits = (uint16_t) ld16(b);
     __builtin_memcpy(qw, b + 2, sizeof qw);
+#endif
+    const uint32_t d2 = osmos_f16_splat(d_bits);
     if constexpr (N == 4) {
       out[0] = q4_0_pair_h(qw[0] & 0x0F0F0F0Fu, qw[1] & 0x0F0F0F0Fu, d2);
       out[1] = q4_0_pair_h(qw[2] & 0x0F0F0F0Fu, qw[3] & 0x0F0F0F0Fu, d2);
@@ -1448,22 +1562,39 @@ struct RawRun<kMXFP4, 4> {
 
 template <>
 struct RawRun<kFP8_128, 4> {
-  static constexpr bool kSplit = false;
+  static constexpr bool kSplit = osmos_cuda;
   static constexpr bool kSplitOneBuf = !osmos_cuda;
   uint32_t du;
   uint32_t q[8];
   __device__ __forceinline__ void load(const uint8_t* b, int k) {
+#if defined(__CUDACC__)
+    du = __ldg((const uint32_t*) b);
+    const uint32_t* qp = (const uint32_t*) (b + 4 + k * kChunk);
+#pragma unroll
+    for (int i = 0; i < 8; i++) q[i] = __ldg(qp + i);
+#else
     du = *(const uint32_t*) b;
     const uint32_t* qp = (const uint32_t*) (b + 4 + k * kChunk);
 #pragma unroll
     for (int i = 0; i < 8; i++) q[i] = qp[i];
+#endif
   }
   __device__ __forceinline__ void decode(h8* out) const {
-    const uint32_t exp_d = (du >> 23) & 0xFFu;
-    const float d256 = __uint_as_float(du + (8u << 23));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    if (__builtin_expect(fp8_128_fast_ok(du), 1)) {
+      const uint32_t d2 = osmos_f16_splat(__builtin_bit_cast(uint16_t, (_Float16) __uint_as_float(du)));
+#pragma unroll
+      for (int i = 0; i < 4; i++) out[i] = fp8_128_words_hw_h(q[2 * i], q[2 * i + 1], d2);
+    } else {
+#pragma unroll
+      for (int i = 0; i < 4; i++) out[i] = fp8_128_words_f32_hw_h(du, q[2 * i], q[2 * i + 1]);
+    }
+#else
     uint32_t nan = 0;
 #pragma unroll
     for (int i = 0; i < 8; i++) nan |= ((q[i] & 0x7F7F7F7Fu) + 0x01010101u);
+    const uint32_t exp_d = (du >> 23) & 0xFFu;
+    const float d256 = __uint_as_float(du + (8u << 23));
     if (__builtin_expect((nan & 0x80808080u) || exp_d < 16u || exp_d > 238u, 0)) {
 #pragma unroll
       for (int i = 0; i < 4; i++) out[i] = fp8_128_chunk_slow_raw(du, q[2 * i], q[2 * i + 1]);
@@ -1471,6 +1602,7 @@ struct RawRun<kFP8_128, 4> {
 #pragma unroll
       for (int i = 0; i < 4; i++) out[i] = fp8_128_words_h(q[2 * i], q[2 * i + 1], d256);
     }
+#endif
   }
 };
 
@@ -1495,6 +1627,29 @@ struct RawRun<kQ4_128, 4> {
       return;
     }
     const uint32_t d2 = osmos_f16_splat(__builtin_bit_cast(uint16_t, (_Float16) __uint_as_float(du)));
+    out[0] = q4_0_pair_h(qw[0] & 0x0F0F0F0Fu, qw[1] & 0x0F0F0F0Fu, d2);
+    out[1] = q4_0_pair_h(qw[2] & 0x0F0F0F0Fu, qw[3] & 0x0F0F0F0Fu, d2);
+    out[2] = q4_0_pair_h((qw[0] >> 4) & 0x0F0F0F0Fu, (qw[1] >> 4) & 0x0F0F0F0Fu, d2);
+    out[3] = q4_0_pair_h((qw[2] >> 4) & 0x0F0F0F0Fu, (qw[3] >> 4) & 0x0F0F0F0Fu, d2);
+  }
+};
+
+template <>
+struct RawRun<kQ4_0, 4> {
+  static constexpr bool kSplit = osmos_cuda;
+  static constexpr bool kSplitOneBuf = false;
+  uint16_t d_bits;
+  uint32_t qw[4];
+  __device__ __forceinline__ void load(const uint8_t* b, int) {
+#if defined(__CUDACC__)
+    ldg_q4_0_block(b, d_bits, qw);
+#else
+    d_bits = (uint16_t) ld16(b);
+    __builtin_memcpy(qw, b + 2, sizeof qw);
+#endif
+  }
+  __device__ __forceinline__ void decode(h8* out) const {
+    const uint32_t d2 = osmos_f16_splat(d_bits);
     out[0] = q4_0_pair_h(qw[0] & 0x0F0F0F0Fu, qw[1] & 0x0F0F0F0Fu, d2);
     out[1] = q4_0_pair_h(qw[2] & 0x0F0F0F0Fu, qw[3] & 0x0F0F0F0Fu, d2);
     out[2] = q4_0_pair_h((qw[0] >> 4) & 0x0F0F0F0Fu, (qw[1] >> 4) & 0x0F0F0F0Fu, d2);

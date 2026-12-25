@@ -71,6 +71,10 @@ bool mm_x16_heads(const float *x, uint32_t xs, uint32_t n, uint32_t heads, uint3
 bool mm_group(uint32_t type, const void *const *w, const int32_t *cnt, uint32_t n_mat, uint32_t max_cnt, uint32_t rows,
               uint32_t cols, const void *x16, const uint32_t *xoff, uint32_t xts, float *y, const uint32_t *yoff,
               uint32_t ys, void *stream);
+/* same bits as mm_group, for VRAM-resident/pre-staged experts (allows narrower BN for higher SM occupancy) */
+bool mm_group_vram(uint32_t type, const void *const *w, const int32_t *cnt, uint32_t n_mat, uint32_t max_cnt,
+                   uint32_t rows, uint32_t cols, const void *x16, const uint32_t *xoff, uint32_t xts, float *y,
+                   const uint32_t *yoff, uint32_t ys, void *stream);
 bool mm_group_pair(uint32_t type, const void *const *w0, const void *const *w1, const int32_t *cnt, uint32_t n_mat,
                    uint32_t max_cnt, uint32_t rows, uint32_t cols, const void *x16, const uint32_t *xoff, uint32_t xts,
                    float *y0, float *y1, const uint32_t *yoff, uint32_t ys, void *stream);
@@ -79,6 +83,11 @@ bool mm_group_swiglu(uint32_t type, const void *const *wg, const void *const *wu
                      uint32_t max_cnt, uint32_t rows, uint32_t cols, const void *x16, const uint32_t *xoff,
                      const int32_t *gidx, const float *scale, const uint32_t *yoff, float lim, void *xe16,
                      int32_t *overflow, void *stream);
+/* same bits as mm_group_swiglu, for VRAM-resident/pre-staged experts (allows narrower BN for higher SM occupancy) */
+bool mm_group_swiglu_vram(uint32_t type, const void *const *wg, const void *const *wu, const int32_t *cnt,
+                          uint32_t n_mat, uint32_t max_cnt, uint32_t rows, uint32_t cols, const void *x16,
+                          const uint32_t *xoff, const int32_t *gidx, const float *scale, const uint32_t *yoff,
+                          float lim, void *xe16, int32_t *overflow, void *stream);
 /* Inkling-2 fused gate + up + softcap SwiGLU (per-row sg/su scales, gcap/ucap) from compact x16 directly into xe16 */
 bool mm_group_swiglu_ink2_ok(uint32_t type, uint32_t rows, uint32_t cols);
 bool mm_group_swiglu_ink2(uint32_t type, const void *const *wg, const void *const *wu, const int32_t *cnt,
@@ -122,6 +131,22 @@ static inline bool mm_group_tile_runs(uint32_t type, const void *const *ptr, con
     }
   return ok;
 }
+/* same bits as mm_group_tile_runs, for VRAM-resident/pre-staged experts */
+static inline bool mm_group_tile_runs_vram(uint32_t type, const void *const *ptr, const int32_t *cnt,
+                                           const uint32_t *first, const uint32_t *count, uint32_t n_runs,
+                                           uint32_t limit, uint32_t rows, uint32_t cols, const void *x16,
+                                           const uint32_t *xo, float *y, const uint32_t *yo, void *stream)
+{
+  bool ok = true;
+  for (uint32_t r = 0; ok && r < n_runs; r++)
+    if (count[r] && (r == 0 || limit > (uint32_t)MM_TILE << (r - 1)))
+    {
+      const uint32_t at = first[r];
+      ok = mm_group_vram(type, ptr + at, cnt + at, count[r], (uint32_t)MM_TILE << r, rows, cols, x16,
+                         xo ? xo + at : NULL, cols, y, yo + at, rows, stream);
+    }
+  return ok;
+}
 /* pair of same-type roles (gate and up) over fixed tile runs: uses mm_group_pair for CT=1 runs when eligible */
 static inline bool mm_group_tile_runs_pair(uint32_t type, const void *const *p0, const void *const *p1,
                                            const int32_t *cnt, const uint32_t *first, const uint32_t *count,
@@ -155,6 +180,24 @@ static inline bool mm_group_tile_runs_swiglu(uint32_t type, const void *const *p
       const uint32_t at = first[r];
       ok = mm_group_swiglu(type, pg + at, pu + at, cnt + at, count[r], (uint32_t)MM_TILE << r, rows, cols, x16,
                            xo + at, gidx, scale, yo + at, lim, xe16, overflow, stream);
+    }
+  return ok;
+}
+/* same bits as mm_group_tile_runs_swiglu, for VRAM-resident/pre-staged experts */
+static inline bool mm_group_tile_runs_swiglu_vram(uint32_t type, const void *const *pg, const void *const *pu,
+                                                  const int32_t *cnt, const uint32_t *first, const uint32_t *count,
+                                                  uint32_t n_runs, uint32_t limit, uint32_t rows, uint32_t cols,
+                                                  const void *x16, const uint32_t *xo, const int32_t *gidx,
+                                                  const float *scale, const uint32_t *yo, float lim, void *xe16,
+                                                  int32_t *overflow, void *stream)
+{
+  bool ok = true;
+  for (uint32_t r = 0; ok && r < n_runs; r++)
+    if (count[r] && (r == 0 || limit > (uint32_t)MM_TILE << (r - 1)))
+    {
+      const uint32_t at = first[r];
+      ok = mm_group_swiglu_vram(type, pg + at, pu + at, cnt + at, count[r], (uint32_t)MM_TILE << r, rows, cols, x16,
+                                xo + at, gidx, scale, yo + at, lim, xe16, overflow, stream);
     }
   return ok;
 }
