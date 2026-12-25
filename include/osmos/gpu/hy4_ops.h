@@ -75,6 +75,9 @@ bool hy4_rms_hc_post(float *h, const float *x, const float *add, const float *no
 bool hy4_rms_hc_post_dot(float *h, const float *x, const float *add, const float *norm_w, float eps, const float *post,
                          uint32_t hc, uint32_t dim, uint32_t n_tok, const float *next_fn, uint32_t next_rows,
                          float *next_scratch, void *stream);
+bool hy4_rms_hc_post_dot_r(float *h, const float *x, const float *add, const float *norm_w, float eps,
+                           const float *post, uint32_t hc, uint32_t dim, uint32_t n_tok, const float *next_fn,
+                           uint32_t next_rows, float *next_scratch, float *rms_tmp, void *stream);
 bool hy4_head_meta(int32_t *cnt, uint32_t *xo, uint32_t heads, int32_t n, uint32_t stride, void *stream);
 bool hy4_scatter_f32(float *dst, const float *src, const int32_t *where, uint32_t n, void *stream);
 typedef struct Hy4StageRuns

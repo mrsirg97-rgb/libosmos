@@ -311,6 +311,80 @@ __global__ __launch_bounds__(kThreads) void rms_hc_post_dot_kernel(
   }
 }
 
+#if defined(__CUDACC__)
+// Step 1 of large-N fused post+dot on CUDA: compute per-token RMS reciprocal once (16 KB for N=4096, STACK:0).
+__global__ __launch_bounds__(kThreads) void rms_inv_kernel(const float* __restrict__ x, const float* __restrict__ add,
+                                                           float eps, uint32_t dim, float* __restrict__ out_r) {
+  __shared__ float lds[kThreads];
+  const uint32_t t = blockIdx.x;
+  const float* xr = x + (uint64_t) t * dim;
+  const float* ar = add ? add + (uint64_t) t * dim : nullptr;
+  float ss = 0.0f;
+  for (uint32_t i = threadIdx.x; i < dim; i += kThreads) {
+    const float v = ar ? xr[i] + ar[i] : xr[i];
+    ss += v * v;
+  }
+  const float r = 1.0f / sqrtf(block_sum<kThreads>(ss, lds) / (float) dim + eps);
+  if (threadIdx.x == 0u) out_r[t] = r;
+}
+
+// Step 2 of large-N fused post+dot on CUDA: updates each 1/32 slice of h in-place and accumulates exact kHcParts=32
+// dot+sq partials without re-reading h from DRAM (eliminates 192 MB round-trip at N=4096, 0-ULP bit-exact).
+template <uint32_t rows>
+__global__ __launch_bounds__(kThreads, 2) void rms_hc_post_dot_pre_r_kernel(
+    float* __restrict__ h, const float* __restrict__ x, const float* __restrict__ add, const float* __restrict__ norm_w,
+    const float* __restrict__ rms_r, const float* __restrict__ post, uint32_t dim, uint32_t n_tok,
+    const float* __restrict__ fn, float* __restrict__ partial) {
+  extern __shared__ float fs[];
+  __shared__ float rlds[rows + 1][kThreads];
+  constexpr uint32_t hc = HY4_HC_MAX;
+  const uint32_t len = hc * dim, seg = len / kHcParts, p = blockIdx.x, i0 = p * seg;
+  const uint32_t k = p / (kHcParts / hc), d0 = (p % (kHcParts / hc)) * seg;
+  for (uint32_t q = threadIdx.x; q < rows * seg; q += kThreads) fs[q] = fn[(uint64_t) (q / seg) * len + i0 + q % seg];
+  __syncthreads();
+  const uint32_t wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  for (uint32_t t0 = blockIdx.y * kHcTok; t0 < n_tok; t0 += gridDim.y * kHcTok) {
+    for (uint32_t t = t0; t < t0 + kHcTok && t < n_tok; t++) {
+      const float rms_rv = rms_r[t];
+      const float pk = post[(uint64_t) t * hc + k];
+      const float* xr = x + (uint64_t) t * dim + d0;
+      const float* ar = add ? add + (uint64_t) t * dim + d0 : nullptr;
+      float* ht = h + (uint64_t) t * len + i0;
+      float dot[rows] = {}, sq = 0.0f;
+      for (uint32_t i = threadIdx.x; i < seg; i += kThreads) {
+        const float v = ar ? xr[i] + ar[i] : xr[i];
+        const float o = (v * rms_rv) * norm_w[d0 + i];
+        const float hv = pk * o + ht[i];
+        ht[i] = hv;
+        sq = fmaf(hv, hv, sq);
+#pragma unroll
+        for (uint32_t r = 0; r < rows; r++) dot[r] = fmaf(fs[r * seg + i], hv, dot[r]);
+      }
+#pragma unroll
+      for (uint32_t r = 0; r < rows; r++) rlds[r][threadIdx.x] = dot[r];
+      rlds[rows][threadIdx.x] = sq;
+      __syncthreads();
+      float* out = partial + (uint64_t) t * (rows + 1) * kHcParts;
+      for (uint32_t r = wave; r <= rows; r += kThreads / 32) {
+        const float* row = rlds[r];
+        const float a0 = row[lane] + row[lane + 128];
+        const float a1 = row[lane + 32] + row[lane + 160];
+        const float a2 = row[lane + 64] + row[lane + 192];
+        const float a3 = row[lane + 96] + row[lane + 224];
+        float v = (a0 + a2) + (a1 + a3);
+        v += __shfl_down(v, 16, 32);
+        v += __shfl_down(v, 8, 32);
+        v += __shfl_down(v, 4, 32);
+        v += __shfl_down(v, 2, 32);
+        v += __shfl_down(v, 1, 32);
+        if (lane == 0) out[r * kHcParts + p] = v;
+      }
+      __syncthreads();
+    }
+  }
+}
+#endif
+
 __global__ __launch_bounds__(256) void head_meta_kernel(int32_t* cnt, uint32_t* xo, uint32_t heads, int32_t n,
                                                         uint32_t stride) {
   const uint32_t h = threadIdx.x;
@@ -1688,9 +1762,10 @@ extern "C" bool hy4_rms_hc_post(float* h, const float* x, const float* add, cons
   return ok();
 }
 
-extern "C" bool hy4_rms_hc_post_dot(float* h, const float* x, const float* add, const float* norm_w, float eps,
-                                    const float* post, uint32_t hc, uint32_t dim, uint32_t n_tok, const float* next_fn,
-                                    uint32_t next_rows, float* next_scratch, void* stream) {
+extern "C" bool hy4_rms_hc_post_dot_r(float* h, const float* x, const float* add, const float* norm_w, float eps,
+                                      const float* post, uint32_t hc, uint32_t dim, uint32_t n_tok,
+                                      const float* next_fn, uint32_t next_rows, float* next_scratch, float* rms_tmp,
+                                      void* stream) {
   if (!h || !x || !norm_w || !post || !next_fn || !next_scratch || hc != HY4_HC_MAX || !dim || !n_tok ||
       n_tok > (uint32_t) INT32_MAX || !launches::eps_ok(eps))
     return false;
@@ -1715,6 +1790,21 @@ extern "C" bool hy4_rms_hc_post_dot(float* h, const float* x, const float* add, 
     return ok();
   }
   const uint32_t gy = launches::grid_y((uint32_t) (((uint64_t) n_tok + kHcTok - 1) / kHcTok));
+#if defined(__CUDACC__)
+  if (rms_tmp) {
+    rms_inv_kernel<<<n_tok, kThreads, 0, s>>>(x, add, eps, dim, rms_tmp);
+    if (!ok()) return false;
+    if (next_rows == 2 * hc)
+      rms_hc_post_dot_pre_r_kernel<2 * HY4_HC_MAX><<<dim3(kHcParts, gy), kThreads, 2 * HY4_HC_MAX * seg * 4, s>>>(
+          h, x, add, norm_w, rms_tmp, post, dim, n_tok, next_fn, next_scratch);
+    else
+      rms_hc_post_dot_pre_r_kernel<HY4_HC_MAX><<<dim3(kHcParts, gy), kThreads, HY4_HC_MAX * seg * 4, s>>>(
+          h, x, add, norm_w, rms_tmp, post, dim, n_tok, next_fn, next_scratch);
+    return ok();
+  }
+#else
+  (void) rms_tmp;
+#endif
   rms_hc_post_kernel<<<n_tok, kThreads, 0, s>>>(h, x, add, norm_w, eps, post, hc, dim);
   if (!ok()) return false;
   if (next_rows == 2 * hc)
@@ -1724,6 +1814,13 @@ extern "C" bool hy4_rms_hc_post_dot(float* h, const float* x, const float* add, 
     hc_dot_kernel<HY4_HC_MAX><<<dim3(kHcParts, gy), kThreads, HY4_HC_MAX * seg * 4, s>>>(h, next_fn, len, n_tok,
                                                                                          next_scratch);
   return ok();
+}
+
+extern "C" bool hy4_rms_hc_post_dot(float* h, const float* x, const float* add, const float* norm_w, float eps,
+                                    const float* post, uint32_t hc, uint32_t dim, uint32_t n_tok, const float* next_fn,
+                                    uint32_t next_rows, float* next_scratch, void* stream) {
+  return hy4_rms_hc_post_dot_r(h, x, add, norm_w, eps, post, hc, dim, n_tok, next_fn, next_rows, next_scratch, nullptr,
+                               stream);
 }
 
 extern "C" bool hy4_head_meta(int32_t* cnt, uint32_t* xo, uint32_t heads, int32_t n, uint32_t stride, void* stream) {

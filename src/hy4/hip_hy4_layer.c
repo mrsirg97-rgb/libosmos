@@ -217,8 +217,8 @@ static bool attention_slice(Hy4Forward *f, const Hy4Run *run, uint32_t runs, con
                                  f->x16, n, f->st)
                  : hy4_mat(f, L->out, D, H * vd, ao_buf, n, out_buf, read)) &&
          osmos_adapter_gpu_apply(&f->ad, OSMOS_SITE_ATTN, l, out_buf, n, D, f->st) &&
-         hy4_rms_hc_post_dot(h_out, out_buf, NULL, hy4_fv(f, L->post_attn_norm), g->rms_eps, post_in, (uint32_t)g->hc,
-                             D, n, f->fn_ffn[l], 2 * (uint32_t)g->hc, hcs_out, f->st) &&
+         hy4_rms_hc_post_dot_r(h_out, out_buf, NULL, hy4_fv(f, L->post_attn_norm), g->rms_eps, post_in, (uint32_t)g->hc,
+                               D, n, f->fn_ffn[l], 2 * (uint32_t)g->hc, hcs_out, f->hc_r, f->st) &&
          hy4_part_done(f, 14, &t);
 }
 
@@ -286,8 +286,8 @@ static bool dense(Hy4Forward *f, uint32_t n, int l, bool read, bool on_xn, const
            w4a4_mat(hy4_dev(f, L->ffn_down), D, ff, &h_act, n, f->dense_out, D, f->st) &&
            (!(f->ad.sites & OSMOS_ADAPTER_FFN) ||
             osmos_adapter_gpu_apply(&f->ad, OSMOS_SITE_FFN, l, f->dense_out, n, D, f->st)) &&
-           (next_fn ? hy4_rms_hc_post_dot(f->h, f->dense_out, NULL, hy4_fv(f, L->post_ffn_norm), g->rms_eps, f->post,
-                                          (uint32_t)g->hc, D, n, next_fn, next_rows, f->hcs, f->st)
+           (next_fn ? hy4_rms_hc_post_dot_r(f->h, f->dense_out, NULL, hy4_fv(f, L->post_ffn_norm), g->rms_eps, f->post,
+                                            (uint32_t)g->hc, D, n, next_fn, next_rows, f->hcs, f->hc_r, f->st)
                     : hy4_rms_hc_post(f->h, f->dense_out, NULL, hy4_fv(f, L->post_ffn_norm), g->rms_eps, f->post,
                                       (uint32_t)g->hc, D, n, f->st));
   }
@@ -312,8 +312,8 @@ static bool dense(Hy4Forward *f, uint32_t n, int l, bool read, bool on_xn, const
                              : hy4_mat(f, L->ffn_down, D, ff, f->dense_act, n, f->dense_out, read)))) &&
          (!(f->ad.sites & OSMOS_ADAPTER_FFN) ||
           osmos_adapter_gpu_apply(&f->ad, OSMOS_SITE_FFN, l, f->dense_out, n, D, f->st)) &&
-         (next_fn ? hy4_rms_hc_post_dot(f->h, f->dense_out, NULL, hy4_fv(f, L->post_ffn_norm), g->rms_eps, f->post,
-                                        (uint32_t)g->hc, D, n, next_fn, next_rows, f->hcs, f->st)
+         (next_fn ? hy4_rms_hc_post_dot_r(f->h, f->dense_out, NULL, hy4_fv(f, L->post_ffn_norm), g->rms_eps, f->post,
+                                          (uint32_t)g->hc, D, n, next_fn, next_rows, f->hcs, f->hc_r, f->st)
                   : hy4_rms_hc_post(f->h, f->dense_out, NULL, hy4_fv(f, L->post_ffn_norm), g->rms_eps, f->post,
                                     (uint32_t)g->hc, D, n, f->st));
 }

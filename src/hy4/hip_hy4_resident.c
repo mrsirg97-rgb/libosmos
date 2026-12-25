@@ -137,12 +137,19 @@ static void destroy_stage_sync(Hy4Forward *f)
    splits an expert's 3 parts. */
 static void build_ram_batches(Hy4Forward *f, uint32_t ML, uint32_t E)
 {
-  if (!ledger_is_discrete(f->ledger) || !f->whole || f->w4a4_experts || !f->ex.slots || !f->h_tab ||
-      !f->moe_stage_vram[0] || !f->moe_stage_vram[1] || !f->moe_stage_vram_cap || !ML || !E)
+  if (!ledger_is_discrete(f->ledger) || !f->whole || f->w4a4_experts || !ML || !E)
     return;
-  const uint64_t rlo = (uint64_t)(uintptr_t)host_slots_base(f->ex.slots);
-  const uint64_t rlen = host_slots_bytes(f->ex.slots);
-  if (!rlo || !rlen || rlo > UINT64_MAX - rlen)
+  const uint64_t rlo = f->ex.slots ? (uint64_t)(uintptr_t)host_slots_base(f->ex.slots) : 0;
+  const uint64_t rlen = f->ex.slots ? host_slots_bytes(f->ex.slots) : 0;
+  if (!rlo || !rlen)
+  {
+    /* All experts fit in Tier-0 VRAM on this discrete GPU (zero Tier-1 host RAM spill). */
+    for (uint32_t ml = 0; ml < ML; ml++)
+      f->ram_vram_cnt[ml] = E;
+    return;
+  }
+  if (!f->h_tab || !f->moe_stage_vram[0] || !f->moe_stage_vram[1] || !f->moe_stage_vram_cap ||
+      rlo > UINT64_MAX - rlen)
     return;
   const uint64_t rhi = rlo + rlen;
   const uint64_t cap = f->moe_stage_vram_cap;
@@ -206,7 +213,11 @@ static void build_ram_batches(Hy4Forward *f, uint32_t ML, uint32_t E)
       spans[ns++] = (Hy4RamBatch){lo, hi, 1u};
     }
     if (!ok_layer || !ns)
+    {
+      if (ok_layer && !ns && nv == E)
+        f->ram_vram_cnt[ml] = nv;
       continue;
+    }
     qsort(spans, ns, sizeof *spans, ram_span_cmp);
     uint32_t nb = 0;
     uint64_t cur_lo = spans[0].lo, cur_hi = spans[0].hi;
@@ -299,8 +310,9 @@ static void build_ram_batches(Hy4Forward *f, uint32_t ML, uint32_t E)
     ledger_clear_why(f->ledger);
     (void)hipGetLastError();
     free(all_b);
-    memset(f->ram_batch_cnt, 0, sizeof f->ram_batch_cnt);
-    memset(f->ram_vram_cnt, 0, sizeof f->ram_vram_cnt);
+    for (uint32_t ml = 0; ml < ML; ml++)
+      if (f->ram_batch_cnt[ml] > 0u)
+        f->ram_batch_cnt[ml] = 0u, f->ram_vram_cnt[ml] = 0u;
     return;
   }
   f->ram_batches = all_b;

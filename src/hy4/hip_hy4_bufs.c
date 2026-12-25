@@ -137,6 +137,7 @@ bool hy4_bufs_make(Hy4Forward *f, uint32_t kv_tokens, char *err)
       {&f->xn, xn_rows * D * F},
       {&f->post, n * hc * F},
       {&f->hcs, hy4_hc_scratch((uint32_t)n) * F},
+      {&f->hc_r, n * F},
       {&f->logits, is_primary ? lr * (uint64_t)g->n_vocab * F : 0},
       {&f->ids, is_primary ? lr * 4 : 0},
       {&f->argmax, is_primary ? ops_argmax_scratch((uint32_t)lr) : 0},

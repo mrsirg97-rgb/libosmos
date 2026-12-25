@@ -286,12 +286,14 @@ static bool routed(Hy4Forward *f, int l, uint32_t n, bool read, bool pre_staged,
           if (!hy4_moe_stage_remap(et.ptr[0], et.ptr[1], et.ptr[2], et.cnt, et.xg, et.yg, et.xd, et.yd, &sr, 0, 0, NULL,
                                    true, f->ram_lo, f->ram_hi, f->stage_ptr_d[0], f->stage_ptr_d[1], f->stage_ptr_d[2],
                                    f->stage_cnt_d, f->stage_xg_d, f->stage_yg_d, f->stage_xd_d, f->stage_yd_d, f->st) ||
-              !mm_group_tile_runs_swiglu(L->exp_gate->type, f->stage_ptr_d[0], f->stage_ptr_d[1], f->stage_cnt_d,
-                                         sr.first, sr.cap, Q4X_TILE_RUNS, n, ffe, lat, f->x16, f->stage_xg_d, et.gidx,
-                                         f->wsel, f->stage_yg_d, g->clamp[l], f->xe16, f->overflow, f->st) ||
+              !mm_group_tile_runs_swiglu_vram(L->exp_gate->type, f->stage_ptr_d[0], f->stage_ptr_d[1], f->stage_cnt_d,
+                                              sr.first, sr.cap, Q4X_TILE_RUNS, n, ffe, lat, f->x16, f->stage_xg_d,
+                                              et.gidx, f->wsel, f->stage_yg_d, g->clamp[l], f->xe16, f->overflow,
+                                              f->st) ||
               !hy4_part_done(f, 18, &t) ||
-              !mm_group_tile_runs(L->exp_down->type, f->stage_ptr_d[2], f->stage_cnt_d, sr.first, sr.cap,
-                                  Q4X_TILE_RUNS, n, lat, ffe, f->xe16, f->stage_xd_d, f->eg_y, f->stage_yd_d, f->st) ||
+              !mm_group_tile_runs_vram(L->exp_down->type, f->stage_ptr_d[2], f->stage_cnt_d, sr.first, sr.cap,
+                                       Q4X_TILE_RUNS, n, lat, ffe, f->xe16, f->stage_xd_d, f->eg_y, f->stage_yd_d,
+                                       f->st) ||
               !hy4_part_done(f, 20, &t))
             return false;
         }
@@ -315,12 +317,14 @@ static bool routed(Hy4Forward *f, int l, uint32_t n, bool read, bool pre_staged,
                                    f->stage_ptr_d[1], f->stage_ptr_d[2], f->stage_cnt_d, f->stage_xg_d, f->stage_yg_d,
                                    f->stage_xd_d, f->stage_yd_d, f->st) ||
               !hy4_part_done(f, 19, &t) ||
-              !mm_group_tile_runs_swiglu(L->exp_gate->type, f->stage_ptr_d[0], f->stage_ptr_d[1], f->stage_cnt_d,
-                                         sr.first, sr.cap, Q4X_TILE_RUNS, n, ffe, lat, f->x16, f->stage_xg_d, et.gidx,
-                                         f->wsel, f->stage_yg_d, g->clamp[l], f->xe16, f->overflow, f->st) ||
+              !mm_group_tile_runs_swiglu_vram(L->exp_gate->type, f->stage_ptr_d[0], f->stage_ptr_d[1], f->stage_cnt_d,
+                                              sr.first, sr.cap, Q4X_TILE_RUNS, n, ffe, lat, f->x16, f->stage_xg_d,
+                                              et.gidx, f->wsel, f->stage_yg_d, g->clamp[l], f->xe16, f->overflow,
+                                              f->st) ||
               !hy4_part_done(f, 18, &t) ||
-              !mm_group_tile_runs(L->exp_down->type, f->stage_ptr_d[2], f->stage_cnt_d, sr.first, sr.cap,
-                                  Q4X_TILE_RUNS, n, lat, ffe, f->xe16, f->stage_xd_d, f->eg_y, f->stage_yd_d, f->st) ||
+              !mm_group_tile_runs_vram(L->exp_down->type, f->stage_ptr_d[2], f->stage_cnt_d, sr.first, sr.cap,
+                                       Q4X_TILE_RUNS, n, lat, ffe, f->xe16, f->stage_xd_d, f->eg_y, f->stage_yd_d,
+                                       f->st) ||
               !hy4_part_done(f, 20, &t))
             return false;
           if (bi + 2u < nb)
@@ -363,15 +367,23 @@ static bool routed(Hy4Forward *f, int l, uint32_t n, bool read, bool pre_staged,
         }
         return true;
       }
+      const bool vram_exp = f->ram_batch_cnt[ml] == 0u && f->ram_vram_cnt[ml] == E;
       return q4x_expert_tiles(f->idx, nk, K, E, lat, ffe, &et, f->st) &&
              hy4_scatter_f32(f->wsel, f->wtok, f->sidx, nk, f->st) && hy4_part_done(f, 17, &t) &&
              mm_x16_whole(rin, lat, n, lat, f->x16, f->overflow, f->st) &&
-             mm_group_tile_runs_swiglu(L->exp_gate->type, et.ptr[0], et.ptr[1], et.cnt, bd.first, bd.count,
-                                       Q4X_TILE_RUNS, n, ffe, lat, f->x16, et.xg, et.gidx, f->wsel, et.yg,
-                                       g->clamp[l], f->xe16, f->overflow, f->st) &&
+             (vram_exp
+                  ? mm_group_tile_runs_swiglu_vram(L->exp_gate->type, et.ptr[0], et.ptr[1], et.cnt, bd.first, bd.count,
+                                                   Q4X_TILE_RUNS, n, ffe, lat, f->x16, et.xg, et.gidx, f->wsel, et.yg,
+                                                   g->clamp[l], f->xe16, f->overflow, f->st)
+                  : mm_group_tile_runs_swiglu(L->exp_gate->type, et.ptr[0], et.ptr[1], et.cnt, bd.first, bd.count,
+                                              Q4X_TILE_RUNS, n, ffe, lat, f->x16, et.xg, et.gidx, f->wsel, et.yg,
+                                              g->clamp[l], f->xe16, f->overflow, f->st)) &&
              hy4_part_done(f, 18, &t) &&
-             mm_group_tile_runs(L->exp_down->type, et.ptr[2], et.cnt, bd.first, bd.count, Q4X_TILE_RUNS, n, lat, ffe,
-                                f->xe16, et.xd, f->eg_y, et.yd, f->st) &&
+             (vram_exp
+                  ? mm_group_tile_runs_vram(L->exp_down->type, et.ptr[2], et.cnt, bd.first, bd.count, Q4X_TILE_RUNS, n,
+                                            lat, ffe, f->xe16, et.xd, f->eg_y, et.yd, f->st)
+                  : mm_group_tile_runs(L->exp_down->type, et.ptr[2], et.cnt, bd.first, bd.count, Q4X_TILE_RUNS, n, lat,
+                                       ffe, f->xe16, et.xd, f->eg_y, et.yd, f->st)) &&
              hy4_part_done(f, 20, &t);
     }
     const bool pair_gu = L->exp_gate->type == L->exp_up->type;
@@ -508,8 +520,8 @@ bool hy4_moe(Hy4Forward *f, uint32_t n, int l, bool read, bool on_xn, const floa
                   : hy4_mat(f, L->sh_down, D, sh, f->sh_act, n, f->sh, read)))) &&
          (!(f->ad.sites & (OSMOS_ADAPTER_FFN | OSMOS_ADAPTER_FFN_SHEXP)) ||
           osmos_adapter_gpu_apply(&f->ad, OSMOS_SITE_FFN, l, f->sh, n, D, f->st)) &&
-         (next_fn ? hy4_rms_hc_post_dot(f->h, f->out_moe, f->sh, hy4_fv(f, L->post_ffn_norm), g->rms_eps, f->post,
-                                        (uint32_t)g->hc, D, n, next_fn, next_rows, f->hcs, f->st)
+         (next_fn ? hy4_rms_hc_post_dot_r(f->h, f->out_moe, f->sh, hy4_fv(f, L->post_ffn_norm), g->rms_eps, f->post,
+                                          (uint32_t)g->hc, D, n, next_fn, next_rows, f->hcs, f->hc_r, f->st)
                   : hy4_rms_hc_post(f->h, f->out_moe, f->sh, hy4_fv(f, L->post_ffn_norm), g->rms_eps, f->post,
                                     (uint32_t)g->hc, D, n, f->st)) &&
          hy4_part_done(f, 22, &t);

@@ -110,7 +110,7 @@ struct Hy4Forward
   bool eg_pipe_c0;
 
   /* Persistent step buffers (live across sublayers / after step) */
-  float *h, *xn, *post, *hcs;
+  float *h, *xn, *post, *hcs, *hc_r;
   float *logits, *pin_logits;
   int32_t *slot, *ids, *pin_ids, *argmax;
   /* Coherent mapped host/device step controls (zero H2D/D2H SDMA copies) */

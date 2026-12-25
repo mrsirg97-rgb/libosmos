@@ -323,6 +323,379 @@ __global__ __launch_bounds__(128 * G) void mla_mm_kernel(const float* qa, const 
   }
 }
 
+#if defined(__CUDACC__)
+__device__ inline osmos_fb mla_load_b_trans_lds(const _Float16* ks_tile, int stride) {
+  const int l = threadIdx.x & 31;
+  const uint32_t saddr = (uint32_t) __cvta_generic_to_shared(ks_tile + (l & 15) * stride + ((l >> 4) << 3));
+  osmos_fb b;
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
+               : "=r"(b.r[0]), "=r"(b.r[1]), "=r"(b.r[2]), "=r"(b.r[3])
+               : "r"(saddr)
+               : "memory");
+  return b;
+}
+
+__device__ inline uint32_t mla_cvt_f16x2_f32(float a, float b) {
+  uint32_t r;
+  asm("cvt.rn.f16x2.f32 %0, %2, %1;" : "=r"(r) : "f"(a), "f"(b));
+  return r;
+}
+
+__device__ inline void mla_ldg_q8_half(const uint8_t* blk, uint32_t half, uint16_t& d_out, uint32_t cq_out[4]) {
+  d_out = __ldg((const uint16_t*) blk);
+  const uintptr_t addr = (uintptr_t) (blk + 2u + half * 16u);
+  const uint32_t off = (uint32_t) (addr & 7u);
+  const uint64_t* p = (const uint64_t*) (addr & ~(uintptr_t) 7u);
+  const uint64_t w0 = __ldg(p + 0), w1 = __ldg(p + 1), w2 = __ldg(p + 2);
+  const uint32_t sh = off << 3;
+  uint64_t a0, a1;
+  if (sh == 0u) {
+    a0 = w0, a1 = w1;
+  } else {
+    const uint32_t rsh = 64u - sh;
+    a0 = (w0 >> sh) | (w1 << rsh);
+    a1 = (w1 >> sh) | (w2 << rsh);
+  }
+  cq_out[0] = (uint32_t) a0;
+  cq_out[1] = (uint32_t) (a0 >> 32);
+  cq_out[2] = (uint32_t) a1;
+  cq_out[3] = (uint32_t) (a1 >> 32);
+}
+
+__device__ inline void mla_ldg_q8_block(const uint8_t* blk, uint16_t& d_out, uint32_t cq_out[8]) {
+  const uintptr_t addr = (uintptr_t) blk;
+  const uint32_t off = (uint32_t) (addr & 7u);
+  const uint64_t* p = (const uint64_t*) (addr & ~(uintptr_t) 7u);
+  const uint64_t w0 = __ldg(p + 0), w1 = __ldg(p + 1), w2 = __ldg(p + 2), w3 = __ldg(p + 3), w4 = __ldg(p + 4);
+  const uint32_t sh = off << 3;
+  uint64_t a0, a1, a2, a3, a4;
+  if (sh == 0u) {
+    a0 = w0, a1 = w1, a2 = w2, a3 = w3, a4 = w4;
+  } else {
+    const uint32_t rsh = 64u - sh;
+    a0 = (w0 >> sh) | (w1 << rsh);
+    a1 = (w1 >> sh) | (w2 << rsh);
+    a2 = (w2 >> sh) | (w3 << rsh);
+    a3 = (w3 >> sh) | (w4 << rsh);
+    a4 = (w4 >> sh);
+  }
+  d_out = (uint16_t) a0;
+  cq_out[0] = (uint32_t) (a0 >> 16);
+  cq_out[1] = (uint32_t) ((a0 >> 48) | (a1 << 16));
+  cq_out[2] = (uint32_t) (a1 >> 16);
+  cq_out[3] = (uint32_t) ((a1 >> 48) | (a2 << 16));
+  cq_out[4] = (uint32_t) (a2 >> 16);
+  cq_out[5] = (uint32_t) ((a2 >> 48) | (a3 << 16));
+  cq_out[6] = (uint32_t) (a3 >> 16);
+  cq_out[7] = (uint32_t) ((a3 >> 48) | (a4 << 16));
+}
+
+// CUDA fast Q8_0 MLA prefill (latent=512, rope=64): eliminates vt via ldmatrix.trans on ks, eliminates ps via direct
+// register cvt.rn.f16x2.f32 into osmos_fa, uses coalesced warp-per-key / half-warp-per-key Q8_0 __ldg loads, and
+// preserves exact 4-wave K-partition sum order ((w0+w1)+w2)+w3 (0-ULP bit-exact with mla_mm_kernel / kWas).
+struct MlaCudaSmemG4 {
+  alignas(32) _Float16 ks[kMlaKeys * kMlaKRow];
+  alignas(32) float sp[4][2][8][32];
+  alignas(16) uint4 qs[4][4][kMlaQc][32];
+};
+
+__global__ __launch_bounds__(512, 1) void mla_mm_cuda_g4_kernel(
+    const float* __restrict__ qa, const uint8_t* __restrict__ cache, uint32_t slots,
+    const int32_t* __restrict__ pages, uint32_t page_shift, const float* __restrict__ sinks, uint32_t heads,
+    uint32_t window, const int32_t* __restrict__ sel, const int32_t* __restrict__ n_sel, uint32_t sel_cap,
+    uint32_t pool, float scale, const int32_t* __restrict__ pos, float* __restrict__ o_lat) {
+  extern __shared__ __align__(32) uint8_t smem_raw[];
+  MlaCudaSmemG4& sm = *(MlaCudaSmemG4*) smem_raw;
+  constexpr uint32_t kLat = 512u, kRd = 64u, kRow = kLat + kRd, kNch = kRow / 16u, kOt = kLat / 64u, kR4 = kRd / 4u;
+  constexpr uint64_t kRb = (kLat / 32u) * 34u + kRd * 4u;
+  const uint32_t t = blockIdx.y;
+  const uint32_t wid = threadIdx.x >> 5, grp = wid >> 2, wave = wid & 3u, lane = threadIdx.x & 31u;
+  const uint32_t h0 = (blockIdx.x * 4u + grp) * 16u;
+  const Keys keys = keys_of(t, pos, window, sel, n_sel, sel_cap, pool, slots, pages, page_shift);
+  {
+    const uint32_t g = lane >> 2, q = lane & 3u;
+    const float* qp0 = qa + ((uint64_t) t * heads + h0 + g) * kRow;
+    const float* qp1 = qa + ((uint64_t) t * heads + h0 + g + 8u) * kRow;
+#pragma unroll
+    for (uint32_t i = 0; i < kMlaQc; i++) {
+      const uint32_t c = wave + 4u * i;
+      const uint32_t off = c * 16u + 2u * q;
+      sm.qs[grp][wave][i][lane] =
+          make_uint4(mla_cvt_f16x2_f32(qp0[off], qp0[off + 1]), mla_cvt_f16x2_f32(qp1[off], qp1[off + 1]),
+                     mla_cvt_f16x2_f32(qp0[off + 8], qp0[off + 9]), mla_cvt_f16x2_f32(qp1[off + 8], qp1[off + 9]));
+    }
+  }
+  float m[osmos_slots], l[osmos_slots];
+#pragma unroll
+  for (int r = 0; r < osmos_slots; r++) m[r] = -INFINITY, l[r] = 0.0f;
+  osmos_f8 o[kOt] = {};
+  const uint32_t kk = threadIdx.x >> 5, hb = threadIdx.x & 31u, bb = hb >> 1, half = hb & 1u;
+  auto fetch_k = [&](uint32_t kb_at, uint16_t& d16, uint32_t cq[4], float4& rv) __attribute__((always_inline)) {
+    const bool valid_k = kb_at + kk < keys.n;
+    int64_t ridx = -1;
+    if (lane == 0u && valid_k) ridx = keys.row(kb_at + kk);
+    const uint32_t lo_r = __shfl_sync(0xFFFFFFFFu, (uint32_t) (uint64_t) ridx, 0);
+    const uint32_t hi_r = __shfl_sync(0xFFFFFFFFu, (uint32_t) ((uint64_t) ridx >> 32), 0);
+    ridx = (int64_t) (((uint64_t) hi_r << 32) | lo_r);
+    const uint8_t* base = valid_k ? cache + (uint64_t) ridx * kRb : nullptr;
+    d16 = 0;
+    cq[0] = cq[1] = cq[2] = cq[3] = 0u;
+    if (base) mla_ldg_q8_half(base + (uint64_t) bb * 34u, half, d16, cq);
+    rv = (hb < kR4 && base) ? __ldg((const float4*) (base + 544u + 16u * hb)) : make_float4(0, 0, 0, 0);
+  };
+  auto store_k = [&](uint16_t d16, const uint32_t cq[4], const float4& rv) __attribute__((always_inline)) {
+    const uint32_t d2 = osmos_f16_splat(d16);
+    uint32_t* ksp = (uint32_t*) (sm.ks + kk * kMlaKRow + hb * 16u);
+#pragma unroll
+    for (int c = 0; c < 4; c++) {
+      uint32_t lo, hi;
+      osmos_q8_dequant4_u32(cq[c], d2, lo, hi);
+      ksp[2 * c] = lo;
+      ksp[2 * c + 1] = hi;
+    }
+    if (hb < kR4) {
+      uint32_t* rp = (uint32_t*) (sm.ks + kk * kMlaKRow + kLat + 4u * hb);
+      rp[0] = mla_cvt_f16x2_f32(rv.x, rv.y);
+      rp[1] = mla_cvt_f16x2_f32(rv.z, rv.w);
+    }
+  };
+  uint16_t d16_p = 0;
+  uint32_t cq_p[4] = {};
+  float4 rv_p = make_float4(0, 0, 0, 0);
+  if (keys.n > 0u) fetch_k(0u, d16_p, cq_p, rv_p);
+  for (uint32_t kb = 0; kb < keys.n; kb += kMlaKeys) {
+    const uint32_t nt = keys.n - kb < kMlaKeys ? keys.n - kb : kMlaKeys;
+    __syncthreads();
+    store_k(d16_p, cq_p, rv_p);
+    __syncthreads();
+    if (kb + kMlaKeys < keys.n) fetch_k(kb + kMlaKeys, d16_p, cq_p, rv_p);
+    osmos_f8 sacc = {};
+#pragma unroll
+    for (uint32_t i = 0; i < kMlaQc; i++) {
+      const uint32_t c = wave + 4u * i;
+      if (c < kNch) {
+        const uint4 u = sm.qs[grp][wave][i][lane];
+        sacc = osmos_mma(osmos_fa{{u.x, u.y, u.z, u.w}}, osmos_load_b_s_lds(sm.ks + c * 16u, kMlaKRow), sacc);
+      }
+    }
+    if (wave < 2u) {
+#pragma unroll
+      for (int j = 0; j < 8; j++) sm.sp[grp][wave][j][lane] = sacc[j];
+    }
+    asm volatile("bar.sync %0, 128;" :: "r"(grp + 1u) : "memory");
+    if (wave == 2u) {
+#pragma unroll
+      for (int j = 0; j < 8; j++)
+        sm.sp[grp][0][j][lane] = (sm.sp[grp][0][j][lane] + sm.sp[grp][1][j][lane]) + sacc[j];
+    }
+    asm volatile("bar.sync %0, 128;" :: "r"(grp + 1u) : "memory");
+    if (wave == 3u) {
+#pragma unroll
+      for (int j = 0; j < 8; j++) sm.sp[grp][1][j][lane] = sacc[j];
+    }
+    asm volatile("bar.sync %0, 128;" :: "r"(grp + 1u) : "memory");
+    float sv[8], alpha[osmos_slots], pv[8];
+#pragma unroll
+    for (int j = 0; j < 8; j++) {
+      const float s4 = sm.sp[grp][0][j][lane] + sm.sp[grp][1][j][lane];
+      sv[j] = (uint32_t) osmos_acc_col(j) < nt ? s4 * scale : -INFINITY;
+    }
+#pragma unroll
+    for (int r = 0; r < osmos_slots; r++) {
+      float mx = -INFINITY;
+#pragma unroll
+      for (int j = 0; j < 8; j++)
+        if (osmos_slot(j) == r) mx = fmaxf(mx, sv[j]);
+      const float mn = fmaxf(m[r], osmos_row_max(mx));
+      float sum = 0.0f;
+#pragma unroll
+      for (int j = 0; j < 8; j++)
+        if (osmos_slot(j) == r) {
+          const float p = mn == -INFINITY ? 0.0f : expf(sv[j] - mn);
+          sum += p;
+          pv[j] = p;
+        }
+      alpha[r] = mn == -INFINITY ? 1.0f : expf(m[r] - mn);
+      l[r] = l[r] * alpha[r] + osmos_row_sum(sum), m[r] = mn;
+    }
+    const osmos_fa pa = {{mla_cvt_f16x2_f32(pv[0], pv[1]), mla_cvt_f16x2_f32(pv[2], pv[3]),
+                          mla_cvt_f16x2_f32(pv[4], pv[5]), mla_cvt_f16x2_f32(pv[6], pv[7])}};
+#pragma unroll
+    for (uint32_t n = 0; n < kOt; n++) {
+#pragma unroll
+      for (int j = 0; j < 8; j++) o[n][j] *= alpha[osmos_slot(j)];
+      o[n] = osmos_mma(pa, mla_load_b_trans_lds(sm.ks + (wave * kOt + n) * 16u, kMlaKRow), o[n]);
+    }
+  }
+#pragma unroll
+  for (int j = 0; j < 8; j++) {
+    const uint32_t r = (uint32_t) osmos_acc_row(j), h = h0 + r;
+    const float mm = m[osmos_slot(j)], big = fmaxf(mm, sinks[h]), f = expf(mm - big);
+    const float inv = 1.0f / (l[osmos_slot(j)] * f + expf(sinks[h] - big));
+    float* out = o_lat + ((uint64_t) t * heads + h) * kLat;
+#pragma unroll
+    for (uint32_t n = 0; n < kOt; n++) out[(wave * kOt + n) * 16u + osmos_acc_col(j)] = o[n][j] * f * inv;
+  }
+}
+
+struct MlaCudaSmemG2 {
+  alignas(32) _Float16 ks[2][kMlaKeys * kMlaKRow];
+  alignas(32) float sp[2][4][8][32];
+};
+
+__global__ __launch_bounds__(256, 1) void mla_mm_cuda_g2_kernel(
+    const float* __restrict__ qa, const uint8_t* __restrict__ cache, uint32_t slots,
+    const int32_t* __restrict__ pages, uint32_t page_shift, const float* __restrict__ sinks, uint32_t heads,
+    uint32_t window, const int32_t* __restrict__ sel, const int32_t* __restrict__ n_sel, uint32_t sel_cap,
+    uint32_t pool, float scale, const int32_t* __restrict__ pos, float* __restrict__ o_lat) {
+  extern __shared__ __align__(32) uint8_t smem_raw[];
+  MlaCudaSmemG2& sm = *(MlaCudaSmemG2*) smem_raw;
+  constexpr uint32_t kLat = 512u, kRd = 64u, kRow = kLat + kRd, kNch = kRow / 16u, kOt = kLat / 64u, kR4 = kRd / 4u;
+  constexpr uint64_t kRb = (kLat / 32u) * 34u + kRd * 4u;
+  const uint32_t t = blockIdx.y;
+  const uint32_t wid = threadIdx.x >> 5, grp = wid >> 2, wave = wid & 3u, lane = threadIdx.x & 31u;
+  const uint32_t h0 = (blockIdx.x * 2u + grp) * 16u;
+  const Keys keys = keys_of(t, pos, window, sel, n_sel, sel_cap, pool, slots, pages, page_shift);
+  osmos_fa qf[kMlaQc];
+  {
+    const uint32_t g = lane >> 2, q = lane & 3u;
+    const float* qp0 = qa + ((uint64_t) t * heads + h0 + g) * kRow;
+    const float* qp1 = qa + ((uint64_t) t * heads + h0 + g + 8u) * kRow;
+#pragma unroll
+    for (uint32_t i = 0; i < kMlaQc; i++) {
+      const uint32_t c = wave + 4u * i;
+      const uint32_t off = c * 16u + 2u * q;
+      qf[i] = {{mla_cvt_f16x2_f32(qp0[off], qp0[off + 1]), mla_cvt_f16x2_f32(qp1[off], qp1[off + 1]),
+                mla_cvt_f16x2_f32(qp0[off + 8], qp0[off + 9]), mla_cvt_f16x2_f32(qp1[off + 8], qp1[off + 9])}};
+    }
+  }
+  float m[osmos_slots], l[osmos_slots];
+#pragma unroll
+  for (int r = 0; r < osmos_slots; r++) m[r] = -INFINITY, l[r] = 0.0f;
+  osmos_f8 o[kOt] = {};
+  const uint32_t kk = threadIdx.x >> 4, bb = threadIdx.x & 15u;
+  uint16_t pd16 = 0;
+  uint32_t pcq[8] = {};
+  float4 prv = make_float4(0, 0, 0, 0);
+  auto fetch_full = [&](uint32_t kb) {
+    const bool valid_k = kb + kk < keys.n;
+    int64_t ridx = -1;
+    if ((threadIdx.x & 15u) == 0u && valid_k) ridx = keys.row(kb + kk);
+    const int src_lane = (int) (lane & 16u);
+    const uint32_t lo_r = __shfl_sync(0xFFFFFFFFu, (uint32_t) (uint64_t) ridx, src_lane);
+    const uint32_t hi_r = __shfl_sync(0xFFFFFFFFu, (uint32_t) ((uint64_t) ridx >> 32), src_lane);
+    ridx = (int64_t) (((uint64_t) hi_r << 32) | lo_r);
+    const uint8_t* base = valid_k ? cache + (uint64_t) ridx * kRb : nullptr;
+    pd16 = 0;
+#pragma unroll
+    for (int c = 0; c < 8; c++) pcq[c] = 0u;
+    if (base) mla_ldg_q8_block(base + (uint64_t) bb * 34u, pd16, pcq);
+    if (bb < kR4) prv = base ? __ldg((const float4*) (base + 544u + 16u * bb)) : make_float4(0, 0, 0, 0);
+  };
+  auto store_full = [&](_Float16* ks_dst) {
+    const uint32_t d2 = osmos_f16_splat(pd16);
+    uint32_t* ksp = (uint32_t*) (ks_dst + kk * kMlaKRow + bb * 32u);
+#pragma unroll
+    for (int c = 0; c < 8; c++) {
+      uint32_t lo, hi;
+      osmos_q8_dequant4_u32(pcq[c], d2, lo, hi);
+      ksp[2 * c] = lo;
+      ksp[2 * c + 1] = hi;
+    }
+    if (bb < kR4) {
+      uint32_t* rp = (uint32_t*) (ks_dst + kk * kMlaKRow + kLat + 4u * bb);
+      rp[0] = mla_cvt_f16x2_f32(prv.x, prv.y);
+      rp[1] = mla_cvt_f16x2_f32(prv.z, prv.w);
+    }
+  };
+  if (keys.n > 0u) {
+    fetch_full(0u);
+    store_full(sm.ks[0]);
+  }
+  uint32_t buf = 0u;
+  for (uint32_t kb = 0; kb < keys.n; kb += kMlaKeys) {
+    const uint32_t nt = keys.n - kb < kMlaKeys ? keys.n - kb : kMlaKeys;
+    _Float16* ks = sm.ks[buf];
+    __syncthreads();
+    if (kb + kMlaKeys < keys.n) fetch_full(kb + kMlaKeys);
+    osmos_f8 sacc = {};
+#pragma unroll
+    for (uint32_t i = 0; i < kMlaQc; i++) {
+      const uint32_t c = wave + 4u * i;
+      if (c < kNch) sacc = osmos_mma(qf[i], osmos_load_b_s_lds(ks + c * 16u, kMlaKRow), sacc);
+    }
+#pragma unroll
+    for (int j = 0; j < 8; j++) sm.sp[grp][wave][j][lane] = sacc[j];
+    asm volatile("bar.sync %0, 128;" :: "r"(grp + 1u) : "memory");
+    float sv[8], alpha[osmos_slots], pv[8];
+#pragma unroll
+    for (int j = 0; j < 8; j++) {
+      const float s4 = ((sm.sp[grp][0][j][lane] + sm.sp[grp][1][j][lane]) + sm.sp[grp][2][j][lane]) +
+                       sm.sp[grp][3][j][lane];
+      sv[j] = (uint32_t) osmos_acc_col(j) < nt ? s4 * scale : -INFINITY;
+    }
+#pragma unroll
+    for (int r = 0; r < osmos_slots; r++) {
+      float mx = -INFINITY;
+#pragma unroll
+      for (int j = 0; j < 8; j++)
+        if (osmos_slot(j) == r) mx = fmaxf(mx, sv[j]);
+      const float mn = fmaxf(m[r], osmos_row_max(mx));
+      float sum = 0.0f;
+#pragma unroll
+      for (int j = 0; j < 8; j++)
+        if (osmos_slot(j) == r) {
+          const float p = mn == -INFINITY ? 0.0f : expf(sv[j] - mn);
+          sum += p;
+          pv[j] = p;
+        }
+      alpha[r] = mn == -INFINITY ? 1.0f : expf(m[r] - mn);
+      l[r] = l[r] * alpha[r] + osmos_row_sum(sum), m[r] = mn;
+    }
+    const osmos_fa pa = {{mla_cvt_f16x2_f32(pv[0], pv[1]), mla_cvt_f16x2_f32(pv[2], pv[3]),
+                          mla_cvt_f16x2_f32(pv[4], pv[5]), mla_cvt_f16x2_f32(pv[6], pv[7])}};
+#pragma unroll
+    for (uint32_t n = 0; n < kOt; n++) {
+#pragma unroll
+      for (int j = 0; j < 8; j++) o[n][j] *= alpha[osmos_slot(j)];
+      o[n] = osmos_mma(pa, mla_load_b_trans_lds(ks + (wave * kOt + n) * 16u, kMlaKRow), o[n]);
+    }
+    if (kb + kMlaKeys < keys.n) store_full(sm.ks[buf ^ 1u]);
+    buf ^= 1u;
+  }
+#pragma unroll
+  for (int j = 0; j < 8; j++) {
+    const uint32_t r = (uint32_t) osmos_acc_row(j), h = h0 + r;
+    const float mm = m[osmos_slot(j)], big = fmaxf(mm, sinks[h]), f = expf(mm - big);
+    const float inv = 1.0f / (l[osmos_slot(j)] * f + expf(sinks[h] - big));
+    float* out = o_lat + ((uint64_t) t * heads + h) * kLat;
+#pragma unroll
+    for (uint32_t n = 0; n < kOt; n++) out[(wave * kOt + n) * 16u + osmos_acc_col(j)] = o[n][j] * f * inv;
+  }
+}
+
+inline bool launch_mla_mm_cuda_g4_ok() {
+  static std::atomic<uint32_t> checked_mask{0}, ok_mask{0};
+  int dev = 0;
+  if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 32) {
+    (void) cudaGetLastError();
+    return false;
+  }
+  const uint32_t bit = 1u << (uint32_t) dev;
+  if (checked_mask.load(std::memory_order_acquire) & bit) return (ok_mask.load(std::memory_order_relaxed) & bit) != 0u;
+  int max_smem = 0;
+  const bool fits = cudaDeviceGetAttribute(&max_smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) == cudaSuccess &&
+                    max_smem >= (int) sizeof(MlaCudaSmemG4) &&
+                    cudaFuncSetAttribute((const void*) mla_mm_cuda_g4_kernel,
+                                         cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                         (int) sizeof(MlaCudaSmemG4)) == cudaSuccess;
+  if (fits) ok_mask.fetch_or(bit, std::memory_order_relaxed);
+  else (void) cudaGetLastError();
+  checked_mask.fetch_or(bit, std::memory_order_release);
+  return fits;
+}
+#endif
+
 template <uint32_t G>
 inline bool launch_mla_mm(uint32_t gx, uint32_t nt, const float* qa, const uint8_t* cache, uint32_t slots,
                           const int32_t* pages, uint32_t page_shift, bool q8, const float* sinks, uint32_t heads,
@@ -660,12 +1033,26 @@ inline bool run(const float* qa, const void* cache, uint32_t slots, bool q8, con
               : launch_mla_mm<1>(heads / 16, nt, qa0, (const uint8_t*) cache, slots, pages, page_shift, q8, sinks,
                                  heads, latent, rope_dim, window, sel0, nsel0, sel_cap, pool, scale, pos0, ol0, s);
 #else
-      const bool launched =
-          heads % 32 == 0
-              ? launch_mla_mm<2>(heads / 32, nt, qa0, (const uint8_t*) cache, slots, pages, page_shift, q8, sinks,
-                                 heads, latent, rope_dim, window, sel0, nsel0, sel_cap, pool, scale, pos0, ol0, s)
-              : launch_mla_mm<1>(heads / 16, nt, qa0, (const uint8_t*) cache, slots, pages, page_shift, q8, sinks,
-                                 heads, latent, rope_dim, window, sel0, nsel0, sel_cap, pool, scale, pos0, ol0, s);
+      bool launched = false;
+      if (q8 && latent == 512u && rope_dim == 64u && (heads % 64u == 0u) && launch_mla_mm_cuda_g4_ok()) {
+        mla_mm_cuda_g4_kernel<<<dim3(heads / 64u, nt), 512, sizeof(MlaCudaSmemG4), s>>>(
+            qa0, (const uint8_t*) cache, slots, pages, page_shift, sinks, heads, window, sel0, nsel0, sel_cap, pool,
+            scale, pos0, ol0);
+        launched = ok();
+      } else if (q8 && latent == 512u && rope_dim == 64u && (heads % 32u == 0u)) {
+        mla_mm_cuda_g2_kernel<<<dim3(heads / 32u, nt), 256, sizeof(MlaCudaSmemG2), s>>>(
+            qa0, (const uint8_t*) cache, slots, pages, page_shift, sinks, heads, window, sel0, nsel0, sel_cap, pool,
+            scale, pos0, ol0);
+        launched = ok();
+      } else {
+        launched = heads % 32 == 0
+                       ? launch_mla_mm<2>(heads / 32, nt, qa0, (const uint8_t*) cache, slots, pages, page_shift, q8,
+                                          sinks, heads, latent, rope_dim, window, sel0, nsel0, sel_cap, pool, scale,
+                                          pos0, ol0, s)
+                       : launch_mla_mm<1>(heads / 16, nt, qa0, (const uint8_t*) cache, slots, pages, page_shift, q8,
+                                          sinks, heads, latent, rope_dim, window, sel0, nsel0, sel_cap, pool, scale,
+                                          pos0, ol0, s);
+      }
 #endif
       if (!launched) return false;
     }

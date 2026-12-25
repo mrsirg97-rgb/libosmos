@@ -546,8 +546,10 @@ static void test_wave_b_parity() {
     HIP_OK(hipMalloc(&dx_got, MAXN * D * sizeof(float)));
     HIP_OK(hipMalloc(&dp_ref, MAXN * HC * sizeof(float)));
     HIP_OK(hipMalloc(&dp_got, MAXN * HC * sizeof(float)));
+    float *drmsr;
     HIP_OK(hipMalloc(&dscr_ref, hy4_hc_scratch(MAXN) * sizeof(float)));
     HIP_OK(hipMalloc(&dscr_got, hy4_hc_scratch(MAXN) * sizeof(float)));
+    HIP_OK(hipMalloc(&drmsr, MAXN * sizeof(float)));
 
     std::vector<float> hh(MAXN * HC * D), hx(MAXN * D), ha(MAXN * D), hnw(D), hpin(MAXN * HC);
     std::vector<float> hfn(2 * HC * HC * D), hsc = {0.3f, 0.7f}, hb(2 * HC), hnw2(D);
@@ -573,24 +575,30 @@ static void test_wave_b_parity() {
           float* pr = rows == 2 * HC ? dp_ref : nullptr;
           float* pg = rows == 2 * HC ? dp_got : nullptr;
           HIP_OK(hipMemcpy(dh_ref, hh.data(), (size_t) nt * HC * D * sizeof(float), hipMemcpyHostToDevice));
-          HIP_OK(hipMemcpy(dh_got, hh.data(), (size_t) nt * HC * D * sizeof(float), hipMemcpyHostToDevice));
           CHECK(hy4_rms_hc_post(dh_ref, dx, ap, dnw, 1e-5f, dpost_in, HC, D, nt, nullptr));
           CHECK(hy4_hc_pre(dh_ref, dfn, dsc, db, rows, HC, D, 1e-5f, 1e-6f, 2.0f, dnw2, nt, dx_ref, pr, dscr_ref, nullptr));
-          CHECK(hy4_rms_hc_post_dot(dh_got, dx, ap, dnw, 1e-5f, dpost_in, HC, D, nt, dfn, rows, dscr_got, nullptr));
-          CHECK(hy4_hc_pre_from_dot(dh_got, dsc, db, rows, HC, D, 1e-5f, 1e-6f, 2.0f, dnw2, nt, dx_got, pg, dscr_got, nullptr));
-          HIP_OK(hipDeviceSynchronize());
-          std::vector<float> a1(nt * HC * D), a2(nt * HC * D), b1(nt * D), b2(nt * D);
-          HIP_OK(hipMemcpy(a1.data(), dh_ref, a1.size() * sizeof(float), hipMemcpyDeviceToHost));
-          HIP_OK(hipMemcpy(a2.data(), dh_got, a2.size() * sizeof(float), hipMemcpyDeviceToHost));
-          HIP_OK(hipMemcpy(b1.data(), dx_ref, b1.size() * sizeof(float), hipMemcpyDeviceToHost));
-          HIP_OK(hipMemcpy(b2.data(), dx_got, b2.size() * sizeof(float), hipMemcpyDeviceToHost));
-          for (size_t i = 0; i < a1.size(); i++) CHECK(fbits(a1[i]) == fbits(a2[i]));
-          for (size_t i = 0; i < b1.size(); i++) CHECK(fbits(b1[i]) == fbits(b2[i]));
-          if (rows == 2 * HC) {
-            std::vector<float> p1(nt * HC), p2(nt * HC);
-            HIP_OK(hipMemcpy(p1.data(), dp_ref, p1.size() * sizeof(float), hipMemcpyDeviceToHost));
-            HIP_OK(hipMemcpy(p2.data(), dp_got, p2.size() * sizeof(float), hipMemcpyDeviceToHost));
-            for (size_t i = 0; i < p1.size(); i++) CHECK(fbits(p1[i]) == fbits(p2[i]));
+          for (int use_r = 0; use_r <= 1; use_r++) {
+            HIP_OK(hipMemcpy(dh_got, hh.data(), (size_t) nt * HC * D * sizeof(float), hipMemcpyHostToDevice));
+            CHECK(use_r ? hy4_rms_hc_post_dot_r(dh_got, dx, ap, dnw, 1e-5f, dpost_in, HC, D, nt, dfn, rows, dscr_got,
+                                                drmsr, nullptr)
+                        : hy4_rms_hc_post_dot(dh_got, dx, ap, dnw, 1e-5f, dpost_in, HC, D, nt, dfn, rows, dscr_got,
+                                              nullptr));
+            CHECK(hy4_hc_pre_from_dot(dh_got, dsc, db, rows, HC, D, 1e-5f, 1e-6f, 2.0f, dnw2, nt, dx_got, pg, dscr_got,
+                                      nullptr));
+            HIP_OK(hipDeviceSynchronize());
+            std::vector<float> a1(nt * HC * D), a2(nt * HC * D), b1(nt * D), b2(nt * D);
+            HIP_OK(hipMemcpy(a1.data(), dh_ref, a1.size() * sizeof(float), hipMemcpyDeviceToHost));
+            HIP_OK(hipMemcpy(a2.data(), dh_got, a2.size() * sizeof(float), hipMemcpyDeviceToHost));
+            HIP_OK(hipMemcpy(b1.data(), dx_ref, b1.size() * sizeof(float), hipMemcpyDeviceToHost));
+            HIP_OK(hipMemcpy(b2.data(), dx_got, b2.size() * sizeof(float), hipMemcpyDeviceToHost));
+            for (size_t i = 0; i < a1.size(); i++) CHECK(fbits(a1[i]) == fbits(a2[i]));
+            for (size_t i = 0; i < b1.size(); i++) CHECK(fbits(b1[i]) == fbits(b2[i]));
+            if (rows == 2 * HC) {
+              std::vector<float> p1(nt * HC), p2(nt * HC);
+              HIP_OK(hipMemcpy(p1.data(), dp_ref, p1.size() * sizeof(float), hipMemcpyDeviceToHost));
+              HIP_OK(hipMemcpy(p2.data(), dp_got, p2.size() * sizeof(float), hipMemcpyDeviceToHost));
+              for (size_t i = 0; i < p1.size(); i++) CHECK(fbits(p1[i]) == fbits(p2[i]));
+            }
           }
         }
       }
@@ -598,7 +606,7 @@ static void test_wave_b_parity() {
     HIP_OK(hipFree(dh_ref)); HIP_OK(hipFree(dh_got)); HIP_OK(hipFree(dx)); HIP_OK(hipFree(dadd));
     HIP_OK(hipFree(dnw)); HIP_OK(hipFree(dpost_in)); HIP_OK(hipFree(dfn)); HIP_OK(hipFree(dsc));
     HIP_OK(hipFree(db)); HIP_OK(hipFree(dnw2)); HIP_OK(hipFree(dx_ref)); HIP_OK(hipFree(dx_got));
-    HIP_OK(hipFree(dp_ref)); HIP_OK(hipFree(dp_got)); HIP_OK(hipFree(dscr_ref)); HIP_OK(hipFree(dscr_got));
+    HIP_OK(hipFree(dp_ref)); HIP_OK(hipFree(dp_got)); HIP_OK(hipFree(dscr_ref)); HIP_OK(hipFree(dscr_got)); HIP_OK(hipFree(drmsr));
   }
 
   // 10b. hy4_mla_q & hy4_mla_out wide tiles (n=12, 16, 20, 24, 48) bit-exact with n=1 per token
