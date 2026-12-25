@@ -402,6 +402,9 @@ class TestHy4Int4Gguf(unittest.TestCase):
             for meta_fn in ("config.json", "model.safetensors.index.json", "tokenizer.json",
                             "tokenizer_config.json", "chat_template.jinja"):
                 shutil.copy2(os.path.join(ckpt, meta_fn), os.path.join(out_b, ".meta", meta_fn))
+            for fn in os.listdir(os.path.join(out_b, ".meta")):  # (derived from --src there: a download's names here)
+                if fn.startswith("src-"):
+                    os.rename(os.path.join(out_b, ".meta", fn), os.path.join(out_b, ".meta", fn.split("-", 2)[2]))
             # Interrupt after 2 shards on model conversion, then resume
             real_convert_keys = C.convert_keys
             seen_shards = [0]
@@ -467,6 +470,74 @@ class TestHy4Int4Gguf(unittest.TestCase):
                 f.write(bytes([b[0] ^ 0xFF]))
             with self.assertRaises(AssertionError):
                 C.run_check(mk_args(out_b, src=ckpt, check=True), full_bytes=True)
+
+    def test_out_dir_keeps_one_source(self):
+        """a second repo or revision into an output folder refused, whatever is there: its caches, parts or outputs"""
+        A, B = "a" * 40, "b" * 40
+        with tempfile.TemporaryDirectory() as td:
+            ckpt = os.path.join(td, "ckpt")
+            make_mini_checkpoint(ckpt)
+
+            def args(out, rev=A, repo="r/one", src=ckpt, **kw):
+                d = dict(repo=repo, revision=rev, src=src, vocab_from="", out_dir=os.path.join(td, out),
+                         delete_source=False, model_only=False, engram_only=False, prefetch=0, dl_workers=1,
+                         engram_workers=1, check=False, spot_check=False)
+                return argparse.Namespace(**{**d, **kw})
+
+            C.run_convert(args("full"))
+            C.run_convert(args("full"))  # its own again: nothing to do
+            C.run_check(args("full"), full_bytes=True)
+            for other in (dict(rev=B), dict(repo="r/two")):
+                for run in (C.run_convert, lambda a: C.run_check(a, full_bytes=True)):
+                    with self.assertRaisesRegex(SystemExit, "r/one@" + A):
+                        run(args("full", **other))
+
+            # made before the stamp: the model's header names its source; without a model nothing does
+            stamp = os.path.join(td, "full", ".meta", C.SOURCE_STAMP)
+            os.remove(stamp)
+            with self.assertRaisesRegex(SystemExit, "r/one@" + A):
+                C.run_convert(args("full", rev=B))
+            self.assertFalse(os.path.exists(stamp))
+            C.run_convert(args("full"))
+            self.assertTrue(os.path.exists(stamp))
+            os.remove(stamp)
+            os.rename(os.path.join(td, "full", C.MODEL_FILENAME), os.path.join(td, "full", C.MODEL_FILENAME + ".part"))
+            with self.assertRaisesRegex(SystemExit, "r/one@" + A):
+                C.run_convert(args("full", rev=B))
+            for left in (C.ENGRAM_FILENAME, C.ENGRAM_FILENAME + ".part", ".meta/config.json", ".tmp_shards/x"):
+                d = os.path.join(td, "left-" + os.path.basename(left))
+                os.makedirs(os.path.dirname(os.path.join(d, left)))
+                open(os.path.join(d, left), "w").close()
+                with self.assertRaisesRegex(SystemExit, "does not say which"):
+                    C.run_convert(args(d))
+
+            with self.assertRaisesRegex(SystemExit, "commit"):  # a branch moves under a resume
+                C.run_convert(args("main", rev="main", src=None))
+            self.assertFalse(os.path.exists(os.path.join(td, "main")))
+
+    def test_local_checkpoints_do_not_share_caches(self):
+        """another --src under one repo and revision: its own Engram metadata and norm_query, not the first's"""
+        with tempfile.TemporaryDirectory() as td:
+            q = []
+            for n in ("one", "two"):
+                make_mini_checkpoint(os.path.join(td, n))
+            for fn in os.listdir(os.path.join(td, "two")):
+                if not fn.endswith(".safetensors"):
+                    continue
+                p = os.path.join(td, "two", fn)
+                with C.SafeTensorsFile(p) as sf:
+                    hit = [(sf.data0 + v["data_offsets"][0], v["data_offsets"][1] - v["data_offsets"][0])
+                           for k, v in sf.header.items() if ".norm_query." in k]
+                with open(p, "r+b") as f:
+                    for off, n in hit:
+                        f.seek(off)
+                        f.write(bytes(n))
+            for n in ("one", "two", "one"):
+                a = argparse.Namespace(repo="r/x", revision="a" * 40, src=os.path.join(td, n),
+                                       out_dir=os.path.join(td, "out"))
+                q.append(np.concatenate(list(C.Source(a).norm_queries.values())))
+            self.assertTrue(np.any(q[0]) and not np.any(q[1]))
+            self.assertTrue(np.array_equal(q[0], q[2]))
 
 
 if __name__ == "__main__":

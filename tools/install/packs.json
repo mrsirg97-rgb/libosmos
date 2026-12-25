@@ -1780,7 +1780,7 @@
         "hy4.1-int4-1",
         "hy4.1-int4-2"
       ],
-      "gpu_gib": 18,
+      "gpu_gib": 26,
       "table": null,
       "picks": "hy4.1-int4-picks",
       "drafter": [

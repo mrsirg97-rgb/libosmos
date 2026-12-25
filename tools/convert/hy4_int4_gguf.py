@@ -34,6 +34,7 @@ from __future__ import annotations
 import argparse
 from collections import defaultdict
 from concurrent.futures import Future, ThreadPoolExecutor
+import hashlib
 import json
 import math
 import os
@@ -50,6 +51,7 @@ from qtypes import SIZES as QTYPE_SIZES  # noqa: E402
 
 DEFAULT_REPO = "tencent/Hy4.1-flash-INT4"
 DEFAULT_REV = "511b3709fccd1889fbc2f5abb8b957fbdbaf1872"
+SOURCE_STAMP = "source.json"  # (in .meta: the repo and revision an output folder is of)
 MODEL_FILENAME = "Hy4.1-flash-INT4-00001-of-00002.gguf"
 ENGRAM_FILENAME = "Hy4.1-flash-INT4-00002-of-00002.gguf"
 ENGRAM_TENSOR = "per_layer_token_embd.weight"
@@ -814,14 +816,52 @@ def cleanup_temp_shard(tmp_dir: str, shard: str) -> None:
             os.remove(p)
 
 
+def claim_out_dir(args: argparse.Namespace) -> None:
+    """The output folder this repo's and revision's alone, or SystemExit: its caches, downloads, and parts hold no
+    name of their source (the Engram file's header neither), so a second one would be mixed into them."""
+    if not args.src and not re.fullmatch(r"[0-9a-f]{40}", args.revision):
+        raise SystemExit(f"--revision {args.revision}: a full commit hash is needed (a branch can move under a resume)")
+    meta_dir = os.path.join(args.out_dir, ".meta")
+    stamp = os.path.join(meta_dir, SOURCE_STAMP)
+    want = {"repo": args.repo, "revision": args.revision}
+    model, engram = (os.path.join(args.out_dir, f) for f in (MODEL_FILENAME, ENGRAM_FILENAME))
+    has = None
+    if os.path.exists(stamp):
+        with open(stamp) as f:
+            has = json.load(f)
+    else:  # (a folder from before the stamp: the model's header names its source)
+        named = next((p for p in (model, model + ".part") if os.path.exists(p)), None)
+        if named:
+            kvs, _ = open_gguf_index(named)
+            has = {k: kvs.get(f"hy_v4_flash.source_{k}") for k in want}
+        else:
+            dirs = [meta_dir, *(os.path.join(args.out_dir, d) for d in (".tmp_shards", ".check_shards"))]
+            left = [p for p in (engram, engram + ".part") if os.path.exists(p)]
+            left += [d for d in dirs if os.path.isdir(d) and os.listdir(d)]
+            if left:
+                raise SystemExit(f"{left[0]} does not say which repo and revision it is of: "
+                                 "use another --out-dir, or delete it")
+    if has is not None and has != want:
+        raise SystemExit(f"{args.out_dir} holds {has.get('repo')}@{has.get('revision')}, not "
+                         f"{args.repo}@{args.revision}: use another --out-dir")
+    if not os.path.exists(stamp):
+        os.makedirs(meta_dir, exist_ok=True)
+        with open(stamp + ".part", "w") as f:
+            json.dump(want, f)
+        os.rename(stamp + ".part", stamp)
+
+
 class Source:
     """Checkpoint config, weight map, tokenizer files, and cached Engram metadata (local --src or HF .meta cache)."""
 
     def __init__(self, args: argparse.Namespace):
         self.args = args
         self.base_url = f"https://huggingface.co/{args.repo}/resolve/{args.revision}"
+        claim_out_dir(args)
         self.meta_dir = os.path.join(args.out_dir, ".meta")
-        os.makedirs(self.meta_dir, exist_ok=True)
+        # (what is derived from a local checkpoint is that directory's: another --src reads its own)
+        self.derived = "" if not args.src else \
+            f"src-{hashlib.sha256(os.path.realpath(args.src).encode()).hexdigest()[:16]}-"
         self.cfg = self.load_json("config.json")
         self.idx = self.load_json("model.safetensors.index.json")["weight_map"]
         self.tok_json = self.load_json("tokenizer.json")
@@ -886,7 +926,7 @@ class Source:
         return t["dtype"], list(t["shape"]), self.read_range(key, 0, e - s)
 
     def load_engram_meta(self) -> dict:
-        cache = os.path.join(self.meta_dir, "engram_meta.json")
+        cache = os.path.join(self.meta_dir, self.derived + "engram_meta.json")
         if os.path.exists(cache):
             with open(cache) as f:
                 return json.load(f)
@@ -949,7 +989,7 @@ class Source:
     def load_norm_queries(self) -> dict[str, np.ndarray]:
         """Preload tiny engram_layer.norm_query.{0..hc-1}.weight vectors (96 KB total) so cross-shard norm_key *
         norm_query works cleanly even under --delete-source."""
-        cache = os.path.join(self.meta_dir, "engram_norm_query.npz")
+        cache = os.path.join(self.meta_dir, self.derived + "engram_norm_query.npz")
         hc = int(self.tc["hc_mult"])
         D = int(self.tc["hidden_size"])
         want = [f"model.layers.{l}.engram_layer.norm_query.{c}.weight"
@@ -1394,7 +1434,6 @@ def stream_engram_layer(src: Source, layer_idx: int, key: str, shard: str, engra
 
 
 def run_convert(args: argparse.Namespace) -> None:
-    os.makedirs(args.out_dir, exist_ok=True)
     src = Source(args)
     cx = ShardContext(src)
     print(f"[meta] Hy4.1-flash-INT4: {len(src.eg_meta['ple_layers'])} Engram layers, "

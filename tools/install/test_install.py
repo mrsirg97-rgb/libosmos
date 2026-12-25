@@ -366,7 +366,7 @@ class Manifest(unittest.TestCase):
         hy41 = m["packs"]["hy4.1-flash"]  # 0.38.0: Tencent Hy4.1-flash lossless INT4 + osmos-picks.bin + DFly2.1 drafter
         self.assertEqual((hy41["shards"], hy41["gpu_gib"], hy41["table"], hy41["picks"], hy41["drafter"],
                           hy41["drafter_kind"], hy41["overlay"]),
-                         (["hy4.1-int4-1", "hy4.1-int4-2"], 18, None, "hy4.1-int4-picks", ["hy4.1-dfly2.1"], "dfly", None))
+                         (["hy4.1-int4-1", "hy4.1-int4-2"], 26, None, "hy4.1-int4-picks", ["hy4.1-dfly2.1"], "dfly", None))
         self.assertEqual((hy41["rig"]["id"], hy41["rig"]["efforts"], hy41["rig"]["effort"], hy41["rig"]["aliases"]),
                          ("hy4.1-flash", ["none", "high"], "high", ["hy4.1", "hy4"]))
         self.assertEqual(hy41["settings"], {"max_context": 1048576, "max_tokens": 4096,
