@@ -78,6 +78,7 @@ Here are the main packs, roughly smallest to largest (all of them support `--ser
 | `nemochonk-nano-liberated-q1` | NemoChonk-Nano 95B (`IQ1_M` + Q4 KV) | 31 GB | 1M | 95B on a single 32 GB GPU |
 | `qwen4-35b-a3b-q4` | Qwen4-35B-A3B (Q4 + SSD Engram) | 65 GB | 1M | Fast multi-agent coding (`-gsq-iq3xxs`, `-fp8`, `osmos35b` also available) |
 | `nemochonk-nano --q8-dense` | NemoChonk-Nano 95B (Mistral 5) | 61.6 GB | 1M | Best all-resident 95B on Strix Halo / 2×5090 |
+| `hy4.1-flash` | Hy4.1-Flash 180B-A12B (lossless INT4 + DFly2.1 + SSD Engram) | 217 GB | 1M | Lossless 180B latent MoE on Strix Halo / 1–2×5090 |
 | `osmos-evo-1214-s --q5k-dense` | DeepSeek-V4.1-1214 768B | 336 GB | 1M | Flagship 768B streamed from NVMe (also `ud-iq1_m-1214`, `osmos-evo-1214`, `ud-q2_k_xl-1214`) |
 
 Run `python3 tools/install/osmos_install.py --list` for the full catalog (including `nemochonk-flash` 422B, `osmos-evo-inkling` 158 GB, `--dflash2`, `--recur`, and `--npu`). For a 100% lossless 502 GB DeepSeek-V4.1-1214 pack from upstream safetensors, see `tools/convert/ds4_lossless_gguf.py`.
