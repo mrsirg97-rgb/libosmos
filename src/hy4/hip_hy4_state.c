@@ -47,19 +47,23 @@ static int hy4_s_parts(const void *seq, const void *head, bool is_mark, bool for
   int n = 0;
   for (int l = 0; l < g->n_layers; l++)
   {
+    uint32_t sd = 0;
+    const Hy4Forward *st = hy4_mgpu_stage_for_layer(f, l, &sd);
+    const Hy4Seq *ss = s->stage_seq[sd] ? s->stage_seq[sd] : s;
+    const int dev = f->n_stages > 1u ? st->device_id : -1;
     if (g->sliding[l])
     {
       if (sw_first)
       {
         if (n + 1 > cap)
           return -1;
-        p[n++] = state_part((uint8_t *)s->cache[l] + (uint64_t)sw_slot0 * row, (uint64_t)sw_first * row);
+        p[n++] = state_part_dev((uint8_t *)ss->cache[l] + (uint64_t)sw_slot0 * row, (uint64_t)sw_first * row, dev);
       }
       if (sw_second)
       {
         if (n + 1 > cap)
           return -1;
-        p[n++] = state_part(s->cache[l], (uint64_t)sw_second * row);
+        p[n++] = state_part_dev(ss->cache[l], (uint64_t)sw_second * row, dev);
       }
     }
     else
@@ -68,14 +72,15 @@ static int hy4_s_parts(const void *seq, const void *head, bool is_mark, bool for
       {
         if (n + 2 > cap)
           return -1;
-        p[n++] = state_part_paged(f->cache_pool[l], (uint64_t)h->pos * row, s->kv.h_pages, cache_page);
-        p[n++] = state_part_paged(f->groups_pool[l], (uint64_t)(h->pos / g->ix_pool) * key, s->kv.h_pages, groups_page);
+        p[n++] = state_part_paged_dev(st->cache_pool[l], (uint64_t)h->pos * row, s->kv.h_pages, cache_page, dev);
+        p[n++] = state_part_paged_dev(st->groups_pool[l], (uint64_t)(h->pos / g->ix_pool) * key, s->kv.h_pages,
+                                      groups_page, dev);
       }
       if (sp_cnt)
       {
         if (n + 1 > cap)
           return -1;
-        p[n++] = state_part((uint8_t *)s->keys[l] + (uint64_t)sp_slot0 * key, (uint64_t)sp_cnt * key);
+        p[n++] = state_part_dev((uint8_t *)ss->keys[l] + (uint64_t)sp_slot0 * key, (uint64_t)sp_cnt * key, dev);
       }
     }
   }
@@ -84,7 +89,7 @@ static int hy4_s_parts(const void *seq, const void *head, bool is_mark, bool for
 
 static bool hy4_s_broken(const void *seq) { return ((const Hy4Seq *)seq)->broken; }
 static void hy4_s_mark_broken(void *seq) { ((Hy4Seq *)seq)->broken = true; }
-static bool hy4_s_drain(const void *seq) { return gpu_stream_drain((void *)((const Hy4Seq *)seq)->f->st); }
+static bool hy4_s_drain(const void *seq) { return hy4_mgpu_drain_all(((const Hy4Seq *)seq)->f); }
 static void hy4_s_reset(void *seq) { (void)hy4_seq_reset((Hy4Seq *)seq, NULL); }
 static KvSeqPages *hy4_s_kv(void *seq) { return &((Hy4Seq *)seq)->kv; }
 
@@ -118,9 +123,16 @@ static const char *hy4_s_check(const void *seq, const void *head, bool is_mark)
 
 static void hy4_s_commit(void *seq, const void *head, bool is_mark)
 {
-  (void)is_mark;
   Hy4Seq *s = seq;
   const Header *h = head;
+  for (uint32_t d = 1; d < s->f->n_stages; d++)
+    if (s->stage_seq[d])
+    {
+      if (!is_mark)
+        s->stage_seq[d]->kv_synced = 0;
+      else if (s->stage_seq[d]->kv_synced > s->kv.n_pages)
+        s->stage_seq[d]->kv_synced = s->kv.n_pages;
+    }
   for (int j = 0; j < HISTORY && h->pos > j; j++)
     s->tokens[(uint32_t)(h->pos - 1 - j) & HY4_TOK_MASK] = h->last[j];
   s->pos = h->pos, s->back = 0, s->prompt_end = 0, s->dkeep = 0, s->broken = false;
