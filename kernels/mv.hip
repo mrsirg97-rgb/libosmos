@@ -142,20 +142,37 @@ bool launch(const void* w, uint32_t rows, uint32_t cols, const float* x, uint32_
       return call_nt<T, NT, k.r, k.u, 1>(w, rows, cols, x, xs, out, s);
     }
   }
-  // BF16 on gfx1151 (cold-DRAM sweep, 0-ULP exact): NT=1 U=8 for >= 2048-col large matrices (and 2048-col rows);
-  // NT=3..4 large tall matrices: U=4 for cols <= 4096 (-20.8% on 19616x3072 NT=4), R=2 U=1 for cols > 4096 (-3.5% on 36864x5632).
+  // BF16 on gfx1151 (cold-DRAM sweep across 1536..18432-col shapes, 0-ULP exact):
+  // NT=1 U=8 (>=1536 cols, >=4M elems); NT=2..4 U=4; NT=5..7 U=2 for cols <= 4096 (else wide_launch >= 16M);
+  // NT=8 U=2 for cols <= 4096 && rows <= 16384, wide_launch for cols > 4096 && >= 16M, else U=1.
   if constexpr (T == quant::kBF16) {
     if (rows <= 128u) return call_nt<T, NT, 1, k.u, 1>(w, rows, cols, x, xs, out, s);
-    if constexpr (NT == 1) {
-      if (cols == kWideCols || (cols >= kWideCols && (uint64_t) rows * cols >= kQ8Wide))
-        return call_nt<T, NT, 1, 8>(w, rows, cols, x, xs, out, s);
-    } else if constexpr (NT == 3 || NT == 4) {
-      if ((uint64_t) rows * cols >= kBf16LargeElems) {
-        if (cols <= kMidCols) return call_nt<T, NT, 1, 4>(w, rows, cols, x, xs, out, s);
-        if (rows >= cols) return call_nt<T, NT, 2, 1>(w, rows, cols, x, xs, out, s);
+    if constexpr (!osmos_cuda) {
+      const uint64_t elems = (uint64_t) rows * cols;
+      if constexpr (NT == 1) {
+        if (cols == kWideCols || (cols >= 1536u && elems >= kQ8Wide))
+          return call_nt<T, NT, 1, 8>(w, rows, cols, x, xs, out, s);
+      } else if constexpr (NT >= 2 && NT <= 4) {
+        if (cols >= 1536u && elems >= kQ8Wide) return call_nt<T, NT, 1, 4>(w, rows, cols, x, xs, out, s);
+      } else if constexpr (NT >= 5 && NT <= 7) {
+        if (cols <= kMidCols && elems >= kQ8Wide) return call_nt<T, NT, 1, 2>(w, rows, cols, x, xs, out, s);
+        if (elems >= kBf16LargeElems) return call_wide<T, 3, NT>(w, rows, cols, x, xs, NT, out, s);
+      } else if constexpr (NT == 8) {
+        if (cols <= kMidCols && rows <= 16384u && elems >= kQ8Wide)
+          return call_nt<T, NT, 1, 2>(w, rows, cols, x, xs, out, s);
+        if (cols > kMidCols && elems >= kBf16LargeElems)
+          return call_wide<T, 3, NT>(w, rows, cols, x, xs, NT, out, s);
       }
-    } else if constexpr (!osmos_cuda && NT >= 5) {
-      if ((uint64_t) rows * cols >= kBf16LargeElems) return call_wide<T, 3, NT>(w, rows, cols, x, xs, NT, out, s);
+    } else {
+      if constexpr (NT == 1) {
+        if (cols == kWideCols || (cols >= kWideCols && (uint64_t) rows * cols >= kQ8Wide))
+          return call_nt<T, NT, 1, 8>(w, rows, cols, x, xs, out, s);
+      } else if constexpr (NT == 3 || NT == 4) {
+        if ((uint64_t) rows * cols >= kBf16LargeElems) {
+          if (cols <= kMidCols) return call_nt<T, NT, 1, 4>(w, rows, cols, x, xs, out, s);
+          if (rows >= cols) return call_nt<T, NT, 2, 1>(w, rows, cols, x, xs, out, s);
+        }
+      }
     }
   }
 #if !defined(__CUDACC__)
@@ -275,6 +292,24 @@ bool launch(const void* w, uint32_t rows, uint32_t cols, const float* x, uint32_
     if constexpr (NT == 8)
       if (rows >= cols) return call_nt<T, NT, 1, 2>(w, rows, cols, x, xs, out, s);
   }
+  // FP8_128 matrices on gfx1151 (cold-DRAM sweep on Hy4.1-flash-INT4 shapes, 0-ULP exact):
+  // NT=1 U=2 (>=2048 cols), NT=2 U=4 (>=2048 cols), NT=3..4 U=2 tall >=2048 cols,
+  // NT=5..7 wide R=3 for wide cols >= 4096 else U=2, NT=8 wide R=3 for >=2048 cols else R=2 U=1.
+  if constexpr (!osmos_cuda && T == quant::kFP8_128) {
+    if constexpr (NT == 1) {
+      if (cols >= kWideCols) return call_nt<T, NT, 1, 2>(w, rows, cols, x, xs, out, s);
+    } else if constexpr (NT == 2) {
+      if (cols >= kWideCols) return call_nt<T, NT, 1, 4>(w, rows, cols, x, xs, out, s);
+    } else if constexpr (NT == 3 || NT == 4) {
+      if (rows > cols && cols >= kWideCols) return call_nt<T, NT, 1, 2>(w, rows, cols, x, xs, out, s);
+    } else if constexpr (NT >= 5 && NT <= 7) {
+      if (cols >= kMidCols) return call_wide<T, 3, NT>(w, rows, cols, x, xs, NT, out, s);
+      return call_nt<T, NT, 1, 2>(w, rows, cols, x, xs, out, s);
+    } else if constexpr (NT == 8) {
+      if (cols >= kWideCols) return call_wide<T, 3, NT>(w, rows, cols, x, xs, NT, out, s);
+      return call_nt<T, NT, 2, 1>(w, rows, cols, x, xs, out, s);
+    }
+  }
   return call_nt<T, NT, k.r, k.u>(w, rows, cols, x, xs, out, s);
 }
 
@@ -292,9 +327,13 @@ bool by_tokens(const void* w, uint32_t rows, uint32_t cols, const float* x, uint
       if (rows <= (uint32_t) kNarrow.r) return mv::narrow_launch<T, kNarrow.r, 1, 4>(w, rows, cols, x, xs, n_tok, out.y, out.ys, s);
     }
     if constexpr (T == quant::kF32) return call_wide<T, kWideF32.r, kWideF32.nw>(w, rows, cols, x, xs, n_tok, out, s);
-    if constexpr (T == quant::kQ8_0 || T == quant::kBF16 || T == quant::kMXFP8) {
+    if constexpr (T == quant::kQ8_0 || T == quant::kBF16 || T == quant::kMXFP8 || T == quant::kFP8_128) {
       switch (pick_wide_opt(n_tok)) {
-        case 24: return call_wide<T, kWideQ8_24.r, kWideQ8_24.nw>(w, rows, cols, x, xs, n_tok, out, s);
+        case 24:
+          if constexpr (!osmos_cuda && T == quant::kFP8_128) {
+            if (rows < cols) return call_wide<T, kWideQ8_16.r, kWideQ8_16.nw>(w, rows, cols, x, xs, n_tok, out, s);
+          }
+          return call_wide<T, kWideQ8_24.r, kWideQ8_24.nw>(w, rows, cols, x, xs, n_tok, out, s);
         case 20:
           if constexpr (T == quant::kQ8_0)
             return call_wide<T, kWideQ8_20.r, kWideQ8_20.nw>(w, rows, cols, x, xs, n_tok, out, s);
@@ -303,6 +342,9 @@ bool by_tokens(const void* w, uint32_t rows, uint32_t cols, const float* x, uint
         case 16:
           if constexpr (T == quant::kQ8_0)
             return call_wide<T, kWideQ8_16.r, kWideQ8_16.nw>(w, rows, cols, x, xs, n_tok, out, s);
+          else if constexpr (!osmos_cuda && T == quant::kFP8_128)
+            return rows < cols ? call_wide<T, kWideQ8_16.r, kWideQ8_16.nw>(w, rows, cols, x, xs, n_tok, out, s)
+                               : call_wide<T, kWide16.r, kWide16.nw>(w, rows, cols, x, xs, n_tok, out, s);
           else
             return call_wide<T, kWide16.r, kWide16.nw>(w, rows, cols, x, xs, n_tok, out, s);
         default: return call_wide<T, kWide12.r, kWide12.nw>(w, rows, cols, x, xs, n_tok, out, s);

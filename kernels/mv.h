@@ -915,9 +915,10 @@ __device__ inline __attribute__((always_inline)) void wide_body(const uint8_t* _
       xl[t][h][c] = s + c < chunks ? ((const float4*) xp)[h] : float4{0, 0, 0, 0};
     }
     const uint32_t c = s + lane;
-    // overlap Q8_0 / Q4_0 / MXFP8 / BF16 / F32 DRAM weight fetch with the xl LDS write + barrier (0-ULP identical)
+    // overlap Q8_0 / Q4_0 / MXFP8 / FP8_128 / BF16 / F32 DRAM weight fetch with the xl LDS write + barrier (0-ULP exact)
     uint16_t qd[R];
     uint8_t qm[R];
+    uint32_t fd[R];
     uint64_t qq[R];
     uint4 bf[R];
     float4 fa[R], fb[R];
@@ -942,6 +943,23 @@ __device__ inline __attribute__((always_inline)) void wide_body(const uint8_t* _
           const uint8_t* b = quant::chunk_at<T>(base[q], rid[q], c, &k);
           qm[q] = b[0];
           __builtin_memcpy(&qq[q], b + q_off, sizeof qq[q]);
+        }
+      }
+    } else if constexpr (T == quant::kFP8_128) {
+      if (c < chunks) {
+        const uint32_t q_off = 4u + (uint32_t) (lane & 15) * quant::kChunk;
+#pragma unroll
+        for (int q = 0; q < R; q++) {
+          int k;
+          const uint8_t* b = quant::chunk_at<T>(base[q], rid[q], c, &k);
+          if constexpr (osmos_cuda) {
+            fd[q] = *(const uint32_t*) b;
+            const uint32_t lo = *(const uint32_t*) (b + q_off), hi = *(const uint32_t*) (b + q_off + 4u);
+            qq[q] = (uint64_t) lo | ((uint64_t) hi << 32);
+          } else {
+            __builtin_memcpy(&fd[q], b, sizeof fd[q]);
+            __builtin_memcpy(&qq[q], b + q_off, sizeof qq[q]);
+          }
         }
       }
     } else if constexpr (T == quant::kBF16) {
@@ -996,6 +1014,24 @@ __device__ inline __attribute__((always_inline)) void wide_body(const uint8_t* _
 #pragma unroll
           for (int j = 0; j < 4; j++) v[q][4 + j] = quant::mul(d, rnd::e4m3_value((w1 >> (8 * j)) & 0xFFu));
         }
+      } else if constexpr (T == quant::kFP8_128) {
+#pragma unroll
+        for (int q = 0; q < R; q++) {
+          const float d = __uint_as_float(fd[q]);
+          const uint32_t w0 = (uint32_t) qq[q], w1 = (uint32_t) (qq[q] >> 32);
+          if constexpr (osmos_cuda) {
+            float f0, f1;
+            rnd::e4m3x2_to_f32((uint16_t) w0, f0, f1), v[q][0] = quant::mul(d, f0), v[q][1] = quant::mul(d, f1);
+            rnd::e4m3x2_to_f32((uint16_t) (w0 >> 16), f0, f1), v[q][2] = quant::mul(d, f0), v[q][3] = quant::mul(d, f1);
+            rnd::e4m3x2_to_f32((uint16_t) w1, f0, f1), v[q][4] = quant::mul(d, f0), v[q][5] = quant::mul(d, f1);
+            rnd::e4m3x2_to_f32((uint16_t) (w1 >> 16), f0, f1), v[q][6] = quant::mul(d, f0), v[q][7] = quant::mul(d, f1);
+          } else {
+#pragma unroll
+            for (int j = 0; j < 4; j++) v[q][j] = quant::mul(d, rnd::e4m3_value((w0 >> (8 * j)) & 0xFFu));
+#pragma unroll
+            for (int j = 0; j < 4; j++) v[q][4 + j] = quant::mul(d, rnd::e4m3_value((w1 >> (8 * j)) & 0xFFu));
+          }
+        }
       } else if constexpr (T == quant::kBF16) {
 #pragma unroll
         for (int q = 0; q < R; q++) {
@@ -1025,8 +1061,8 @@ __device__ inline __attribute__((always_inline)) void wide_body(const uint8_t* _
 #pragma unroll
       for (int t = 0; t < NW; t++) {
         const float4 a = xl[t][0][lane], b = xl[t][1][lane];
-        if constexpr (T == quant::kQ8_0 || T == quant::kQ4_0 || T == quant::kMXFP8 || T == quant::kBF16 ||
-                      (!osmos_cuda && T == quant::kF32)) {
+        if constexpr (T == quant::kQ8_0 || T == quant::kQ4_0 || T == quant::kMXFP8 || T == quant::kFP8_128 ||
+                      T == quant::kBF16 || (!osmos_cuda && T == quant::kF32)) {
           // j-outer q-inner interleaves R independent accumulator chains (enables RDNA3 VOPD dual-issue, 0-ULP exact)
 #pragma unroll
           for (int q = 0; q < R; q++) acc[q][t] = fmaf(v[q][0], a.x, acc[q][t]);

@@ -697,17 +697,21 @@ template <> __device__ inline void decode<kMXFP8>(const uint8_t* b, int k, float
 // block-scaled FP8 matching PyTorch float8_e4m3fn * float32 weight_scale_inv
 template <> __device__ inline void decode<kFP8_128>(const uint8_t* b, int k, float* v) {
   const float d = __uint_as_float(*(const uint32_t*) b);
-  const uint32_t q0 = *(const uint32_t*) (b + 4 + k * kChunk);
-  const uint32_t q1 = *(const uint32_t*) (b + 8 + k * kChunk);
   if constexpr (osmos_cuda) {
+    const uint32_t q0 = *(const uint32_t*) (b + 4 + k * kChunk);
+    const uint32_t q1 = *(const uint32_t*) (b + 8 + k * kChunk);
     float f0, f1;
     rnd::e4m3x2_to_f32((uint16_t) q0, f0, f1), v[0] = mul(d, f0), v[1] = mul(d, f1);
     rnd::e4m3x2_to_f32((uint16_t) (q0 >> 16), f0, f1), v[2] = mul(d, f0), v[3] = mul(d, f1);
     rnd::e4m3x2_to_f32((uint16_t) q1, f0, f1), v[4] = mul(d, f0), v[5] = mul(d, f1);
     rnd::e4m3x2_to_f32((uint16_t) (q1 >> 16), f0, f1), v[6] = mul(d, f0), v[7] = mul(d, f1);
   } else {
-    for (int j = 0; j < 4; j++) v[j] = mul(d, rnd::e4m3_value((uint8_t) (q0 >> (8 * j))));
-    for (int j = 0; j < 4; j++) v[4 + j] = mul(d, rnd::e4m3_value((uint8_t) (q1 >> (8 * j))));
+    const uint64_t q = ld64_u(b + 4 + k * kChunk);
+    const uint32_t q0 = (uint32_t) q, q1 = (uint32_t) (q >> 32);
+#pragma unroll
+    for (int j = 0; j < 4; j++) v[j] = mul(d, rnd::e4m3_value((q0 >> (8 * j)) & 0xFFu));
+#pragma unroll
+    for (int j = 0; j < 4; j++) v[4 + j] = mul(d, rnd::e4m3_value((q1 >> (8 * j)) & 0xFFu));
   }
 }
 

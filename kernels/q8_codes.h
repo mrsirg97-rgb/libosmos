@@ -282,15 +282,24 @@ template <> __device__ inline void codes<quant::kQ4_0>(const uint8_t* b, int, Co
 }
 // Q4_128: d (code - 8) with 4 signed int8s unpacked directly in [-8..+7] (zero cross-byte carry -> kPlainZeroOff)
 __device__ inline int q4_s8(uint32_t u) {
-  return (int) ((u & 0x07070707u) | (((~u) & 0x08080808u) * 0x1Fu));
+  return (int) (((u & 0x0F0F0F0Fu) + 0x78787878u) ^ 0x80808080u);
 }
 template <> __device__ inline void codes<quant::kQ4_128>(const uint8_t* b, int j, Codes& c) {
+#if !defined(__CUDACC__)
+  uint4 q;
+  __builtin_memcpy(&q, b + 4 + 16 * j, sizeof q);
+  c.w[0] = q4_s8(q.x), c.w[4] = q4_s8(q.x >> 4);
+  c.w[1] = q4_s8(q.y), c.w[5] = q4_s8(q.y >> 4);
+  c.w[2] = q4_s8(q.z), c.w[6] = q4_s8(q.z >> 4);
+  c.w[3] = q4_s8(q.w), c.w[7] = q4_s8(q.w >> 4);
+#else
   const uint32_t* qp = (const uint32_t*) (b + 4 + 16 * j);
 #pragma unroll
   for (int t = 0; t < 4; t++) {
     const uint32_t w = qp[t];
     c.w[t] = q4_s8(w), c.w[4 + t] = q4_s8(w >> 4);
   }
+#endif
   const float d = __uint_as_float(*(const uint32_t*) b);
   plain(c, d, d, 0);
 }
