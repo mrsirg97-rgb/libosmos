@@ -192,6 +192,7 @@ bool hy4_seq_draft_all(Hy4Forward *f, Hy4Seq *const *s, const int32_t *y, uint32
                           .out = d->olat + r0 * H * lat,
                           .keys = {.k = df->cache_pool[tl],
                                    .v = df->cache_pool[tl],
+                                   .n_keys = (uint32_t)anchor + R,
                                    .sel = d->sel + r0 * d->cap,
                                    .npick = d->n_sel + r0,
                                    .stride = d->cap,

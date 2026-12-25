@@ -184,6 +184,7 @@ static bool attention_slice(Hy4Forward *f, const Hy4Run *run, uint32_t runs, con
     void *cache = sw ? s->cache[l] : f->cache_pool[l];
     const int32_t *bt = sw ? NULL : s->kv.d_pages;
     kv_runs[r] = (Hy4KvRun){kva + o * row, pos + o, cache, m, bt, sw ? 0u : KV_PAGE_TOKENS};
+    const int32_t last_p = pin_pos[o + m - 1];
     asteps[r] = (AttnStep){.q = qa_buf + o * H * row,
                            .n_tok = m,
                            .pos = pos + o,
@@ -192,6 +193,7 @@ static bool attention_slice(Hy4Forward *f, const Hy4Run *run, uint32_t runs, con
                            .read = read,
                            .keys = {.k = cache,
                                     .v = cache,
+                                    .n_keys = last_p >= 0 ? (uint32_t)last_p + 1u : 0u,
                                     .sel = sw ? NULL : f->sel + o * top,
                                     .npick = sw ? NULL : f->n_sel + o,
                                     .stride = sw ? 0 : top,

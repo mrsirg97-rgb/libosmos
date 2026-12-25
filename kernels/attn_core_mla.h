@@ -747,7 +747,7 @@ struct MlaBatch {
   MlaTok t[N];
 };
 
-template <uint32_t N, uint32_t ROW_MAX, uint32_t WAVES>
+template <uint32_t N, uint32_t ROW_MAX, uint32_t WAVES, uint32_t HPW = 1>
 __global__ __launch_bounds__(WAVES * 32) void mla_split_many_kernel(MlaBatch<N> b, uint32_t slots, uint32_t page_shift,
                                                                     bool q8, uint32_t heads, uint32_t latent,
                                                                     uint32_t rope_dim, uint32_t window, uint32_t pool,
@@ -755,16 +755,29 @@ __global__ __launch_bounds__(WAVES * 32) void mla_split_many_kernel(MlaBatch<N> 
                                                                     float* __restrict__ part_o,
                                                                     float2* __restrict__ part_ml) {
   constexpr uint32_t kT = WAVES * 32;
+  constexpr uint32_t kBlkH = WAVES * HPW;
   __shared__ __attribute__((aligned(16))) float tile[kTileKeys][ROW_MAX];
   __shared__ int64_t srows[kSplitKeys];
   const uint32_t split = blockIdx.x, g = blockIdx.y, ti = blockIdx.z, row = latent + rope_dim;
   const MlaTok& tk = b.t[ti];
   const Keys keys = keys_of(0, tk.pos, window, tk.sel, tk.n_sel, tk.sel_cap, pool, slots, tk.pages, page_shift);
   const uint32_t k0 = split * kSplitKeys;
-  const uint32_t wave = threadIdx.x / kLanes, lane = threadIdx.x % kLanes, h = g * WAVES + wave;
-  const bool live = h < heads;
+  const uint32_t wave = threadIdx.x / kLanes, lane = threadIdx.x % kLanes;
+  uint32_t hs[HPW];
+  bool live[HPW];
+  bool any_live = false;
+#pragma unroll
+  for (uint32_t hi = 0; hi < HPW; hi++) {
+    hs[hi] = g * kBlkH + hi * WAVES + wave;
+    live[hi] = hs[hi] < heads;
+    any_live |= live[hi];
+  }
   if (k0 >= keys.n) {
-    if (live && lane == 0) part_ml[((uint64_t) ti * heads + h) * splits + split] = make_float2(-INFINITY, 0.0f);
+    if (lane == 0) {
+#pragma unroll
+      for (uint32_t hi = 0; hi < HPW; hi++)
+        if (live[hi]) part_ml[((uint64_t) ti * heads + hs[hi]) * splits + split] = make_float2(-INFINITY, 0.0f);
+    }
     return;
   }
   const uint32_t k1 = k0 + kSplitKeys < keys.n ? k0 + kSplitKeys : keys.n;
@@ -772,16 +785,20 @@ __global__ __launch_bounds__(WAVES * 32) void mla_split_many_kernel(MlaBatch<N> 
   if (threadIdx.x < nsplit) srows[threadIdx.x] = keys.row(k0 + threadIdx.x);
   constexpr uint32_t kQ4 = (ROW_MAX + 4 * kLanes - 1) / (4 * kLanes);
   constexpr uint32_t kO4 = HY4_MLA_MAX_LATENT / (4 * kLanes);
-  float4 q[kQ4], o[kO4];
-  float m = -INFINITY, l = 0.0f;
-  const float* qh = tk.qa + (uint64_t) (live ? h : 0) * row;
+  float4 q[HPW][kQ4], o[HPW][kO4];
+  float m[HPW], l[HPW];
 #pragma unroll
-  for (uint32_t j = 0; j < kQ4; j++) {
-    const uint32_t d = 4 * (lane + kLanes * j);
-    q[j] = d < row ? *(const float4*) (qh + d) : make_float4(0, 0, 0, 0);
+  for (uint32_t hi = 0; hi < HPW; hi++) {
+    m[hi] = -INFINITY, l[hi] = 0.0f;
+    const float* qh = tk.qa + (uint64_t) (live[hi] ? hs[hi] : 0) * row;
+#pragma unroll
+    for (uint32_t j = 0; j < kQ4; j++) {
+      const uint32_t d = 4 * (lane + kLanes * j);
+      q[hi][j] = d < row ? *(const float4*) (qh + d) : make_float4(0, 0, 0, 0);
+    }
+#pragma unroll
+    for (uint32_t j = 0; j < kO4; j++) o[hi][j] = make_float4(0, 0, 0, 0);
   }
-#pragma unroll
-  for (uint32_t j = 0; j < kO4; j++) o[j] = make_float4(0, 0, 0, 0);
   __syncthreads();
   const uint64_t rb = mla_row_bytes(latent, rope_dim, q8);
   const uint32_t lb = latent / 32, r4 = rope_dim / 4;
@@ -798,9 +815,14 @@ __global__ __launch_bounds__(WAVES * 32) void mla_split_many_kernel(MlaBatch<N> 
       if (i < nt * lb * 8) {
         const uint32_t kk = i / (lb * 8), bl = (i / 8) % lb, c = i % 8;
         const uint8_t* blk = tk.cache + (uint64_t) srows[kbase + kk] * rb + (uint64_t) bl * 34;
-        pd[it] = *(const _Float16*) blk;
-        const uint16_t* w = (const uint16_t*) (blk + 2 + 4 * c);
-        pq[it] = (uint32_t) w[0] | ((uint32_t) w[1] << 16);
+        if constexpr (!osmos_cuda) {
+          __builtin_memcpy(&pd[it], blk, sizeof pd[it]);
+          __builtin_memcpy(&pq[it], blk + 2 + 4 * c, sizeof pq[it]);
+        } else {
+          pd[it] = *(const _Float16*) blk;
+          const uint16_t* w = (const uint16_t*) (blk + 2 + 4 * c);
+          pq[it] = (uint32_t) w[0] | ((uint32_t) w[1] << 16);
+        }
       }
     }
     if (threadIdx.x < nt * r4) {
@@ -839,76 +861,147 @@ __global__ __launch_bounds__(WAVES * 32) void mla_split_many_kernel(MlaBatch<N> 
     __syncthreads();
     if (q8 && kt + kTileKeys < k1)
       fetch_q8(kt + kTileKeys, k1 - (kt + kTileKeys) < kTileKeys ? k1 - (kt + kTileKeys) : kTileKeys);
-    if (!live) continue;
-    float a[kTileKeys];
+    if (!any_live) continue;
+    float a[HPW][kTileKeys];
 #pragma unroll
-    for (uint32_t kk = 0; kk < kTileKeys; kk++) a[kk] = 0.0f;
+    for (uint32_t hi = 0; hi < HPW; hi++)
+#pragma unroll
+      for (uint32_t kk = 0; kk < kTileKeys; kk++) a[hi][kk] = 0.0f;
 #pragma unroll
     for (uint32_t j = 0; j < kQ4; j++) {
       const uint32_t d = 4 * (lane + kLanes * j);
       if (d < row) {
-        const float4 qj = q[j];
 #pragma unroll
         for (uint32_t kk = 0; kk < kTileKeys; kk++) {
           const float4 k4 = *(const float4*) &tile[kk][d];
-          a[kk] = fmaf(qj.x, k4.x, a[kk]), a[kk] = fmaf(qj.y, k4.y, a[kk]);
-          a[kk] = fmaf(qj.z, k4.z, a[kk]), a[kk] = fmaf(qj.w, k4.w, a[kk]);
-        }
-      }
-    }
-    uint32_t live_n = kTileKeys;
+          if constexpr (HPW > 1) {
 #pragma unroll
-    for (uint32_t off = kLanes / 2; off >= kLanes / kTileKeys; off >>= 1) {
-      const bool upper = lane & off;
-      live_n >>= 1;
+            for (uint32_t hi = 0; hi < HPW; hi++) a[hi][kk] = fmaf(q[hi][j].x, k4.x, a[hi][kk]);
 #pragma unroll
-      for (uint32_t i = 0; i < kTileKeys / 2; i++) {
-        if (i >= live_n) break;
-        const float send = upper ? a[i] : a[i + live_n], keep = upper ? a[i + live_n] : a[i];
-        a[i] = keep + __shfl_xor(send, off, kLanes);
-      }
-    }
+            for (uint32_t hi = 0; hi < HPW; hi++) a[hi][kk] = fmaf(q[hi][j].y, k4.y, a[hi][kk]);
 #pragma unroll
-    for (uint32_t off = kLanes / kTileKeys / 2; off > 0; off >>= 1) a[0] += __shfl_xor(a[0], off, kLanes);
-    float mt = m, sc_lane = -INFINITY;
+            for (uint32_t hi = 0; hi < HPW; hi++) a[hi][kk] = fmaf(q[hi][j].z, k4.z, a[hi][kk]);
 #pragma unroll
-    for (uint32_t kk = 0; kk < kTileKeys; kk++) {
-      const float dot = __shfl(a[0], (int) (kk * (kLanes / kTileKeys)), kLanes);
-      const float sv = kk < nt ? dot * scale : -INFINITY;
-      mt = fmaxf(mt, sv);
-      if (lane == kk) sc_lane = sv;
-    }
-    const float alpha = mt == -INFINITY ? 1.0f : expf(m - mt);
-    l *= alpha;
-    const float p_lane = (lane < nt) ? (mt == -INFINITY ? 0.0f : expf(sc_lane - mt)) : 0.0f;
-#pragma unroll
-    for (uint32_t j = 0; j < kO4; j++) o[j].x *= alpha, o[j].y *= alpha, o[j].z *= alpha, o[j].w *= alpha;
-#pragma unroll
-    for (uint32_t kk = 0; kk < kTileKeys; kk++) {
-      const float p = __shfl(p_lane, (int) kk, kLanes);
-      if (kk < nt) {
-        l += p;
-#pragma unroll
-        for (uint32_t j = 0; j < kO4; j++) {
-          const uint32_t d = 4 * (lane + kLanes * j);
-          if (d < latent) {
-            const float4 v4 = *(const float4*) &tile[kk][d];
-            o[j].x = fmaf(p, v4.x, o[j].x), o[j].y = fmaf(p, v4.y, o[j].y);
-            o[j].z = fmaf(p, v4.z, o[j].z), o[j].w = fmaf(p, v4.w, o[j].w);
+            for (uint32_t hi = 0; hi < HPW; hi++) a[hi][kk] = fmaf(q[hi][j].w, k4.w, a[hi][kk]);
+          } else {
+            const float4 qj = q[0][j];
+            a[0][kk] = fmaf(qj.x, k4.x, a[0][kk]), a[0][kk] = fmaf(qj.y, k4.y, a[0][kk]);
+            a[0][kk] = fmaf(qj.z, k4.z, a[0][kk]), a[0][kk] = fmaf(qj.w, k4.w, a[0][kk]);
           }
         }
       }
     }
-    m = mt;
-  }
-  if (!live) return;
-  const uint64_t idx = ((uint64_t) ti * heads + h) * splits + split;
-  if (lane == 0) part_ml[idx] = make_float2(m, l);
-  float* po = part_o + idx * latent;
+    float p_lane[HPW];
 #pragma unroll
-  for (uint32_t j = 0; j < kO4; j++) {
-    const uint32_t d = 4 * (lane + kLanes * j);
-    if (d < latent) *(float4*) (po + d) = o[j];
+    for (uint32_t hi = 0; hi < HPW; hi++) {
+      uint32_t live_n = kTileKeys;
+#pragma unroll
+      for (uint32_t off = kLanes / 2; off >= kLanes / kTileKeys; off >>= 1) {
+        const bool upper = lane & off;
+        live_n >>= 1;
+#pragma unroll
+        for (uint32_t i = 0; i < kTileKeys / 2; i++) {
+          if (i >= live_n) break;
+          const float send = upper ? a[hi][i] : a[hi][i + live_n], keep = upper ? a[hi][i + live_n] : a[hi][i];
+          a[hi][i] = keep + __shfl_xor(send, off, kLanes);
+        }
+      }
+#pragma unroll
+      for (uint32_t off = kLanes / kTileKeys / 2; off > 0; off >>= 1) a[hi][0] += __shfl_xor(a[hi][0], off, kLanes);
+      float mt = m[hi], sc_lane = -INFINITY;
+#pragma unroll
+      for (uint32_t kk = 0; kk < kTileKeys; kk++) {
+        const float dot = __shfl(a[hi][0], (int) (kk * (kLanes / kTileKeys)), kLanes);
+        const float sv = kk < nt ? dot * scale : -INFINITY;
+        mt = fmaxf(mt, sv);
+        if (lane == kk) sc_lane = sv;
+      }
+      const float alpha = mt == -INFINITY ? 1.0f : expf(m[hi] - mt);
+      l[hi] *= alpha;
+      p_lane[hi] = (lane < nt) ? (mt == -INFINITY ? 0.0f : expf(sc_lane - mt)) : 0.0f;
+#pragma unroll
+      for (uint32_t j = 0; j < kO4; j++)
+        o[hi][j].x *= alpha, o[hi][j].y *= alpha, o[hi][j].z *= alpha, o[hi][j].w *= alpha;
+      m[hi] = mt;
+    }
+    if constexpr (HPW > 1) {
+      if (nt == kTileKeys && latent == HY4_MLA_MAX_LATENT) {
+#pragma unroll
+        for (uint32_t kk = 0; kk < kTileKeys; kk++) {
+          float ps[HPW];
+#pragma unroll
+          for (uint32_t hi = 0; hi < HPW; hi++) {
+            ps[hi] = __shfl(p_lane[hi], (int) kk, kLanes);
+            l[hi] += ps[hi];
+          }
+#pragma unroll
+          for (uint32_t j = 0; j < kO4; j++) {
+            const uint32_t d = 4 * (lane + kLanes * j);
+            const float4 v4 = *(const float4*) &tile[kk][d];
+#pragma unroll
+            for (uint32_t hi = 0; hi < HPW; hi++) o[hi][j].x = fmaf(ps[hi], v4.x, o[hi][j].x);
+#pragma unroll
+            for (uint32_t hi = 0; hi < HPW; hi++) o[hi][j].y = fmaf(ps[hi], v4.y, o[hi][j].y);
+#pragma unroll
+            for (uint32_t hi = 0; hi < HPW; hi++) o[hi][j].z = fmaf(ps[hi], v4.z, o[hi][j].z);
+#pragma unroll
+            for (uint32_t hi = 0; hi < HPW; hi++) o[hi][j].w = fmaf(ps[hi], v4.w, o[hi][j].w);
+          }
+        }
+      } else {
+#pragma unroll
+        for (uint32_t kk = 0; kk < kTileKeys; kk++) {
+          float ps[HPW];
+#pragma unroll
+          for (uint32_t hi = 0; hi < HPW; hi++) ps[hi] = __shfl(p_lane[hi], (int) kk, kLanes);
+          if (kk < nt) {
+#pragma unroll
+            for (uint32_t hi = 0; hi < HPW; hi++) l[hi] += ps[hi];
+#pragma unroll
+            for (uint32_t j = 0; j < kO4; j++) {
+              const uint32_t d = 4 * (lane + kLanes * j);
+              if (d < latent) {
+                const float4 v4 = *(const float4*) &tile[kk][d];
+#pragma unroll
+                for (uint32_t hi = 0; hi < HPW; hi++) {
+                  o[hi][j].x = fmaf(ps[hi], v4.x, o[hi][j].x), o[hi][j].y = fmaf(ps[hi], v4.y, o[hi][j].y);
+                  o[hi][j].z = fmaf(ps[hi], v4.z, o[hi][j].z), o[hi][j].w = fmaf(ps[hi], v4.w, o[hi][j].w);
+                }
+              }
+            }
+          }
+        }
+      }
+    } else {
+#pragma unroll
+      for (uint32_t kk = 0; kk < kTileKeys; kk++) {
+        const float p = __shfl(p_lane[0], (int) kk, kLanes);
+        if (kk < nt) {
+          l[0] += p;
+#pragma unroll
+          for (uint32_t j = 0; j < kO4; j++) {
+            const uint32_t d = 4 * (lane + kLanes * j);
+            if (d < latent) {
+              const float4 v4 = *(const float4*) &tile[kk][d];
+              o[0][j].x = fmaf(p, v4.x, o[0][j].x), o[0][j].y = fmaf(p, v4.y, o[0][j].y);
+              o[0][j].z = fmaf(p, v4.z, o[0][j].z), o[0][j].w = fmaf(p, v4.w, o[0][j].w);
+            }
+          }
+        }
+      }
+    }
+  }
+#pragma unroll
+  for (uint32_t hi = 0; hi < HPW; hi++) {
+    if (!live[hi]) continue;
+    const uint64_t idx = ((uint64_t) ti * heads + hs[hi]) * splits + split;
+    if (lane == 0) part_ml[idx] = make_float2(m[hi], l[hi]);
+    float* po = part_o + idx * latent;
+#pragma unroll
+    for (uint32_t j = 0; j < kO4; j++) {
+      const uint32_t d = 4 * (lane + kLanes * j);
+      if (d < latent) *(float4*) (po + d) = o[hi][j];
+    }
   }
 }
 
@@ -965,6 +1058,21 @@ __global__ __launch_bounds__(kMergeThreads) void mla_merge_many_kernel(
   }
 }
 
+inline uint32_t pick_tok_chunk(uint32_t heads, uint32_t splits, uint32_t latent) {
+  if constexpr (!osmos_cuda) {
+    // Keep split partials (part_o) inside gfx1151's 32 MiB MALL cache (<= 20 MiB budget):
+    // sparse H=32 splits=64 -> chunk=4 (16 MiB), SWA H=64 splits=16 -> chunk=8 (16 MiB), short -> 16.
+    constexpr uint64_t kMallBudget = 20ull << 20;
+    const uint64_t per_tok = (uint64_t) heads * splits * latent * 4u;
+    if (per_tok) {
+      const uint64_t fit = kMallBudget / per_tok;
+      if (fit < 8u) return 4u;
+      if (fit < kTokChunk) return 8u;
+    }
+  }
+  return kTokChunk;
+}
+
 template <uint32_t N>
 inline bool launch_many_n(const MlaTok* toks, uint32_t nt, uint32_t splits, uint32_t slots, uint32_t page_shift,
                           bool q8, uint32_t heads, uint32_t latent, uint32_t rope_dim, uint32_t window, uint32_t pool,
@@ -974,21 +1082,31 @@ inline bool launch_many_n(const MlaTok* toks, uint32_t nt, uint32_t splits, uint
   float* part_o = scratch;
   float2* part_ml = (float2*) (scratch + (uint64_t) nt * heads * splits * latent);
   const bool narrow = latent + rope_dim <= kMlaRow;
-  if constexpr (N == 1) {
+  if constexpr (!osmos_cuda) {
     if (narrow && heads >= 16)
-      mla_split_many_kernel<N, kMlaRow, 16><<<dim3(splits, (heads + 15) / 16, nt), 512, 0, s>>>(
+      mla_split_many_kernel<N, kMlaRow, 8, 2><<<dim3(splits, (heads + 15) / 16, nt), 256, 0, s>>>(
           b, slots, page_shift, q8, heads, latent, rope_dim, window, pool, scale, splits, part_o, part_ml);
     else if (narrow)
-      mla_split_many_kernel<N, kMlaRow, 8><<<dim3(splits, (heads + 7) / 8, nt), 256, 0, s>>>(
+      mla_split_many_kernel<N, kMlaRow, 8, 1><<<dim3(splits, (heads + 7) / 8, nt), 256, 0, s>>>(
           b, slots, page_shift, q8, heads, latent, rope_dim, window, pool, scale, splits, part_o, part_ml);
     else
-      mla_split_many_kernel<N, kRowMax, 8><<<dim3(splits, (heads + 7) / 8, nt), 256, 0, s>>>(
+      mla_split_many_kernel<N, kRowMax, 8, 1><<<dim3(splits, (heads + 7) / 8, nt), 256, 0, s>>>(
+          b, slots, page_shift, q8, heads, latent, rope_dim, window, pool, scale, splits, part_o, part_ml);
+  } else if constexpr (N == 1) {
+    if (narrow && heads >= 16)
+      mla_split_many_kernel<N, kMlaRow, 16, 1><<<dim3(splits, (heads + 15) / 16, nt), 512, 0, s>>>(
+          b, slots, page_shift, q8, heads, latent, rope_dim, window, pool, scale, splits, part_o, part_ml);
+    else if (narrow)
+      mla_split_many_kernel<N, kMlaRow, 8, 1><<<dim3(splits, (heads + 7) / 8, nt), 256, 0, s>>>(
+          b, slots, page_shift, q8, heads, latent, rope_dim, window, pool, scale, splits, part_o, part_ml);
+    else
+      mla_split_many_kernel<N, kRowMax, 8, 1><<<dim3(splits, (heads + 7) / 8, nt), 256, 0, s>>>(
           b, slots, page_shift, q8, heads, latent, rope_dim, window, pool, scale, splits, part_o, part_ml);
   } else if (narrow) {
-    mla_split_many_kernel<N, kMlaRow, 8><<<dim3(splits, (heads + 7) / 8, nt), 256, 0, s>>>(
+    mla_split_many_kernel<N, kMlaRow, 8, 1><<<dim3(splits, (heads + 7) / 8, nt), 256, 0, s>>>(
         b, slots, page_shift, q8, heads, latent, rope_dim, window, pool, scale, splits, part_o, part_ml);
   } else {
-    mla_split_many_kernel<N, kRowMax, 8><<<dim3(splits, (heads + 7) / 8, nt), 256, 0, s>>>(
+    mla_split_many_kernel<N, kRowMax, 8, 1><<<dim3(splits, (heads + 7) / 8, nt), 256, 0, s>>>(
         b, slots, page_shift, q8, heads, latent, rope_dim, window, pool, scale, splits, part_o, part_ml);
   }
   if (!ok()) return false;
@@ -1064,9 +1182,10 @@ inline bool run(const float* qa, const void* cache, uint32_t slots, bool q8, con
                                 : sel ? (sel_cap * pool < cap_k ? sel_cap * pool : cap_k)
                                       : cap_k;
   const uint32_t splits = (max_k + kSplitKeys - 1) / kSplitKeys;
+  const uint32_t tok_chunk = pick_tok_chunk(heads, splits, latent);
   MlaTok buf[kTokChunk];
-  for (uint32_t t0 = 0; t0 < n_tok; t0 += kTokChunk) {
-    const uint32_t m = n_tok - t0 < kTokChunk ? n_tok - t0 : kTokChunk;
+  for (uint32_t t0 = 0; t0 < n_tok; t0 += tok_chunk) {
+    const uint32_t m = n_tok - t0 < tok_chunk ? n_tok - t0 : tok_chunk;
     for (uint32_t i = 0; i < m; i++) {
       const uint32_t t = t0 + i;
       buf[i] = {qa + (uint64_t) t * heads * row,
@@ -1112,6 +1231,17 @@ inline bool run_many(const AttnCoreDesc& d, const AttnStep* steps, uint32_t n_st
     return r;
   };
   const uint32_t cap_k = d.max_keys && d.max_keys < HY4_MLA_MAX_KEYS ? d.max_keys : HY4_MLA_MAX_KEYS;
+  uint32_t all_max_k = 0;
+  for (uint32_t i = 0; i < n_steps; i++) {
+    const AttnKeys& k = steps[i].keys;
+    const uint32_t step_cap = k.n_keys && k.n_keys < cap_k ? k.n_keys : cap_k;
+    const uint32_t sk = d.window ? (d.window < step_cap ? d.window : step_cap)
+                                 : k.sel ? (k.stride * d.ratio < step_cap ? k.stride * d.ratio : step_cap)
+                                         : step_cap;
+    if (sk > all_max_k) all_max_k = sk;
+  }
+  const uint32_t all_splits = (all_max_k + kSplitKeys - 1) / kSplitKeys;
+  const uint32_t tok_chunk = pick_tok_chunk(d.heads, all_splits ? all_splits : 1u, lat);
   for (uint32_t i = 0; i < n_steps; i++) {
     const AttnStep& stp = steps[i];
     const AttnKeys& k = stp.keys;
@@ -1121,7 +1251,7 @@ inline bool run_many(const AttnCoreDesc& d, const AttnStep* steps, uint32_t n_st
                                  : k.sel ? (k.stride * d.ratio < step_cap ? k.stride * d.ratio : step_cap)
                                          : step_cap;
     for (uint32_t t = 0; t < stp.n_tok; t++) {
-      if (m == kTokChunk && !flush()) return false;
+      if (m == tok_chunk && !flush()) return false;
       buf[m++] = {stp.q + (uint64_t) t * d.heads * row,
                   (const uint8_t*) k.k,
                   k.sel ? k.sel + (uint64_t) t * k.stride : nullptr,

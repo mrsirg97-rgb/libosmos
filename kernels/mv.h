@@ -1035,14 +1035,16 @@ __global__ __launch_bounds__(kWave* WPB) void crelu2_kernel(const uint8_t* __res
 // their x shared through LDS a step of 32 chunks at a time. lane l still sums its chunks l, l + 32, ... of each row in
 // order, 8 fmaf a chunk, then the tree - rows_of's sums, so a token's bits are its own alone. blockIdx.y a tile of NW
 // tokens; a tile past n_tok computes its last token again in the spare places and stores none of them
-template <quant::Type T, int R, int NW, class Out>
+template <quant::Type T, int R, int NW, class Out, bool CoalescedEpi = false>
 __device__ inline __attribute__((always_inline)) void wide_body(const uint8_t* __restrict__ w, uint32_t rows,
                                                                 uint32_t cols, const float* __restrict__ x,
                                                                 uint32_t xs, uint32_t n_tok, Out out,
                                                                 float4 (&xl)[NW][2][kWave]) {
   constexpr int threads = kWave * kWavesPerBlock;
-  const uint32_t t0 = blockIdx.y * NW, row0 = (blockIdx.x * kWavesPerBlock + threadIdx.x / kWave) * R;
-  const int lane = threadIdx.x % kWave;
+  constexpr int kBlkRows = kWavesPerBlock * R;
+  const uint32_t t0 = blockIdx.y * NW, blk_row0 = blockIdx.x * kBlkRows;
+  const int tid = threadIdx.x, wave = tid / kWave, lane = tid % kWave;
+  const uint32_t row0 = blk_row0 + (uint32_t) (wave * R);
   const uint8_t* base[R];  // a row past the end reads row 0 and stores nothing (the wave still joins the barriers)
   uint32_t rid[R];
 #pragma unroll
@@ -1053,12 +1055,36 @@ __device__ inline __attribute__((always_inline)) void wide_body(const uint8_t* _
   for (int q = 0; q < R; q++)
 #pragma unroll
     for (int t = 0; t < NW; t++) acc[q][t] = 0.0f;
+  constexpr bool kBatchXl = !osmos_cuda && T == quant::kBF16 && NW >= 16 && R <= 4;
   for (uint32_t s = 0; s < chunks; s += kWave) {
-    for (int i = threadIdx.x; i < NW * 2 * kWave; i += threads) {
-      const int t = i / (2 * kWave), c = (i / 2) % kWave, h = i % 2;
-      const uint32_t tok = t0 + t < n_tok ? t0 + t : n_tok - 1;
-      const float* xp = x + (uint64_t) tok * xs + (uint64_t) (s + c) * quant::kChunk;
-      xl[t][h][c] = s + c < chunks ? ((const float4*) xp)[h] : float4{0, 0, 0, 0};
+    if constexpr (kBatchXl) {
+      constexpr int kLoadN = (NW * 2 * kWave + threads - 1) / threads;
+      float4 tmp[kLoadN];
+#pragma unroll
+      for (int k = 0; k < kLoadN; k++) {
+        const int i = tid + k * threads;
+        if (i < NW * 2 * kWave) {
+          const int t = i / (2 * kWave), c = (i / 2) % kWave, h = i % 2;
+          const uint32_t tok = t0 + (uint32_t) t < n_tok ? t0 + (uint32_t) t : n_tok - 1u;
+          const float* xp = x + (uint64_t) tok * xs + (uint64_t) (s + (uint32_t) c) * quant::kChunk;
+          tmp[k] = s + (uint32_t) c < chunks ? ((const float4*) xp)[h] : float4{0, 0, 0, 0};
+        }
+      }
+#pragma unroll
+      for (int k = 0; k < kLoadN; k++) {
+        const int i = tid + k * threads;
+        if (i < NW * 2 * kWave) {
+          const int t = i / (2 * kWave), c = (i / 2) % kWave, h = i % 2;
+          xl[t][h][c] = tmp[k];
+        }
+      }
+    } else {
+      for (int i = tid; i < NW * 2 * kWave; i += threads) {
+        const int t = i / (2 * kWave), c = (i / 2) % kWave, h = i % 2;
+        const uint32_t tok = t0 + t < n_tok ? t0 + t : n_tok - 1;
+        const float* xp = x + (uint64_t) tok * xs + (uint64_t) (s + c) * quant::kChunk;
+        xl[t][h][c] = s + c < chunks ? ((const float4*) xp)[h] : float4{0, 0, 0, 0};
+      }
     }
     const uint32_t c = s + lane;
     // overlap Q8_0 / Q4_0 / MXFP8 / FP8_128 / BF16 / F32 DRAM weight fetch with the xl LDS write + barrier (0-ULP exact)
@@ -1240,15 +1266,36 @@ __device__ inline __attribute__((always_inline)) void wide_body(const uint8_t* _
     }
     __syncthreads();
   }
+  if constexpr (CoalescedEpi) {
+    static_assert(kBlkRows <= 2 * kWave * 4, "epilogue fits in dead xl");
+    float* epi = (float*) xl;
 #pragma unroll
-  for (int q = 0; q < R; q++) {
-    const bool valid = row0 + q < rows;
-    const auto dst = (lane == 0 && valid) ? out.at(row0 + q) : typename Out::Row{};
+    for (int q = 0; q < R; q++) {
 #pragma unroll
-    for (int t = 0; t < NW; t++) {
-      float m = acc[q][t];
-      for (int o = kWave / 2; o > 0; o >>= 1) m += __shfl_xor(m, o, kWave);
-      if (lane == 0 && valid && t0 + t < n_tok) dst.put(t0 + t, m);
+      for (int t = 0; t < NW; t++) {
+        float m = acc[q][t];
+        for (int o = kWave / 2; o > 0; o >>= 1) m += __shfl_xor(m, o, kWave);
+        if (lane == 0) epi[t * kBlkRows + wave * R + q] = m;
+      }
+    }
+    __syncthreads();
+    constexpr int kTot = NW * kBlkRows;
+    for (int i = tid; i < kTot; i += threads) {
+      const int t = i / kBlkRows, rr = i % kBlkRows;
+      if (t0 + (uint32_t) t < n_tok && blk_row0 + (uint32_t) rr < rows)
+        out.at(blk_row0 + (uint32_t) rr).put(t0 + (uint32_t) t, epi[i]);
+    }
+  } else {
+#pragma unroll
+    for (int q = 0; q < R; q++) {
+      const bool valid = row0 + q < rows;
+      const auto dst = (lane == 0 && valid) ? out.at(row0 + q) : typename Out::Row{};
+#pragma unroll
+      for (int t = 0; t < NW; t++) {
+        float m = acc[q][t];
+        for (int o = kWave / 2; o > 0; o >>= 1) m += __shfl_xor(m, o, kWave);
+        if (lane == 0 && valid && t0 + t < n_tok) dst.put(t0 + t, m);
+      }
     }
   }
 }

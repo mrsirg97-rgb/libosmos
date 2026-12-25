@@ -707,9 +707,9 @@ __global__ __launch_bounds__(mv::kWave* mv::kWavesPerBlock) void heads_mv_out_wi
     uint32_t ys) {
   __shared__ float4 xl[NW][2][mv::kWave];
   const uint32_t h = blockIdx.z;
-  mv::wide_body<quant::kQ8_0, R, NW, GatedOut>(base + (uint64_t) h * head_bytes, rows, cols, x + (uint64_t) h * xh, xs,
-                                               n_tok, GatedOut{y + (uint64_t) h * yh, gate + (uint64_t) h * yh, ys},
-                                               xl);
+  mv::wide_body<quant::kQ8_0, R, NW, GatedOut, !osmos_cuda>(
+      base + (uint64_t) h * head_bytes, rows, cols, x + (uint64_t) h * xh, xs, n_tok,
+      GatedOut{y + (uint64_t) h * yh, gate + (uint64_t) h * yh, ys}, xl);
 }
 
 template <int NT, int R, int U>
@@ -740,7 +740,7 @@ __global__ __launch_bounds__(mv::kWave* mv::kWavesPerBlock) void heads_mv_out_x1
     uint32_t ys, int32_t* overflow) {
   __shared__ float4 xl[NW][2][mv::kWave];
   const uint32_t h = blockIdx.z;
-  mv::wide_body<quant::kQ8_0, R, NW, GatedX16Out>(
+  mv::wide_body<quant::kQ8_0, R, NW, GatedX16Out, !osmos_cuda>(
       base + (uint64_t) h * head_bytes, rows, cols, x + (uint64_t) h * xh, xs, n_tok,
       GatedX16Out{x16, gate + (uint64_t) h * yh, h * yh, ys, overflow}, xl);
   const uint32_t pad = (n_tok + mm::kTile - 1u) / mm::kTile * mm::kTile;
@@ -1977,6 +1977,12 @@ extern "C" bool hy4_mla_out(const float* o_lat, const void* v_b, const float* ga
   const uint64_t hb = (uint64_t) v_dim * latent / kQ8Block * kQ8Bytes;
   const uint8_t* vb = (const uint8_t*) v_b;
   if (n_tok > MV_MAX_TOKENS) {
+    if constexpr (!osmos_cuda) {
+      if (n_tok <= 12u) return launch_heads_out_wide<3, 12>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, n_tok, out, gate, v_dim, ys, s);
+      if (n_tok <= 16u) return launch_heads_out_wide<4, 16>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, n_tok, out, gate, v_dim, ys, s);
+      if (n_tok <= 24u) return launch_heads_out_wide<3, 24>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, n_tok, out, gate, v_dim, ys, s);
+      if (n_tok <= 32u) return launch_heads_out_wide<4, 16>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, n_tok, out, gate, v_dim, ys, s);
+    }
     switch (pick_heads_wide(n_tok)) {
       case 24: return launch_heads_out_wide<3, 24>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, n_tok, out, gate, v_dim, ys, s);
       case 20: return launch_heads_out_wide<5, 20>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, n_tok, out, gate, v_dim, ys, s);
@@ -2022,6 +2028,12 @@ extern "C" bool hy4_mla_out_x16(const float* o_lat, const void* v_b, const float
   const uint8_t* vb = (const uint8_t*) v_b;
   _Float16* x16p = (_Float16*) x16;
   if (n_tok > MV_MAX_TOKENS) {
+    if constexpr (!osmos_cuda) {
+      if (n_tok <= 12u) return launch_heads_out_x16_wide<3, 12>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, n_tok, x16p, gate, v_dim, ys, overflow, s);
+      if (n_tok <= 16u) return launch_heads_out_x16_wide<4, 16>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, n_tok, x16p, gate, v_dim, ys, overflow, s);
+      if (n_tok <= 24u) return launch_heads_out_x16_wide<3, 24>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, n_tok, x16p, gate, v_dim, ys, overflow, s);
+      if (n_tok <= 32u) return launch_heads_out_x16_wide<4, 16>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, n_tok, x16p, gate, v_dim, ys, overflow, s);
+    }
     switch (pick_heads_wide(n_tok)) {
       case 24: return launch_heads_out_x16_wide<3, 24>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, n_tok, x16p, gate, v_dim, ys, overflow, s);
       case 20: return launch_heads_out_x16_wide<5, 20>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, n_tok, x16p, gate, v_dim, ys, overflow, s);
