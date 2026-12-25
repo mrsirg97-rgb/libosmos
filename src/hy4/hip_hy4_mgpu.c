@@ -195,6 +195,8 @@ static void *hy4_pipe_worker_main(void *arg)
         ok = hipMemcpyAsync(root->h_bounce_xn + (uint64_t)ch->kept_slot0 * D, st1->xn, (size_t)ch->kept * D * F,
                             hipMemcpyDeviceToHost, (hipStream_t)st1->st) == hipSuccess;
       ok = ok && gpu_stream_wait(st1->wait_ev, st1->st, false);
+      if (ok && st1->ex.mem)
+        membrane_end(st1->ex.mem);
       if (!ok || st1->pin_flags[0] || st1->pin_flags[1])
       {
         hy4_moe_abort_stage(st1);
@@ -505,7 +507,7 @@ bool hy4_mgpu_drain_all(const Hy4Forward *f)
   {
     const Hy4Forward *s = f->stages[d] ? f->stages[d] : (d == 0u ? f : NULL);
     if (s && s->st)
-      st[cnt++] = (MgpuStageStream){s->device_id, s->st, NULL};
+      st[cnt++] = (MgpuStageStream){s->device_id, s->st, s->copy_st};
   }
   return mgpu_drain_all(st, cnt);
 }
@@ -901,6 +903,8 @@ bool hy4_mgpu_step_piped(Hy4Forward *f, const Hy4Run *run, uint32_t runs, uint32
          hipMemcpyAsync(f->h_bounce_h + (uint64_t)cc->off * hc * D, f->h, h_bytes, hipMemcpyDeviceToHost,
                         (hipStream_t)f->st) == hipSuccess &&
          gpu_stream_wait(f->wait_ev, f->st, false);
+    if (ok && f->ex.mem)
+      membrane_end(f->ex.mem);
     if (c == 0u && has_eg)
     {
       f->eg_pipe_c0 = false;
@@ -943,7 +947,7 @@ bool hy4_mgpu_step_piped(Hy4Forward *f, const Hy4Run *run, uint32_t runs, uint32
     f->pin_flags[0] = st1->pin_flags[0];
   if (st1->pin_flags[1])
     f->pin_flags[1] = st1->pin_flags[1];
-  if (!w_ok && ok)
+  if (!w_ok)
   {
     if (err && !*err && w->err[0])
       osmos_fail(err, "%s", w->err);

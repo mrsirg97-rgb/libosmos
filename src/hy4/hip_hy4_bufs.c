@@ -261,7 +261,7 @@ bool hy4_bufs_make(Hy4Forward *f, uint32_t kv_tokens, char *err)
      ping-pong staging slots never alias attention and can overlap across the entire attention phase (0 extra bytes on
      unified APUs). */
   const bool has_moe = l_hi > g->n_dense && l_hi > l_lo;
-  const bool discrete_stage = has_moe && f->ledger && ledger_is_discrete(f->ledger);
+  const bool discrete_stage = has_moe && !(f->int4 && !f->int4_dense) && f->ledger && ledger_is_discrete(f->ledger);
   const uint64_t moe_w = max_u64(max_u64(D, sh), L);
   const uint64_t slot0_b = has_moe ? max_u64(nk * L, nk * ffe) * F : 0;
   const uint64_t slot1_b = has_moe ? nk * ffe * F : 0;

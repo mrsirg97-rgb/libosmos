@@ -268,7 +268,6 @@ static void build_ram_batches(Hy4Forward *f, uint32_t ML, uint32_t E)
     f->ram_batch_off[ml] = all_n;
     f->ram_batch_cnt[ml] = nb;
     f->ram_vram_cnt[ml] = nv;
-    f->ram_has_vram[ml] = nv > 0u;
     memcpy(all_b + all_n, layer_b, (size_t)nb * sizeof *layer_b);
     all_n += nb;
   }
@@ -297,6 +296,8 @@ static void build_ram_batches(Hy4Forward *f, uint32_t ML, uint32_t E)
       !hy4_alloc(&f->bufs, &f->stage_yd_d, (uint64_t)ent * sizeof(uint32_t)))
   {
     destroy_stage_sync(f);
+    ledger_clear_why(f->ledger);
+    (void)hipGetLastError();
     free(all_b);
     memset(f->ram_batch_cnt, 0, sizeof f->ram_batch_cnt);
     memset(f->ram_vram_cnt, 0, sizeof f->ram_vram_cnt);

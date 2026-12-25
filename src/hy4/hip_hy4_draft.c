@@ -85,21 +85,24 @@ bool hy4_seq_draft_all(Hy4Forward *f, Hy4Seq *const *s, const int32_t *y, uint32
     return true;
   const uint32_t R = d->sample_from_anchor ? most : most + 1;
   const uint32_t D = (uint32_t)g->n_embd, ql = (uint32_t)g->q_lora, lat = (uint32_t)g->kv_lora;
-  { /* reserve temporary draft tail pages best-effort on root kv_pool and trim back to s[k]->pos after sync */
+  const bool mgpu = f->n_stages > 1u;
+  { /* reserve temporary draft tail pages best-effort on root kv_pool and trim back to s[k]->pos after sync;
+       on multi-GPU, update host page tables only here (stage-last copies below on df->st) so f->st has no race */
     KvSeqPages *sp[HY4_DRAFT_LANES];
     uint64_t need[HY4_DRAFT_LANES];
     for (uint32_t k = 0; k < lanes; k++)
       sp[k] = &s[k]->kv, need[k] = (uint64_t)s[k]->pos + R;
     bool draft_full = false;
     char derr[OSMOS_ERR] = "";
-    if (!kv_pool_reserve_gpu(f->kv_pool, sp, need, lanes, f->st, &draft_full, derr))
+    const bool rsv_ok = mgpu ? kv_pool_reserve_host(f->kv_pool, sp, need, lanes, NULL, &draft_full, derr)
+                             : kv_pool_reserve_gpu(f->kv_pool, sp, need, lanes, f->st, &draft_full, derr);
+    if (!rsv_ok)
     {
       if (draft_full)
         return true; /* pool full for temporary draft scratch: 0 drafts this pass, non-fatal */
       return osmos_fail(err, "%s", derr);
     }
   }
-  const bool mgpu = f->n_stages > 1u;
   const uint32_t last_idx = mgpu ? f->n_stages - 1u : 0u;
   Hy4Seq *sd[HY4_DRAFT_LANES];
   for (uint32_t k = 0; k < lanes; k++)
@@ -114,6 +117,8 @@ bool hy4_seq_draft_all(Hy4Forward *f, Hy4Seq *const *s, const int32_t *y, uint32
   {
     if (mgpu)
       (void)hipSetDevice(f->device_id);
+    else if (f->st)
+      (void)gpu_stream_drain(f->st);
     for (uint32_t k = 0; k < lanes; k++)
       kv_pool_trim(f->kv_pool, &s[k]->kv, (uint64_t)s[k]->pos);
     return false;

@@ -739,7 +739,10 @@ __global__ __launch_bounds__(256) void group_gemm_swiglu_kernel(
   constexpr int NR = !kRuns<T> ? 1 : CPR % 4 == 0 && (BM * SP * CPR / 4) % kThrPer == 0 && T != quant::kQ4_K ? 4
                     : CPR % 2 == 0 && (BM * SP * CPR / 2) % kThrPer == 0 ? 2 : 1;
   constexpr int RUNS = BM * SP * CPR / NR / kThrPer;
-  constexpr bool kDbl = (2 * 2 * BM * RL * (int) sizeof(_Float16)) <= (osmos_cuda ? 40960 : 32768);
+  // On HIP <2,2,2,4> (128 acc+run VGPRs), SL >= 64 double-buffering pushes Q3_K Short past 256 VGPRs (+8 B spill and
+  // 32 KB LDS occupancy drop); keep kDbl on SL == 32 (Q4_K, 0 spill) and all RM*RN <= 2 shapes, plus all CUDA shapes.
+  constexpr bool kDbl = (2 * 2 * BM * RL * (int) sizeof(_Float16)) <= (osmos_cuda ? 40960 : 32768) &&
+                        (osmos_cuda || RM * RN <= 2 || SL == 32);
   constexpr bool kRawSplit = kDbl && (NR > 1) && quant::RawRun<T, NR>::kSplit;
   static_assert((SL == 128 || SL == 64 || SL == 32) && (BM * SP * CPR) % (kThrPer * NR) == 0, "swizzled/padded slabs");
   __shared__ __attribute__((aligned(32))) _Float16 lds2[kDbl ? 2 : 1][2][BM * RL];
@@ -886,8 +889,8 @@ __global__ __launch_bounds__(256) void group_gemm_swiglu_kernel(
         h8 v[RUNS][NR];
         decode_w(side_m ? wu : wg, p, q, ns, v);
         put_w(lds2[0][side_m], ns, v);
-      } else if constexpr (osmos_cuda) {
-        // Decode gate then up sequentially into a single v[RUNS][NR] buffer so <2,2,2,4> hits STACK:0 on sm_120.
+      } else if constexpr (osmos_cuda || (RM == 2 && RN == 2)) {
+        // Decode gate then up sequentially into a single v[RUNS][NR] buffer so <2,2,2,4> stays STACK:0 on sm_120 & HIP.
         h8 v[RUNS][NR];
         decode_w(wg, p, q, ns, v);
         put_w(lds2[0][0], ns, v);

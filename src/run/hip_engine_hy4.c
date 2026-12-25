@@ -84,7 +84,23 @@ static void *m_open(const OsmosFiles *files, OsmosFacts *facts, char err[OSMOS_E
   *facts = (OsmosFacts){"hy_v4_flash", (uint32_t)geo->n_vocab, geo->native_ctx, HY4_LOGIT_ROWS, 0, true,
                         (uint32_t)geo->n_experts, (uint32_t)geo->n_used, false, false, 0, 0, 0, 0, 0, 0, 0,
                         (uint32_t)geo->n_layers, (uint32_t)geo->n_embd, 0};
-  osmos_gguf_bytes(m->g, NULL, &facts->model_bytes, &facts->int4_bytes);
+  /* Exclude host-streamed Engram table and unused NextN tensors from GPU model_bytes/int4_bytes so auto-KV sizing
+     and --devices auto see the true GPU weight footprint (~80 GiB, not ~139 GiB with Engram). */
+  uint64_t gpu_bytes = 0, gpu_int4 = 0;
+  for (size_t i = 0; i < m->g->n_tensors; i++)
+  {
+    const GgufTensor *t = &m->g->tensors[i];
+    if (t == m->w->engram_table || hy4_is_nextn_tensor(t->name, geo->n_layers, geo->n_nextn))
+      continue;
+    gpu_bytes += t->bytes;
+    uint64_t ib = t->bytes;
+    if (t->n_dims == 3 && t->dims[0] <= UINT32_MAX && t->dims[1] <= UINT32_MAX &&
+        w4a4_takes(t->type, (uint32_t)t->dims[1], (uint32_t)t->dims[0]))
+      ib = t->dims[2] * w4a4_mat_bytes((uint32_t)t->dims[1], (uint32_t)t->dims[0]);
+    gpu_int4 += ib;
+  }
+  facts->model_bytes = gpu_bytes;
+  facts->int4_bytes = gpu_int4;
   facts->kv_page_bytes = hy4_kv_page_bytes(geo, false);
   facts->lane_state_bytes = 128ull << 20;
   return m;
@@ -100,7 +116,7 @@ static void e_destroy(void *p)
   free(e);
 }
 
-static uint64_t hy4_total_need_est(const Hy4Weights *w, const OsmosOptions *o)
+static uint64_t hy4_total_need_est(const Hy4Weights *w, const OsmosOptions *o, uint32_t kv_tokens)
 {
   const Hy4Geometry *g = &w->geo;
   const Gguf *m = w->model;
@@ -126,7 +142,7 @@ static uint64_t hy4_total_need_est(const Hy4Weights *w, const OsmosOptions *o)
     }
     b += tb;
   }
-  const uint32_t kvt = o->kv_tokens ? o->kv_tokens : o->max_ctx;
+  const uint32_t kvt = kv_tokens ? kv_tokens : o->max_ctx;
   b += (uint64_t)kv_pages_for(kvt, KV_PAGE_TOKENS) * hy4_kv_page_bytes(g, false);
   if (o->drafter)
     b += (osmos_file_bytes(o->drafter) * 3ull) / 5ull + (512ull << 20);
@@ -180,7 +196,7 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
                    .adapter_ov = {o->adapter_strength, o->adapter_rank, o->adapter_layers},
                    .lanes = o->lanes,
                    .picks = e->picks};
-  if (!osmos_resolve_devices(o->devices, hy4_total_need_est(m->w, o), ho.devices, &ho.n_devices, err))
+  if (!osmos_resolve_devices(o->devices, hy4_total_need_est(m->w, o, kv_tokens), ho.devices, &ho.n_devices, err))
     return osmos_calib_destroy(calib), e_destroy(e), NULL;
   e->f = hy4_forward_create(m->w, m->fds, &ho, err);
   osmos_calib_destroy(calib);

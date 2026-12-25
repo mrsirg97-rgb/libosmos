@@ -352,15 +352,16 @@ __global__ __launch_bounds__(kThreads) void moe_stage_remap_kernel(
     const void *vp0 = in0[src], *vp1 = in1[src], *vp2 = in2[src];
     if (!vp0 || !vp1 || !vp2) continue;
     const uint64_t p0 = (uint64_t) (uintptr_t) vp0;
-    const bool in_batch = p0 >= b_lo && p0 < b_hi;
-    const bool in_vram = !in_batch && include_vram && (p0 < ram_lo || p0 >= ram_hi);
+    const uint64_t p1 = (uint64_t) (uintptr_t) vp1;
+    const uint64_t p2 = (uint64_t) (uintptr_t) vp2;
+    const bool in_batch = p0 >= b_lo && p0 < b_hi && p1 >= b_lo && p1 < b_hi && p2 >= b_lo && p2 < b_hi;
+    const bool in_vram = !in_batch && include_vram && (p0 < ram_lo || p0 >= ram_hi) && (p1 < ram_lo || p1 >= ram_hi) &&
+                         (p2 < ram_lo || p2 >= ram_hi);
     if (!in_batch && !in_vram) continue;
     const uint32_t d = atomicAdd(&s_cnt, 1u);
     if (d >= lim) continue;
     const uint32_t dst = base + d;
     if (in_batch) {
-      const uint64_t p1 = (uint64_t) (uintptr_t) vp1;
-      const uint64_t p2 = (uint64_t) (uintptr_t) vp2;
       out0[dst] = (const void*) (uintptr_t) (dst_vram + (p0 - b_lo));
       out1[dst] = (const void*) (uintptr_t) (dst_vram + (p1 - b_lo));
       out2[dst] = (const void*) (uintptr_t) (dst_vram + (p2 - b_lo));
@@ -2494,7 +2495,7 @@ extern "C" bool hy4_dfly_fuse012_add(float* h, uint32_t rows, const float* fused
   if (!h || !fused || !g0 || !g1 || !g2 || !rows || !dim || !lanes || lanes > HY4_RUNS_MAX || !launches::grid_ok(dim))
     return false;
   const uint32_t n_slots = rows < 3u ? rows : 3u;
-  dfly_fuse012_add_kernel<<<dim3((dim + kThreads - 1u) / kThreads, n_slots, lanes), kThreads, 0, st(stream)>>>(
+  dfly_fuse012_add_kernel<<<dim3(launches::grid(dim), n_slots, lanes), kThreads, 0, st(stream)>>>(
       h, rows, fused, g0, g1, g2, dim);
   return ok();
 }
@@ -2516,7 +2517,7 @@ __global__ __launch_bounds__(kThreads) void dfly_lc_scale_conf_kernel(
   for (uint32_t j = t; j < rank; j += kThreads) {
     const float v = slot_scale ? low[j] * sc : low[j];
     if (slot_scale) low[j] = v;
-    if (conf_w && conf_with_lc) acc = fmaf(v, conf_w[dim + j], acc);
+    if (conf_w && conf_with_lc) acc = fmaf(v, conf_w[(uint64_t) dim + j], acc);
   }
   if (conf_w) {
     const float s = block_sum<kThreads>(acc, lds) + conf_b;
@@ -2610,9 +2611,17 @@ extern "C" bool hy4_moe_stage_remap(const void* const* in0, const void* const* i
                                     uint32_t* out_yd, void* stream) {
   const bool vram_only = (b_lo == 0 && b_hi == 0 && include_vram);
   if (!in0 || !in1 || !in2 || !in_cnt || !in_xg || !in_yg || !in_xd || !in_yd || !runs || !runs->n_runs ||
-      runs->n_runs > 4u || (!vram_only && (b_lo >= b_hi || !dst_vram)) || !out0 || !out1 || !out2 || !out_cnt ||
-      !out_xg || !out_yg || !out_xd || !out_yd)
+      runs->n_runs > 4u || (!vram_only && (b_lo >= b_hi || !dst_vram)) || (include_vram && ram_lo > ram_hi) ||
+      !out0 || !out1 || !out2 || !out_cnt || !out_xg || !out_yg || !out_xd || !out_yd)
     return false;
+  for (uint32_t r = 0; r < runs->n_runs; r++) {
+    const uint32_t f0 = runs->first[r], c0 = runs->count[r], cap0 = runs->cap[r];
+    if (cap0 > c0 || c0 > UINT32_MAX - kThreads || f0 > UINT32_MAX - c0) return false;
+    for (uint32_t q = 0; q < r; q++) {
+      const uint32_t f1 = runs->first[q], cap1 = runs->cap[q];
+      if (cap0 && cap1 && f0 < f1 + cap1 && f1 < f0 + cap0) return false;
+    }
+  }
   moe_stage_remap_kernel<<<runs->n_runs, kThreads, 0, st(stream)>>>(
       in0, in1, in2, in_cnt, in_xg, in_yg, in_xd, in_yd, *runs, b_lo, b_hi, (uint64_t) (uintptr_t) dst_vram,
       include_vram, ram_lo, ram_hi, out0, out1, out2, out_cnt, out_xg, out_yg, out_xd, out_yd);

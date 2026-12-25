@@ -514,8 +514,8 @@ const uint64_t *hy4_forward_picks(const Hy4Forward *f)
     const Hy4Forward *st = f->stages[d];
     if (!st || !st->n_moe_slots)
       continue;
-    if (ns > 1u && d > 0u)
-      (void)hipSetDevice(st->device_id);
+    if (ns > 1u && d > 0u && hipSetDevice(st->device_id) != hipSuccess)
+      continue;
     if (st->whole && st->picks_d)
     {
       const size_t np = (size_t)st->n_moe_slots * E;
@@ -590,6 +590,8 @@ bool hy4_calib_register(const Hy4Forward *f, OsmosCalibTap *tap, char err[OSMOS_
 {
   if (!f || !tap)
     return osmos_fail(err, "hy4: invalid calibration register arguments");
+  if (f->n_stages > 1u)
+    return osmos_fail(err, "hy4: activation calibration requires a single GPU");
   const Hy4Weights *w = f->w;
   if (f->head8 && w->output && w->output->n_dims == 2 && w->output->dims[0] <= UINT32_MAX)
     if (!calib_tap_add_tensor(tap, w->output->name, f->head8, (uint32_t)w->output->dims[0], err))

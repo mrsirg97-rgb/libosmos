@@ -1339,7 +1339,7 @@ static void test_dfly21_loader_guards() {
   for (int l = 0; l < 42; l++) g->sliding[l] = true, g->n_heads[l] = 64;
   for (int tl : {25, 29, 33, 37, 41}) g->sliding[tl] = false, g->n_heads[tl] = 32;
   Hy4Forward f = {};
-  f.w = &w; f.max_tokens = 16; f.max_ctx = 256;
+  f.w = &w; f.max_tokens = 16; f.chunk_tokens = 16; f.max_ctx = 256;
   for (int l = 0; l < HY4_MAX_LAYERS; l++) f.dfly_slot[l] = -1;
   CHECK(hy4_dfly_max_drafts(&f) == 0u);
   CHECK(hy4_dfly_max_drafts(nullptr) == 0u);
@@ -1356,6 +1356,16 @@ static void test_dfly21_loader_guards() {
   write_st(p, {{"model.dfly_layers.logit_correction.gate_proj.weight", {3072, 6144}},
                {"model.dfly_layers.logit_correction.slot_scale", {8}}});
   CHECK(!hy4_dfly_load(&f, p.c_str(), false, err) && strstr(err, "slot_scale") != nullptr && !f.dfly);
+  // BF16 ff width must be a multiple of 8 (mv_strided kChunk); safetensors shape is [out, in]
+  write_st(p, {{"model.dfly_layers.logit_correction.gate_proj.weight", {3072, 6144}},
+               {"model.dfly_layers.0.mlp.gate_proj.weight", {12, 3072}}});
+  osmos_clear(err);
+  CHECK(!hy4_dfly_load(&f, p.c_str(), false, err) && strstr(err, "FFN gate") != nullptr && !f.dfly);
+  // hy4_calib_register must fail closed on multi-GPU forwards (prevents cross-GPU tap writes)
+  f.n_stages = 2;
+  osmos_clear(err);
+  CHECK(!hy4_calib_register(&f, (OsmosCalibTap *)&f, err) && strstr(err, "single GPU") != nullptr);
+  f.n_stages = 0;
   remove(p.c_str());
   printf("  DFly2.1 loader fail-closed guards ok\n");
 }
@@ -1459,10 +1469,30 @@ static void test_mla_mm_and_stage_remap() {
   HIP_OK(hipMemcpy(got0, d_out[0], sizeof got0, hipMemcpyDeviceToHost));
   HIP_OK(hipMemcpy(gcnt, d_ocnt, sizeof gcnt, hipMemcpyDeviceToHost));
   CHECK(gcnt[0] == 12 && got0[0] == h_in0[0] && gcnt[1] == 0 && gcnt[2] == 0 && gcnt[3] == 0 && gcnt[4] == 0);
-  // Refused when b_lo == 0, b_hi == 0 and include_vram == false
+  // Refused when b_lo == 0, b_hi == 0 and include_vram == false, ram_lo > ram_hi, cap > count, or overlapping runs
   CHECK(!hy4_moe_stage_remap(d_in[0], d_in[1], d_in[2], d_icnt, d_ixg, d_iyg, d_ixd, d_iyd, &runs1, 0, 0, nullptr,
                              false, rlo, rhi, d_out[0], d_out[1], d_out[2], d_ocnt, d_oxg, d_oyg, d_oxd, d_oyd,
                              nullptr));
+  CHECK(!hy4_moe_stage_remap(d_in[0], d_in[1], d_in[2], d_icnt, d_ixg, d_iyg, d_ixd, d_iyd, &runs1, b0_lo, b0_hi,
+                             (void *)dst_vram, true, rhi, rlo, d_out[0], d_out[1], d_out[2], d_ocnt, d_oxg, d_oyg,
+                             d_oxd, d_oyd, nullptr));
+  const Hy4StageRuns runs_bad_cap = {{0, 0, 0, 0}, {ENT, 0, 0, 0}, {ENT + 1u, 0, 0, 0}, 1u};
+  CHECK(!hy4_moe_stage_remap(d_in[0], d_in[1], d_in[2], d_icnt, d_ixg, d_iyg, d_ixd, d_iyd, &runs_bad_cap, b0_lo, b0_hi,
+                             (void *)dst_vram, true, rlo, rhi, d_out[0], d_out[1], d_out[2], d_ocnt, d_oxg, d_oyg,
+                             d_oxd, d_oyd, nullptr));
+  const Hy4StageRuns runs_overlap = {{0, 1, 0, 0}, {2, 2, 0, 0}, {2, 2, 0, 0}, 2u};
+  CHECK(!hy4_moe_stage_remap(d_in[0], d_in[1], d_in[2], d_icnt, d_ixg, d_iyg, d_ixd, d_iyd, &runs_overlap, b0_lo, b0_hi,
+                             (void *)dst_vram, true, rlo, rhi, d_out[0], d_out[1], d_out[2], d_ocnt, d_oxg, d_oyg,
+                             d_oxd, d_oyd, nullptr));
+  // Partial out-of-range p1/p2 (p0 in batch 0, p1 outside batch 0) must be skipped instead of wrapping
+  const void *bad_p1 = (const void *)(b0_lo - 0x100);
+  HIP_OK(hipMemcpy(d_in[1] + 1, &bad_p1, sizeof bad_p1, hipMemcpyHostToDevice));
+  CHECK(hy4_moe_stage_remap(d_in[0], d_in[1], d_in[2], d_icnt, d_ixg, d_iyg, d_ixd, d_iyd, &runs1, b0_lo, b0_hi,
+                            (void *)dst_vram, true, rlo, rhi, d_out[0], d_out[1], d_out[2], d_ocnt, d_oxg, d_oyg,
+                            d_oxd, d_oyd, nullptr));
+  HIP_OK(hipDeviceSynchronize());
+  HIP_OK(hipMemcpy(gcnt, d_ocnt, sizeof gcnt, hipMemcpyDeviceToHost));
+  CHECK(gcnt[0] == 12 && gcnt[1] == 0 && gcnt[2] == 0 && gcnt[3] == 0 && gcnt[4] == 0);
   for (int j = 0; j < 3; j++) { HIP_OK(hipFree(d_in[j])); HIP_OK(hipFree(d_out[j])); }
   HIP_OK(hipFree(d_icnt)); HIP_OK(hipFree(d_ocnt));
   HIP_OK(hipFree(d_ixg)); HIP_OK(hipFree(d_iyg)); HIP_OK(hipFree(d_ixd)); HIP_OK(hipFree(d_iyd));

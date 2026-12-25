@@ -32,6 +32,7 @@ struct Hy4Dfly
   void **dev;              /* the file's tensors on the GPU, by index (matrices alone) */
   Hy4DflyLayer layer[HY4_DFLY_LAYERS];
   const void *eh; /* slot0: eh_proj with gate folded in; fuse012: raw eh_proj (gated per slot at runtime) */
+  void *eh_own;   /* heap-lived storage for slot0 folded eh_proj (registered in d->bufs) */
   float *gate0, *gate1, *gate2; /* fuse012 per-slot gates (F32 [D], NULL for slot0) */
   float *enorm, *hnorm, *final_norm, *hidden_norm, *embed_norm;
   void *corr_gu; /* [corr_gate; corr_up] concatenated for one mv_joint launch per draft step */

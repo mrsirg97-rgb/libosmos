@@ -102,9 +102,21 @@ static bool moe_can_prestage(const Hy4Forward *f, uint32_t n, int l)
 
 static int moe_next_prestage_layer(const Hy4Forward *f, uint32_t n, int from_layer)
 {
+  const Hy4Geometry *g = &f->w->geo;
+  const uint32_t lat = (uint32_t)g->latent, ffe = (uint32_t)g->ff_exp;
   for (int nl = from_layer; nl < f->layer_hi; nl++)
+  {
     if (moe_can_prestage(f, n, nl))
       return nl;
+    /* Stop priming past an intervening non-fused_gu MoE layer: its fallback writes f->eg_u (== moe_stage_vram[0]). */
+    if (nl >= g->n_dense && !f->w4a4_experts)
+    {
+      const Hy4Layer *L = &f->w->layer[nl];
+      if (f->probe || n > f->x16_tokens || L->exp_gate->type != L->exp_up->type ||
+          !mm_group_swiglu_ok(L->exp_gate->type, ffe, lat))
+        return -1;
+    }
+  }
   return -1;
 }
 
@@ -247,7 +259,7 @@ static bool routed(Hy4Forward *f, int l, uint32_t n, bool read, bool pre_staged,
   {
     Q4xExpertBounds bd;
     q4x_expert_bounds(nk, E, &bd);
-    Q4xExpertTiles et = {.where = f->sidx, .fault = f->fault};
+    Q4xExpertTiles et = {.where = f->sidx, .fault = f->fault, .picks = picks_slot};
     for (int j = 0; j < Q4X_GROUP_TENSORS; j++)
       et.tab[j] = f->exp_tab + ((uint64_t)ml * 3 + (uint64_t)j) * E;
     MoeStage st = {NULL, f->moe_dev, 0, f->moe_dev_cap};

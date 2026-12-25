@@ -25,8 +25,10 @@ bool hy4_embed(Hy4Forward *f, uint32_t n)
 
 static bool hy4_use_pipe(const Hy4Forward *f, uint32_t n, bool read)
 {
-  const bool st1_ram = f->n_stages == 2u && f->stages[1] && f->stages[1]->ram_batches != NULL;
-  const uint32_t pipe_min = st1_ram ? HY4_PIPE_MIN_TOK : 256u;
+  const Hy4Forward *st1 = f->n_stages == 2u ? f->stages[1] : NULL;
+  const bool slow_moe =
+      st1 && (!f->whole || !st1->whole || f->ram_batches != NULL || st1->ram_batches != NULL);
+  const uint32_t pipe_min = slow_moe ? HY4_PIPE_MIN_TOK : 256u;
   return f->n_stages == 2u && f->pipe && read && !f->tap && !f->probe && (n >= pipe_min || n > f->chunk_tokens);
 }
 

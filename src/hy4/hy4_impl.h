@@ -170,7 +170,6 @@ struct Hy4Forward
   uint32_t ram_batch_off[HY4_MAX_LAYERS];
   uint32_t ram_batch_cnt[HY4_MAX_LAYERS];
   uint32_t ram_vram_cnt[HY4_MAX_LAYERS];
-  bool ram_has_vram[HY4_MAX_LAYERS];
   /* Active x16 pointer set per phase for hy4_mat* / hy4_heads_mm */
   void *x16;
 

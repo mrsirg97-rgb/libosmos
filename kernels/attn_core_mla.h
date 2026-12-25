@@ -164,7 +164,8 @@ __global__ __launch_bounds__(128 * G) void mla_mm_kernel(const float* qa, const 
   // the Q8_0 cache's next tile in registers while this one's computed: a thread its key's (threadIdx.x % 16: the
   // items key-fastest - V^T's writes consecutive halves, K's rows on distinct banks) 4 codes and their block's d an
   // item, and its rope part's float4s
-  constexpr bool kPrefetchQ8 = (G >= 2);  // G=2..4 overlap Q8_0 KV loads behind QK+PV WMMAs (G=1 kQ8Items=16 avoids spill)
+  // On HIP (256-VGPR ceiling), G=2 already sits at 248 VGPRs so prefetch spills 68 B; CUDA G=2 (218 regs) & HIP G>=4 stay 0.
+  constexpr bool kPrefetchQ8 = osmos_cuda ? (G >= 2) : (G >= 4);
   constexpr uint32_t kQ8Items = kMlaKeys * (HY4_MLA_MAX_LATENT / 32) * 8 / kT, kRopeItems = (kMlaKeys * 16 + kT - 1) / kT;
   const uint32_t lb = latent / 32, r4 = rope_dim / 4, kk = threadIdx.x % kMlaKeys;
   uint32_t cq[kPrefetchQ8 ? kQ8Items : 1];
@@ -326,11 +327,11 @@ inline bool launch_mla_mm(uint32_t gx, uint32_t nt, const float* qa, const uint8
     static std::atomic<uint32_t> dev_mask{0};
     int dev = 0;
     const uint32_t bit = (hipGetDevice(&dev) == hipSuccess && dev >= 0 && dev < 32) ? (1u << (uint32_t) dev) : 0u;
-    if (!bit || !(dev_mask.load(std::memory_order_relaxed) & bit)) {
+    if (!bit || !(dev_mask.load(std::memory_order_acquire) & bit)) {
       if (cudaFuncSetAttribute((const void*) mla_mm_kernel<G>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                (int) kSmem) != cudaSuccess)
         return false;
-      if (bit) dev_mask.fetch_or(bit, std::memory_order_relaxed);
+      if (bit) dev_mask.fetch_or(bit, std::memory_order_release);
     }
   }
   mla_mm_kernel<G><<<dim3(gx, nt), 128 * G, kSmem, s>>>(qa, cache, slots, pages, page_shift, q8, sinks, heads, latent,

@@ -46,6 +46,19 @@ static bool small(GpuBufs *b, const Gguf *g, const GgufTensor *t, float **dev)
   return ok;
 }
 
+static bool small_finite(GpuBufs *b, const Gguf *g, const GgufTensor *t, float **dev)
+{
+  float *x = t ? tensor_f32(g, t, &(uint64_t){0}) : NULL;
+  const uint64_t n = t ? t->bytes / 2 : 0;
+  bool fin = x != NULL;
+  for (uint64_t i = 0; fin && i < n; i++)
+    if (!isfinite(x[i]))
+      fin = false;
+  const bool ok = fin && up_f32(b, x, n, dev);
+  free(x);
+  return ok;
+}
+
 /* kv_b [heads x (nope + v_dim)] x latent split into target's absorbed k_b ([latent][nope]) and v_b ([v_dim][latent]) */
 static bool split_kvb(GpuBufs *b, const Gguf *g, const GgufTensor *t, uint32_t H, uint32_t nope, uint32_t vd,
                       uint32_t lat, void **k_b, void **v_b)
@@ -210,7 +223,8 @@ bool hy4_dfly_load(Hy4Forward *f, const char *path, bool q8, char err[OSMOS_ERR]
   {
     const GgufTensor *gp = gguf_tensor(d->st, DFLY_PREFIX "0.mlp.gate_proj.weight");
     const uint64_t ff64 = gp && gp->n_dims == 2 ? gp->dims[1] : 0;
-    d->ff = ff64 && ff64 <= INT32_MAX && (!q8 || ff64 % 32 == 0) ? (uint32_t)ff64 : 0;
+    const uint64_t align = q8 ? 32u : 8u;
+    d->ff = ff64 && ff64 <= INT32_MAX && ff64 % align == 0 ? (uint32_t)ff64 : 0;
     ok = d->ff || osmos_fail(err, "DFly2: invalid or missing layer 0 FFN gate");
   }
   for (int i = 0; ok && i < HY4_DFLY_LAYERS; i++)
@@ -255,7 +269,8 @@ bool hy4_dfly_load(Hy4Forward *f, const char *path, bool q8, char err[OSMOS_ERR]
   const GgufTensor *cen = ok ? C("embed_norm.weight", D, 0) : NULL;
   const GgufTensor *cgp = d->lc ? lcg : hcg;
   const uint64_t cff64 = cgp && cgp->n_dims == 2 ? cgp->dims[1] : 0;
-  d->corr_ff = cff64 && cff64 <= INT32_MAX && (!q8 || cff64 % 32 == 0) ? (uint32_t)cff64 : 0;
+  const uint64_t align = q8 ? 32u : 8u;
+  d->corr_ff = cff64 && cff64 <= INT32_MAX && cff64 % align == 0 ? (uint32_t)cff64 : 0;
   if (ok && !d->corr_ff)
     ok = osmos_fail(err, "DFly2: invalid correction FFN width");
   const GgufTensor *cg = ok ? C("gate_proj.weight", 2 * D, d->corr_ff) : NULL;
@@ -264,7 +279,7 @@ bool hy4_dfly_load(Hy4Forward *f, const char *path, bool q8, char err[OSMOS_ERR]
   {
     const GgufTensor *lcd = gguf_tensor(d->st, DFLY_PREFIX "logit_correction.down_proj.weight");
     const uint64_t r64 = lcd && lcd->n_dims == 2 ? lcd->dims[1] : 0;
-    d->lc_rank = r64 && r64 <= INT32_MAX && (!q8 || r64 % 32 == 0) ? (uint32_t)r64 : 0;
+    d->lc_rank = r64 && r64 <= INT32_MAX && r64 % align == 0 ? (uint32_t)r64 : 0;
     if (!d->lc_rank)
       ok = osmos_fail(err, "DFly2: invalid or missing logit_correction.down_proj");
   }
@@ -278,23 +293,27 @@ bool hy4_dfly_load(Hy4Forward *f, const char *path, bool q8, char err[OSMOS_ERR]
   {
     if (d->fuse012)
     { /* fuse012 applies per-slot gates (gate, gate1, gate2) at runtime; keep eh_proj un-folded */
-      ok = (matrix(d, eh, pin, &d->eh) && small(&d->bufs, d->st, eg, &d->gate0) &&
-            small(&d->bufs, d->st, eg1, &d->gate1) && small(&d->bufs, d->st, eg2, &d->gate2)) ||
+      ok = (matrix(d, eh, pin, &d->eh) && small_finite(&d->bufs, d->st, eg, &d->gate0) &&
+            small_finite(&d->bufs, d->st, eg1, &d->gate1) && small_finite(&d->bufs, d->st, eg2, &d->gate2)) ||
            fail_dfly(f, err, "DFly2: fuse012 tensors not read into GPU memory");
     }
     else
-    { /* slot0: fold gate into eh_proj row-wise (row r times gate[r]) */
+    { /* slot0: fold gate into eh_proj row-wise (row r times gate[r]); register heap-lived d->eh_own with d->bufs */
       float *w = tensor_f32(d->st, eh, &(uint64_t){0}), *gv = tensor_f32(d->st, eg, &(uint64_t){0});
-      for (uint64_t r = 0; w && gv && r < D; r++)
+      bool fin = w && gv;
+      for (uint64_t r = 0; fin && r < D; r++)
+        if (!isfinite(gv[r]))
+          fin = false;
+      for (uint64_t r = 0; fin && r < D; r++)
         for (uint64_t c = 0; c < 2ull * D; c++)
           w[r * 2 * D + c] *= gv[r];
-      void *eh_dev = NULL;
-      float *eh_f32 = NULL;
-      ok = (w && gv &&
-            (q8 ? gpu_q8_up(&d->bufs, w, D, 2 * D, &eh_dev)
-                : up_f32(&d->bufs, w, (uint64_t)D * 2 * D, &eh_f32))) ||
+      const uint64_t eh_bytes = (uint64_t)D * 2 * D * F;
+      ok = (fin &&
+            (q8 ? gpu_q8_up(&d->bufs, w, D, 2 * D, &d->eh_own)
+                : (hy4_alloc(&d->bufs, &d->eh_own, eh_bytes) &&
+                   hipMemcpy(d->eh_own, w, eh_bytes, hipMemcpyHostToDevice) == hipSuccess))) ||
            fail_dfly(f, err, "DFly2: the fusion not made");
-      d->eh = q8 ? eh_dev : (const void *)eh_f32;
+      d->eh = d->eh_own;
       free(w), free(gv);
     }
   }
@@ -302,7 +321,7 @@ bool hy4_dfly_load(Hy4Forward *f, const char *path, bool q8, char err[OSMOS_ERR]
                small(&d->bufs, d->st, fnm, &d->final_norm) && small(&d->bufs, d->st, chn, &d->hidden_norm) &&
                small(&d->bufs, d->st, cen, &d->embed_norm) && matrix(d, cd, pin, &d->corr_down) &&
                (!d->lc || matrix(d, lco, pin, &d->lc_out)) &&
-               (!ss_raw || small(&d->bufs, d->st, ss_raw, &d->slot_scale))) ||
+               (!ss_raw || small_finite(&d->bufs, d->st, ss_raw, &d->slot_scale))) ||
               fail_dfly(f, err, "DFly2: its shared tensors not read into GPU memory"));
   if (ok && d->lc)
   { /* Optional DFly2.1 confidence_head (trained per-position accept-rate predictor) */
@@ -325,7 +344,7 @@ bool hy4_dfly_load(Hy4Forward *f, const char *path, bool q8, char err[OSMOS_ERR]
         else
           d->conf_b = cbv[0];
         free(cbv);
-        ok = ok && (small(&d->bufs, d->st, cw, &d->conf_w) || fail_dfly(f, err, "DFly2: confidence_head upload failed"));
+        ok = ok && (small_finite(&d->bufs, d->st, cw, &d->conf_w) || fail_dfly(f, err, "DFly2: confidence_head upload failed"));
       }
     }
   }
@@ -358,13 +377,16 @@ bool hy4_dfly_load(Hy4Forward *f, const char *path, bool q8, char err[OSMOS_ERR]
     }
   }
   ledger_host_free(f->ledger, pin);
-  const GgufTensor *out = f->w->output;
-  const uint32_t out_ty = f->head8 ? QTYPE_Q8_0 : hy4_type(f, out);
-  if (ok && q8 && (!d->lc || out_ty == QTYPE_BF16 || out_ty == QTYPE_F32) &&
-      (out->type == QTYPE_BF16 || out->type == QTYPE_F32))
-  { /* chunked BF16/F32 -> Q4_0 drafts' head (~45 MiB peak host RAM, parallel CPU quant) */
-    ok = gpu_head_quant_up(&d->bufs, f->w->model, out, true, &d->head4) ||
-         fail_dfly(f, err, "DFly2: the head's Q4_0 copy");
+  if (ok && q8 && f->w->output)
+  {
+    const GgufTensor *out = f->w->output;
+    const uint32_t out_ty = f->head8 ? QTYPE_Q8_0 : hy4_type(f, out);
+    if ((!d->lc || out_ty == QTYPE_BF16 || out_ty == QTYPE_F32) &&
+        (out->type == QTYPE_BF16 || out->type == QTYPE_F32))
+    { /* chunked BF16/F32 -> Q4_0 drafts' head (~45 MiB peak host RAM, parallel CPU quant) */
+      ok = gpu_head_quant_up(&d->bufs, f->w->model, out, true, &d->head4) ||
+           fail_dfly(f, err, "DFly2: the head's Q4_0 copy");
+    }
   }
 
   /* Transient device buffers: borrow f->scratch outside [attn_part_sp_off, attn_part_sp_end), fallback to own slab */
