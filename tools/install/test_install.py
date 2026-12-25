@@ -368,7 +368,7 @@ class Manifest(unittest.TestCase):
                           hy41["drafter_kind"], hy41["overlay"]),
                          (["hy4.1-int4-1", "hy4.1-int4-2"], 18, None, "hy4.1-int4-picks", ["hy4.1-dfly2.1"], "dfly", None))
         self.assertEqual((hy41["rig"]["id"], hy41["rig"]["efforts"], hy41["rig"]["effort"], hy41["rig"]["aliases"]),
-                         ("hy4.1-flash", ["none", "low", "high", "max"], "high", ["hy4.1", "hy4"]))
+                         ("hy4.1-flash", ["none", "high"], "high", ["hy4.1", "hy4"]))
         self.assertEqual(hy41["settings"], {"max_context": 1048576, "max_tokens": 4096,
                                             "temperature": 0.9, "top_p": 1.0})
         self.assertEqual(m["files"]["hy4.1-int4-1"]["repo"], "mrsirg97-rgb/Hy4.1-flash-INT4-GGUF")

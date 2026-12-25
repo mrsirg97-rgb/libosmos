@@ -1794,9 +1794,7 @@
         "reserve": 131072,
         "efforts": [
           "none",
-          "low",
-          "high",
-          "max"
+          "high"
         ],
         "effort": "high",
         "aliases": [
