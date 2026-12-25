@@ -1,8 +1,8 @@
 # Changelog
 
-## [0.38.0]: Day-1 Tencent Hy4.1-Flash & DFly2.1 Drafter, Hy4 `--picks`, Multi-GPU Pipeline Split & CUDA Prefill Engine
+## [0.38.0]: Day-1 Tencent Hy4.1-Flash (Lossless INT4) & DFly2.1 Drafter, Hy4 `--picks`, Multi-GPU Pipeline Split & CUDA/HIP Prefill + Decode Engine
 
-Adds day-1 support for **Tencent `Hy4.1-flash`** (`180B-A12B` latent MoE + compressed sparse MLA + Engram, `AngelSlim/Hy4.1-flash-GGUF` `Q3_K` + official `tencent/Hy4.1-flash` **DFly2.1** parallel drafter), brings **`--picks`** hot-expert ranking and **`--devices`** multi-GPU pipeline layer splitting to the `hy4` family, and delivers up to **15× prefill speedup** on discrete CUDA GPUs (**`3,776 tok/s`** warm on 2× RTX 5090, **`2,311–2,680 tok/s`** on 1× RTX 5090) plus cross-platform HIP/CUDA `Q3_K`/`Q4_K`/`Q8_0`/MLA prefill kernel optimizations — all while maintaining strict **0-ULP determinism** (`1 GPU == 2 GPU`, `plain == DFly2.1`, `S=1 == S=4 == S=8`, `S=2048 == S=4096 == S=8192`), **0 new register spills (`STACK:0`)**, and **0 leaked GPU bytes**.
+Adds day-1 support for **Tencent `Hy4.1-flash`** (`180B-A12B` latent MoE + compressed sparse MLA + Engram, lossless **`Hy4.1-flash-INT4`** `Q4_128` routed experts + `FP8_128` attention + `BF16` dense/shared/head/Engram + official `tencent/Hy4.1-flash` **DFly2.1** parallel drafter), brings **`--picks`** hot-expert ranking and **`--devices`** multi-GPU pipeline layer splitting to the `hy4` family, and delivers **4,173 tok/s** `8K` piped prefill (`+19.7%` over `bbc9ffe7`), **74.8 tok/s** held-out C99 drafted decode (**`13.4 ms/tok`**), and **264.0 agg tok/s** `S=8` plain decode (`+10.9%`) on 2× RTX 5090 (plus **2,774 tok/s** `4K` prefill, **38.0 tok/s** drafted decode on 1× RTX 5090) — all while maintaining strict **0-ULP determinism** (`1 GPU == 2 GPU`, `plain == DFly2.1`, `S=1 == S=4 == S=8`, `S=2048 == S=4096 == S=8192`), **0 new register spills (`STACK:0`)**, and **0 leaked GPU bytes**.
 
 ### Day-1 `Hy4.1-flash`, DFly2.1 Drafter & Pack (`src/hy4/`, `kernels/hy4.hip`, `include/osmos/gpu/hy4_ops.h`, `tools/install/packs.json`)
 
@@ -37,18 +37,37 @@ Adds day-1 support for **Tencent `Hy4.1-flash`** (`180B-A12B` latent MoE + compr
   - Bumped `HY4_STEP_TOKENS` `2048 → 4096` (matching `packs.json`, `m5`, `q4x`) and sub-chunked `attention()` at `HY4_ATTN_CHUNK = 2048` (`~500 MiB` VRAM saved per GPU at `S=4096`/`S=8192`, preserving resident hot experts and decode speed).
   - Added 2-GPU causal micro-batch pipelined prefill (`hy4_mgpu_step_piped` + persistent stage-1 worker thread) with 4K-VRAM-bounded `chunk_tokens = 4096` for `8K+` steps, background chunk-0 async Engram overlap (`hy4_engram_offsets`/`hy4_engram_layer`), DFly2/DFly2.1 trailing-snapshot boundary protection, and `HY4_PIPE_MIN_TOK = 4097` on Tier-1 RAM builds (all-VRAM 2-GPU pipelines at `>= 256`).
 
+### Lossless `Hy4.1-flash-INT4` CUDA / Blackwell Optimizations (`kernels/`, `include/osmos/gpu/`, `src/hy4/`, `tests/gpu/`)
+
+- **CUDA decode & verify kernels (`kernels/{quant.h,mv.h,mv.hip,q8_codes.h,q8.h}`, `tests/gpu/test_mv_gpu.hip`):**
+  - Added `__ldg` read-only cache loads to `decode<kFP8_128>`, `decode<kQ4_128>`, `codes<kQ4_128>`, and `ldg_q4_0_block`, enabled `q8_cols128_kernel` on CUDA (`kQ8_0` `cols == 128`), and added CUDA `__launch_bounds__` in `q8.h` (clearing a pre-existing `Q4_128` spill `STACK:8 → STACK:0`).
+  - Added CUDA-only `mv::split_nt_kernel` (`STACK:0`) and `mv::wide_dbl_kernel<kBF16, 4, 16, 8>` (`REG:128 STACK:0`, 29.1 TF/s exact-F32) with widened 64-bit grid bounds checks, plus tuned CUDA dispatches in `mv.hip` (`kFP8_128`, `kBF16`, `kQ8_0 cols==128`, `kF32 wide_launch<3,16>`).
+- **CUDA prefill GEMM & VRAM-vs-PCIe `Q4_128` split (`include/osmos/gpu/mm.h`, `kernels/{quant_f16.h,mm.h,mm_group.h,mm.hip}`, `src/hy4/{hip_hy4_resident.c,hip_hy4_moe.c}`, `tests/gpu/test_mm_gpu.hip`):**
+  - Added `sm_89+` hardware `FP8_128` dequant (`cvt.rn.f16x2.e4m3x2` + `mul.rn.f16x2` for exact normal f16 scales and `fp8_128_words_f32_hw_h` for general F32 scales) eliminating the redundant 8-word NaN scan loop (exhaustively verified 0 mismatches across all 256 E4M3 codes × 23 edge scales; `+13.3%` to `+18.5%` faster `FP8_128` GEMM, `142.8 → 165.7 TF/s` on `16384×3072`).
+  - Optimized `BF16` prefill (`cvt.rn.f16x2.f32` and CUDA `<1,1,2,4>` `dense_swiglu_launch`, `REG:98 STACK:0`, `-20.5%` on `sh_gate+up` and `-8.2%` on `dense L0`), `Q8_0` grouped GEMM (`<2,1,2,4,true>` on `kSlab == 64/128`, `cols <= 1024`), `Q4_0` (`RawRun<kQ4_0,4>`, register-direct `kernel_n8`/`tile<1>`, tall `lm_head` dispatches), and CUDA-only 2D L2 CTA swizzles.
+  - Added `mm_group_vram` / `mm_group_tile_runs_vram` / `mm_group_swiglu_vram` / `mm_group_tile_runs_swiglu_vram` (with 0-ULP parity tests in `test_mm_gpu.hip`) and pure-VRAM layer tracking in `hip_hy4_resident.c` (`ram_vram_cnt[ml] = E`) so VRAM-resident and pre-staged `Q4_128` experts use higher-occupancy `BN=64` tiles (`<1,1,2,4>` `gate+up`, `<2,1,2,4>` `down`, `STACK:0`, 2 CTAs/SM) while zero-copy pinned host-RAM experts keep `BN=128` to read cold PCIe weights once (`4.20 s → 4.08 s` on zero-copy `2048`).
+- **CUDA Hy4 MLA prefill (`G=4`/`G=2`) & fused iHC RMS (`kernels/{attn_core_mla.h,hy4.hip}`, `include/osmos/gpu/hy4_ops.h`, `src/hy4/{hy4_impl.h,hip_hy4_bufs.c,hip_hy4_layer.c,hip_hy4_moe.c}`, `tests/gpu/test_hy4_safety_gpu.hip`):**
+  - Added `mla_mm_cuda_g4_kernel` (`REG:125 STACK:0`, software-pipelined `Q8_0`+RoPE prefetch, `ldmatrix.trans`, register `pa`, exact 4-wave K-partition sum) and `mla_mm_cuda_g2_kernel` (`REG:177 STACK:0`, double-buffered `ks[2]`, 9 Q fragments in registers).
+  - Added `hy4_rms_hc_post_dot_r` (`rms_inv_kernel` `REG:28 STACK:0` + `rms_hc_post_dot_pre_r_kernel<4/8>` `REG:93/80 STACK:0`, 16 KB `hc_r` precompute buffer).
+
 ### Benchmarks & Verification (NVIDIA Blackwell — 1× & 2× RTX 5090, CUDA 13.0, Clang 20)
 
-- **Decode (`Hy4.1-flash Q3_K`, held-out C99 `hy4_run P=62 D=256`, `HEAD_Q8=1`, 1 GPU == 2 GPU 0-ULP exact):**
-  - `1× 5090`: plain `13.60 →` **`21.62 tok/s`** with `--picks` (**+59%**); DFly2.1 `14.47 →` **`21.74 tok/s`**.
-  - `2× 5090`: plain `20.76 →` **`43.92 tok/s`** with `--picks` (**3.23×** over 1× unranked); DFly2.1 **`49.14 tok/s`** (**3.61×**).
-- **Prefill (`Hy4.1-flash Q3_K`, `--picks`, `HEAD_Q8=1`, `1 GPU == 2 GPU` & `plain == DFly2.1` & `S=2048 == S=4096 == S=8192` 0-ULP exact):**
-  - `1× 5090` `hy4_run`: `P=4096, S=4096` **`2,311.2 tok/s`** cold (`1.77 s`, `~2,680 tok/s` warm; **2.22×** over `S=2048` `~1,040 tok/s` and **~14×** over baseline).
-  - `2× 5090` `hy4_run`: `P=4096, S=4096` **`2,529.8 tok/s`** plain / **`2,499.0 tok/s`** DFly2.1 cold (`1.62–1.64 s`); `P=8192, S=8192` (`2×4096` piped in 4K VRAM) **`3,381.0 tok/s`** plain / **`3,436.3 tok/s`** DFly2.1 cold (`2.38–2.42 s`, **+62.6%** over `S=2048` `2,078.8 tok/s`).
-- **Live warm `osmos-api` (`Hy4.1-flash Q3_K` + DFly2.1 + `--picks`, `ctx=65536`, `cached_tokens=0`, 0-ULP `1×5090 == 2×5090 == S=1 == S=4 == S=8`):**
-  - `1× 5090` (`--max-tokens 4096`, `--parallel 4`): warm `10,287`-tok C code prefill **`2,314.1 tok/s`** (`4.445 s`); C11 code `S=1` decode **`22.0 tok/s`**.
-  - `2× 5090` (`--max-tokens 8192`, `--parallel 8`): warm `4,044`-tok prefill **`2,810.9 tok/s`** (`1.439 s`), warm `5,047`-tok prefill **`3,103.4 tok/s`** (`1.626 s`), warm **`8,088`-tok C code prefill `3,776.1 tok/s`** (`2.142 s`, **~15×** over initial port); C11 code decode **`S=1 44.9 tok/s`** (up to `48.4–49.4 tok/s` on held-out code), **`S=4 81.8 agg tok/s`**, **`S=8 131.7 agg tok/s`**.
-- **Tests & Audit:** `cuobjdump -res-usage` (`STACK:0 LOCAL:0` across all 216 modified/new kernels in `mm.o`, `attn_core.o`, `hy4.o`), `make tests`, `tools/install/test_install.py` (`122/122`), `make cuda-tests` (`38/38`, including `test_mm_gpu` with `Q4_K_hy4`/`Q3_K` 1536-col 0-ULP tests, `test_hy4_safety_gpu`, and `test_mgpu_pipe_gpu` with 0 leaked GPU bytes).
+- **Lossless `Hy4.1-flash-INT4` (verified 2-shard GGUF, lossless `BF16` head, 4-domain `osmos-picks.bin` — top 44% experts capture 82.55% / top 65% capture 94.31% of router picks; 0-ULP bit-exact `bbc9ffe7 == HEAD == 1 GPU == 2 GPU == plain == DFly2.1 == S=1 == S=4 == S=8`, 0 leaked GPU bytes):**
+  - **Held-out C99 decode (`hy4_run P=162 D=256`, `bbc9ffe7 → HEAD`):**
+    - `1× 5090`: plain `20.41` (unranked) → **`31.80 tok/s`** (`+55.8%` with `--picks`); DFly2.1 `37.42 →` **`38.04 tok/s`** (`1.86×` over unranked).
+    - `2× 5090`: plain `26.42` (unranked) → **`53.60 tok/s`** (`+102.9%` with `--picks`); DFly2.1 `71.83 →` **`74.77 tok/s`** (`+4.1%`, **`13.4 ms/tok`**, `3.66×` over 1× unranked).
+  - **Prefill (`hy4_run`, `CUDA_MODULE_LOADING=EAGER`, `--picks`, `bbc9ffe7 → HEAD`):**
+    - `1× 5090` `LEDGER=1` `4096`: `1.79 s (2,284.1) →` **`1.48 s (2,774.3 tok/s, +21.5%)`**.
+    - `2× 5090` `4096` plain: `1.45 s (2,818.7) →` **`1.21 s (3,373.4 tok/s, +19.7%)`** (DFly2.1: `1.25 s`, `3,264.3 tok/s`, decode **`60.38 tok/s`**).
+    - `2× 5090` `8192` (`2×4096` piped, DFly2.1): `2.35 s (3,484.9) →` **`1.96 s (4,173.1 tok/s, +19.7%)`**, decode `50.34 →` **`54.37 tok/s (+8.0%)`**.
+    - `1× 5090` zero-copy pinned host RAM (`2048`, no `LEDGER=1`): `4.20 s (488.0) →` **`4.08 s (501.5 tok/s, +2.8%)`**.
+  - **Live warm `osmos-api` (`ctx=65536`, `cached_tokens=0`, `--picks`, `bbc9ffe7 → HEAD`):**
+    - `1× 5090` (`--max-tokens 4096 --parallel 4`): warm `5,058`-tok prefill `1,788.7 →` **`1,980.9 tok/s (+10.7%)`** drafted (`2,006.6` plain); warm `10,293`-tok prefill `2,213.2 →` **`2,557.1 tok/s (+15.5%)`** drafted (`2,587.2` plain); C11 code decode `S=1 / S=4`: **`27.1 / 78.8`** drafted · **`32.0 / 81.6 agg tok/s`** plain.
+    - `2× 5090` (`--max-tokens 8192 --parallel 8`): warm `5,058`-tok prefill `2,920.7 →` **`3,124.3 tok/s (+7.0%)`** drafted · `2,968.0 →` **`3,195.2 tok/s (+7.7%)`** plain; warm `10,293`-tok prefill `3,161.9 →` **`3,723.5 tok/s (+17.8%)`** drafted · `3,274.8 →` **`3,825.3 tok/s (+16.8%)`** plain; C11 code decode `S=1 / S=4 / S=8` agg: drafted `55.0 / 140.6 / 219.0 →` **`56.5 / 144.3 / 222.9 tok/s`**, plain `54.2 / 147.5 / 238.0 →` **`54.7 / 150.1 / 264.0 tok/s (+10.9% at S=8)`**.
+- **Earlier `Hy4.1-flash Q3_K` baseline (retained for reference; zero regression verified: `2× 5090 4096` `2,739.5 → 2,952.6 tok/s (+7.8%)`, decode `26.06 → 26.89 tok/s (+3.2%)`, 0-ULP `499a8266751dfa83`):**
+  - Decode (`hy4_run P=62 D=256`, `HEAD_Q8=1`): `1× 5090` `13.60 → 21.62` plain / `21.74 tok/s` DFly2.1; `2× 5090` `20.76 → 43.92` plain / `49.14 tok/s` DFly2.1.
+  - Prefill (`hy4_run`, `--picks`, `HEAD_Q8=1`): `1× 5090` `4096` `2,311.2 tok/s` cold (`~2,680` warm); `2× 5090` `4096` `2,529.8 tok/s`, `8192` piped `3,381.0` plain / `3,436.3 tok/s` DFly2.1; live warm `osmos-api` `2× 5090` `8,088`-tok `3,776.1 tok/s`, `S=1/4/8` `44.9 / 81.8 / 131.7 tok/s`.
+- **Tests & Audit:** `cuobjdump -res-usage` (`STACK:0 LOCAL:0` across all modified/new kernels in `mv.o`, `q8.o`, `mm.o`, `attn_core.o`, `hy4.o`, `quant.o`, including clearing a pre-existing `Q4_128` `q8.o` spill), `make tests`, `tools/install/test_install.py` (`122/122`), `tools/convert/test_hy4_int4_gguf.py`, `make cuda-tests` (`38/38`, including `test_mv_gpu`, `test_mm_gpu` VRAM/PCIe `Q4_128` + `FP8_128` + `Q4_K`/`Q3_K` 0-ULP tests, `test_hy4_safety_gpu` `hy4_rms_hc_post_dot_r`, and `test_mgpu_pipe_gpu` with 0 leaked GPU bytes).
 
 ## [0.37.2]: NemoChonk Nano Fused Decode Grids, Contextual Draft Bands & Target-Head Screening
 
