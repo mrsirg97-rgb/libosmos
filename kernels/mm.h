@@ -843,6 +843,74 @@ __global__ __launch_bounds__(256) void gemm_kernel(const uint8_t* __restrict__ w
     }
 }
 
+// a prompt's GEMM whose rows are heads of hk values, each head's first nk the f16 keys part (k16 [head][token][nk], past
+// f16's range the overflow flag) and its rest F32 (rest [token][head][hk - nk]): gemm_kernel's sums, no row written twice
+// or converted after. a wave's row tiles in twos, a two on one side
+// (nk, hk whole blocks of 32): a 64-byte line a token at least
+template <quant::Type T, class S, int RM, int RN, int WR, int WC, bool PipeB>
+__global__ __launch_bounds__(256) void gemm_heads_kernel(const uint8_t* __restrict__ w, uint32_t rows, uint32_t cols,
+                                                         const _Float16* __restrict__ x16, uint32_t n, uint32_t hk,
+                                                         uint32_t nk, _Float16* __restrict__ k16,
+                                                         float* __restrict__ rest, int32_t* overflow) {
+  static_assert(WR * WC * kWave == 256 && RM % 2 == 0, "8 waves, row tiles in twos");
+  constexpr int SL = S::kSlab, W = S::kWaves, BM = kTile * RM * WR, BN = kTile * RN * WC, RL = SL + kPad;
+  __shared__ __attribute__((aligned(32))) _Float16 lds2[2][gemm_stage_slabs<T, S>() * BM * RL];
+  const uint32_t row0 = blockIdx.x * BM, c0 = blockIdx.z * BN;
+  if (row0 >= rows) return;  // the whole block
+  const int wave = threadIdx.x / kWave, wr = wave / WC, wc = wave % WC;
+  const _Float16* xb[RN];
+  bool live[RN];
+#pragma unroll
+  for (int j = 0; j < RN; j++) {
+    const uint32_t t0 = c0 + (wc * RN + j) * kTile;
+    live[j] = t0 < n, xb[j] = x16 + x16_at(t0 < n ? t0 : c0, 0, cols);
+  }
+  f8 run[RM][RN];
+  gemm_body<T, S, RM, RN, WR, WC, true, PipeB>(w, row0, rows, cols, xb, live, wr, lds2, run);
+  const bool few = cols / SL < (uint32_t) W;
+  constexpr int kE = 2 * kTile + 1;  // a token's 32 rows, off the banks' stride
+  static_assert(8 * kTile * kE * sizeof(float) <= sizeof(lds2), "lds2 fits a wave's 16 x 33 floats");
+  __syncthreads();
+  float (*e)[kE] = (float (*)[kE]) ((float*) lds2 + wave * kTile * kE);
+  const uint32_t lane = threadIdx.x % kWave;
+  bool over = false;
+#pragma unroll
+  for (int j = 0; j < RN; j++)
+#pragma unroll
+    for (int i2 = 0; i2 < RM; i2 += 2) {
+      const uint32_t t0 = c0 + (wc * RN + j) * kTile, r0 = row0 + (wr * RM + i2) * kTile, h = r0 / hk, in = r0 % hk;
+      if (!live[j] || r0 >= rows) continue;
+#pragma unroll
+      for (int i = 0; i < 2; i++)
+#pragma unroll
+        for (int k = 0; k < 8; k++)
+          e[osmos_acc_col(k)][i * kTile + osmos_acc_row(k)] = few ? run[i2 + i][j][k] + 0.0f : run[i2 + i][j][k];
+      osmos_wave_barrier();
+#pragma unroll
+      for (uint32_t q = 0; q < 2; q++) {  // a lane 8 of a token's 32 rows, in two tokens
+        const uint32_t r = lane / 4 + 8 * q, c = lane % 4 * 8, t = t0 + r;
+        if (t >= n) continue;
+        const float* v = e[r] + c;
+        if (in < nk) {
+          __attribute__((aligned(16))) _Float16 o[8];
+#pragma unroll
+          for (int k = 0; k < 8; k++) {
+            float x = v[k];
+            osmos_keep(x);
+            over |= !(fabsf(x) <= kF16Max);
+            o[k] = (_Float16) x;
+          }
+          *(uint4*) (k16 + ((uint64_t) h * n + t) * nk + in + c) = *(const uint4*) o;
+        } else {
+          float4* o = (float4*) (rest + ((uint64_t) t * (rows / hk) + h) * (hk - nk) + (in - nk) + c);
+          o[0] = make_float4(v[0], v[1], v[2], v[3]), o[1] = make_float4(v[4], v[5], v[6], v[7]);
+        }
+      }
+      osmos_wave_barrier();
+    }
+  if (over) atomicOr(overflow, 1);
+}
+
 // Fused dense up + clamped_relu2 -> tiled f16 xe16 prompt GEMM (Mistral 5 dense FFN & shared expert):
 // runs gemm_body's exact K-partition sums (0-ULP identical to gemm_kernel + m5_clamped_relu2) and writes coalesced
 // 512-byte bursts directly into xe16, eliminating the F32 intermediate write+read and activation launch.

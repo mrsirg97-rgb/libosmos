@@ -484,7 +484,7 @@ bool hy4_moe(Hy4Forward *f, uint32_t n, int l, bool read, bool on_xn, const floa
                       (sh_fused ? mm_tokens_swiglu_x16(hy4_type(f, L->sh_gate), hy4_dev(f, L->sh_gate),
                                                        hy4_dev(f, L->sh_up), sh, D, f->x16, n, INFINITY, f->sh_ga,
                                                        f->overflow, f->st) &&
-                                      mm_tokens_x16(hy4_type(f, L->sh_down), hy4_dev(f, L->sh_down), D, f->sh, D, NULL,
+                                      mm_tokens_x16(hy4_mm_type(f, L->sh_down), hy4_dev(f, L->sh_down), D, f->sh, D, NULL,
                                                     0, NULL, 0, sh, f->sh_ga, n, f->st)
                                 : hy4_mat_pair(f, L->sh_gate, sh, ga, L->sh_up, sh, up, f->xn, D, n, read, &on_xn));
   const int32_t *sidx = f->sidx;
@@ -504,7 +504,7 @@ bool hy4_moe(Hy4Forward *f, uint32_t n, int l, bool read, bool on_xn, const floa
          (rup_mm ? ops_gather_sum_x16(f->probe ? f->rsum : NULL, f->eg_y, sidx, K, n, lat, f->x16, f->overflow, f->st)
                  : ops_gather_sum(f->rsum, f->eg_y, sidx, K, n, lat, f->st)) &&
          hy4_part_done(f, 23, &t) && hy4_seen(f, "routed_up_x", l, f->rsum, (uint64_t)n * lat, false) &&
-         (rup_mm ? mm_tokens_x16(hy4_type(f, L->routed_up), hy4_dev(f, L->routed_up), D, f->out_moe, D, NULL, 0, NULL,
+         (rup_mm ? mm_tokens_x16(hy4_mm_type(f, L->routed_up), hy4_dev(f, L->routed_up), D, f->out_moe, D, NULL, 0, NULL,
                                  0, lat, f->x16, n, f->st)
                  : hy4_mat(f, L->routed_up, D, lat, f->rsum, n, f->out_moe, read)) &&
          (!(f->ad.sites & OSMOS_ADAPTER_FFN) ||
@@ -515,7 +515,7 @@ bool hy4_moe(Hy4Forward *f, uint32_t n, int l, bool read, bool on_xn, const floa
                                    f->st)
                   : ops_swiglu(ga, up, sh, INFINITY, NULL, n, f->sh_act, f->st)) &&
            hy4_seen(f, "sh_down_x", l, f->sh_act, (uint64_t)n * sh, false) &&
-           (sh_mm ? mm_tokens_x16(hy4_type(f, L->sh_down), hy4_dev(f, L->sh_down), D, f->sh, D, NULL, 0, NULL, 0, sh,
+           (sh_mm ? mm_tokens_x16(hy4_mm_type(f, L->sh_down), hy4_dev(f, L->sh_down), D, f->sh, D, NULL, 0, NULL, 0, sh,
                                   f->x16, n, f->st)
                   : hy4_mat(f, L->sh_down, D, sh, f->sh_act, n, f->sh, read)))) &&
          (!(f->ad.sites & (OSMOS_ADAPTER_FFN | OSMOS_ADAPTER_FFN_SHEXP)) ||

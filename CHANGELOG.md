@@ -62,6 +62,10 @@ Adds day-1 support for **Tencent `Hy4.1-flash`** (`180B-A12B` latent MoE + compr
   - **Coalesced dead-`xl` epilogue for `hy4_mla_out` / `hy4_mla_out_x16` (`CoalescedEpi = !osmos_cuda`):** stages reduced sums through dead `xl` LDS so all 256 threads compute coalesced `sigmoid` + gated stores in parallel instead of serializing `64..100` `expf`s on `lane == 0` (`1.66×–1.81×` faster `v_b` Q8_0 projection, `0` spills).
   - **Single-pass `M <= 32` `wide_body` tiles (`mv.h`, `mv.hip`, `#if !defined(__CUDACC__)`):** added batched `float4 tmp[kLoadN]` `xl` global-to-LDS loads + `{4,16}` / `{2,28}` / `{2,32}` for `BF16` (`1.29×–1.56×` faster across `N=16..28`, `0` spills), removed the 2-pass `NW=16` `rows < cols` fallback on `FP8_128` `N=17..24`, and added `R=3, NW=28` / `NW=32` single-pass tiles for `FP8_128` and `Q8_0` (`0` spills).
 
+- **Hy4.1 prompt on gfx1151, the same bits (`kernels/{mm.h,mm.hip,mm_group.h,mv.hip,hy4.hip,attn_core.hip,attn_core_mla.h}`, `src/hy4/`):** the prompt's attention and expert matrices hand f16 rows straight to the next kernel where they went through F32 and a pack, the post-norm / HC step is one launch, and `FP8_128` / `BF16` gemms take shapes that read less. A 4,096-token prompt: **`690 -> 790 tok/s`** (`+14.6%`), `2966 -> 2716` launches; `--int4` `736 -> 809 tok/s`; decode unchanged.
+- **BF16's 1,024 / 1,536-column split shapes are Hy4's alone (`MM_BF16_SPLIT`, `GpuMatCtx.bf16_split`):** chosen by column count they also took Mistral 5's `gdp_out` and moved its prompt's bits from 0.37.2's. `tests/gpu/test_hy4_f16_gpu.hip` pins 0.37.2's BF16 hashes.
+- **`tools/bench/release_bits.py`:** each pack's prompt and decode log-probs against the last release's build, byte for byte (`ekld`'s new `READ=1`, `DRAFTER=`); a pack meant to change is named by `--expect`.
+
 ### Benchmarks & Verification (AMD Strix Halo — 128 GB, `gfx1151`, ROCm 7.2)
 
 - **Single-stream `hy4_run` (`Hy4.1-flash-INT4` lossless + BF16 Engram, `HEAD_Q8=1`, `LEDGER=1`, 100% resident `83.50 / 84.35 GiB`, 0 leaked bytes, `plain == DFly2.1` 0-ULP `47455f4f5b272983`):**

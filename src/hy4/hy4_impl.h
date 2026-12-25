@@ -10,6 +10,7 @@
 #include "osmos/gpu/bufs.h"
 #include "osmos/gpu/joint.h"
 #include "osmos/gpu/mat_dispatch.h"
+#include "osmos/gpu/mm.h"
 #include "osmos/gpu/moe_stage_gpu.h"
 #include "osmos/gpu/overflow.h"
 #include "osmos/gpu/step_common.h"
@@ -24,6 +25,7 @@
 #include "osmos/mem/rowstream.h"
 #include "osmos/model/engram.h"
 #include "osmos/model/moe_route.h"
+#include "osmos/model/qtype.h"
 #include "osmos/run/adapter_gpu.h"
 #include "osmos/run/gpu.h"
 
@@ -268,6 +270,13 @@ bool hy4_mat_pair(Hy4Forward *f, const GgufTensor *t0, uint32_t rows0, float *y0
                   float *y1, const float *x, uint32_t cols, uint32_t n, bool read, bool *ready);
 bool hy4_joint(Hy4Forward *f, const GpuJoint *j, uint32_t cols, const float *x, float *out);
 bool hy4_joint_n(Hy4Forward *f, const GpuJoint *j, uint32_t cols, const float *x, uint32_t n, float *const *dsts);
+/* a prompt slice's per-head matrices on f16 rows, a head's together (x [heads][n][cols]; mm_group_put_ok): the queries'
+   keys part to f16 rows; the attention's output to the values, gated, in f->x16 - hy4_heads_mm's bits on x's F32s, then
+   rounded, or then hy4_gate_mul_x16 */
+bool hy4_heads_q16(Hy4Forward *f, const void *const *tab, uint32_t heads, uint32_t rows, uint32_t cols, const void *x,
+                   uint32_t n, void *y, uint32_t ys, const uint32_t *yo);
+bool hy4_heads_gate(Hy4Forward *f, const void *const *tab, uint32_t heads, uint32_t rows, uint32_t cols,
+                    const void *x, uint32_t n, const float *gate, uint32_t ys, const uint32_t *yo);
 bool hy4_heads_mm(Hy4Forward *f, const void *const *tab, uint32_t heads, uint32_t rows, uint32_t cols, const float *x,
                   uint32_t xs, uint32_t xh, uint32_t n, float *y, uint32_t ys, const uint32_t *yo);
 
@@ -303,6 +312,12 @@ static inline uint32_t hy4_type(const Hy4Forward *f, const GgufTensor *t)
 {
   const uint32_t dqt = hy4_dq_type(f, t);
   return dqt ? dqt : t->type;
+}
+/* its type for the calls that take MM_BF16_SPLIT (hy4_mat_ctx's bf16_split: the same bits) */
+static inline uint32_t hy4_mm_type(const Hy4Forward *f, const GgufTensor *t)
+{
+  const uint32_t ty = hy4_type(f, t);
+  return ty == QTYPE_BF16 ? MM_BF16_SPLIT : ty;
 }
 
 /* Resident weights & setup (hip_hy4_resident.c / hip_hy4_seq.c / hip_hy4_make.c / hip_hy4_mgpu.c) */

@@ -133,12 +133,64 @@ constexpr int stage_slabs() {
   return S::kSlab >= kStageValues ? 1 : kStageValues / S::kSlab;
 }
 
-template <quant::Type T, class S, int RM, int RN, int WR, int WC, bool ONE_BUF = false>
-__global__ osmos_launch_256_2 void group_gemm_kernel(const uint8_t* const* __restrict__ wt, const int32_t* __restrict__ cnt,
-                                                             uint32_t rows, uint32_t cols, const _Float16* __restrict__ x16a,
-                                                             const uint32_t* __restrict__ xoff, uint32_t xts,
-                                                             float* __restrict__ ya, const uint32_t* __restrict__ yoff,
-                                                             uint32_t ys) {
+// where a grouped gemm's outputs go, a wave's 16 x 16 tile at a time from the LDS (e [token][row]: rows r .. r + 15 of
+// tokens t0 .. t0 + 15, n the matrix's tokens), off its yoff; kRows: its x f16 rows (from x16a + xoff[m], xts apart), not
+// tiles: F32 rows, f16 rows, or gated into a tiled x16. the f16s a
+// lane 8 values in one store (2-byte stores do not combine)
+constexpr int kPutStride = kTile + 1;
+struct GroupPutF32 {
+  static constexpr bool kF32 = true, kRows = false;
+  float* __restrict__ y;
+  uint32_t ys;
+};
+struct GroupPutF16 {
+  static constexpr bool kF32 = false, kRows = true;
+  _Float16* __restrict__ y;
+  uint32_t ys;
+  __device__ void operator()(const float (*e)[kPutStride], uint32_t t0, uint32_t n, uint32_t off, uint32_t r) const {
+    const uint32_t lane = threadIdx.x % 32, t = t0 + lane % 16, c = lane / 16 * 8;
+    if (t >= n) return;
+    __attribute__((aligned(16))) _Float16 h[8];
+#pragma unroll
+    for (uint32_t i = 0; i < 8; i++) {
+      float v = e[lane % 16][c + i];
+      osmos_keep(v);
+      h[i] = (_Float16) v;
+    }
+    *(uint4*) (y + (uint64_t) t * ys + off + r + c) = *(const uint4*) h;
+  }
+};
+struct GroupPutGate {  // hy4_gate_mul_x16's: v sigmoid(gate) to the tiles, zero past the tokens
+  static constexpr bool kF32 = false, kRows = true;
+  const float* __restrict__ gate;
+  _Float16* __restrict__ x16;
+  int32_t* overflow;
+  uint32_t ys;
+  __device__ void operator()(const float (*e)[kPutStride], uint32_t t0, uint32_t n, uint32_t off, uint32_t r) const {
+    const uint32_t lane = threadIdx.x % 32, t = t0 + lane % 16, c = lane / 16 * 8, col = off + r + c;
+    __attribute__((aligned(16))) _Float16 h[8] = {};
+    if (t < n) {
+      const float4* gp = (const float4*) (gate + (uint64_t) t * ys + col);
+      const float4 a = gp[0], b = gp[1];
+      const float g[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+      bool over = false;
+#pragma unroll
+      for (uint32_t i = 0; i < 8; i++) {
+        float v = e[lane % 16][c + i] * sigmoid(g[i]);
+        osmos_keep(v);
+        over |= !(fabsf(v) <= kF16Max);
+        h[i] = (_Float16) v;
+      }
+      if (over) atomicOr(overflow, 1);
+    }
+    *(uint4*) (x16 + x16_at(t, col, ys)) = *(const uint4*) h;
+  }
+};
+template <quant::Type T, class S, int RM, int RN, int WR, int WC, bool ONE_BUF, class Put>
+__device__ __attribute__((always_inline)) inline void group_gemm_body(
+    const uint8_t* const* __restrict__ wt, const int32_t* __restrict__ cnt, uint32_t rows, uint32_t cols,
+    const _Float16* __restrict__ x16a, const uint32_t* __restrict__ xoff, uint32_t xts,
+    const uint32_t* __restrict__ yoff, Put to) {
   static_assert(WR * WC * kWave == 256, "8 waves");
   constexpr int SL = S::kSlab, G = SL / kTile, W = S::kWaves, BM = kTile * RM * WR, BN = kTile * RN * WC;
   constexpr int SP = stage_slabs<S>();
@@ -160,7 +212,6 @@ __global__ osmos_launch_256_2 void group_gemm_kernel(const uint8_t* const* __res
   const uint32_t n = (uint32_t) cm;
   const uint8_t* w = wt[m];
   const _Float16* x16 = x16a + (xoff ? xoff[m] : 0u);
-  float* y = ya + yoff[m];
   const uint32_t row0 = blockIdx.x * BM, c0 = bz * BN;
   if (row0 >= rows || c0 >= n) return;  // the whole block: past the matrix's rows or its tokens
   const int wave = threadIdx.x / kWave, lane_r = threadIdx.x & 15;
@@ -170,8 +221,12 @@ __global__ osmos_launch_256_2 void group_gemm_kernel(const uint8_t* const* __res
 #pragma unroll
   for (int j = 0; j < RN; j++) {
     const uint32_t t0 = c0 + (wc * RN + j) * kTile;
-    live[j] = t0 < n, xb[j] = x16 + x16_at(t0 < n ? t0 : c0, 0, xts);
+    live[j] = t0 < n, xb[j] = x16 + (Put::kRows ? (uint64_t) (t0 < n ? t0 : c0) * xts : x16_at(t0 < n ? t0 : c0, 0, xts));
   }
+  auto load_x = [&](int j, uint32_t k) {  // tile j's x fragment at column k (past n, a last tile's rows: columns unread)
+    if constexpr (Put::kRows) return osmos_load_b_s(xb[j] + k, (int) xts);
+    else return osmos_load_b(xb[j] + (uint64_t) (k / kTile) * kFrag);
+  };
   f8 run[RM][RN], acc[RM][RN];
   const uint32_t slabs = cols / SL;
   const int nparts = slabs < (uint32_t) W ? (int) slabs : W;  // (slabs < W: waves nparts..W-1 add +0 in tile)
@@ -301,10 +356,9 @@ __global__ osmos_launch_256_2 void group_gemm_kernel(const uint8_t* const* __res
     for (int i = 0; i < SP; i++)
       if (i < ns) {
         const uint32_t k0 = ((uint32_t) p + (uint32_t) (q + i) * W) * SL;
-        const uint64_t g_base = (uint64_t) (k0 / kTile) * kFrag;
         osmos_fb bc[RN];
 #pragma unroll
-        for (int j = 0; j < RN; j++) bc[j] = osmos_load_b(xb[j] + g_base);
+        for (int j = 0; j < RN; j++) bc[j] = load_x(j, k0);
 #pragma unroll
         for (int g = 0; g < G; g++) {
           osmos_fa a[RM];
@@ -320,9 +374,8 @@ __global__ osmos_launch_256_2 void group_gemm_kernel(const uint8_t* const* __res
             }
           }
           if (g + 1 < G) {
-            const uint64_t gn_off = g_base + (uint64_t) (g + 1) * kFrag;
 #pragma unroll
-            for (int j = 0; j < RN; j++) bn[j] = osmos_load_b(xb[j] + gn_off);
+            for (int j = 0; j < RN; j++) bn[j] = load_x(j, k0 + (g + 1) * kTile);
           }
 #pragma unroll
           for (int j = 0; j < RN; j++)
@@ -363,7 +416,7 @@ __global__ osmos_launch_256_2 void group_gemm_kernel(const uint8_t* const* __res
   }
   // Transpose each 16x16 WMMA tile through the now-free lds2 so every half-wave writes 16 consecutive floats
   // (one exact 64-byte cache line) per token instead of scattering across 16 cache lines ys*4 bytes apart (0-ULP).
-  constexpr int kEpiStride = kTile + 1;
+  constexpr int kEpiStride = kPutStride;
   static_assert(8 * kTile * kEpiStride * sizeof(float) <= sizeof(lds2), "lds2 fits per-wave 16x17 float tile");
   __syncthreads();
   float (*epi)[kEpiStride] = (float (*)[kEpiStride]) ((uint8_t*) lds2 + wave * kTile * kEpiStride * sizeof(float));
@@ -380,16 +433,35 @@ __global__ osmos_launch_256_2 void group_gemm_kernel(const uint8_t* const* __res
       for (int e = 0; e < 8; e++)
         epi[osmos_acc_col(e)][osmos_acc_row(e)] = slabs < (uint32_t) W ? run[i][j][e] + 0.0f : run[i][j][e];
       osmos_wave_barrier();
-      if (r + (uint32_t) dr < rows) {
+      if constexpr (!Put::kF32) {
+        to(epi, t_tile, n, yoff[m], r);
+      } else if (r + (uint32_t) dr < rows) {
+        float* y = to.y + yoff[m];
 #pragma unroll
         for (int tk = 0; tk < kTile; tk += 2) {
           const uint32_t t = t_tile + (uint32_t) (tk + half_w);
-          if (t < n) y[(uint64_t) t * ys + r + (uint32_t) dr] = epi[tk + half_w][dr];
+          if (t < n) y[(uint64_t) t * to.ys + r + (uint32_t) dr] = epi[tk + half_w][dr];
         }
       }
       osmos_wave_barrier();
     }
   }
+}
+template <quant::Type T, class S, int RM, int RN, int WR, int WC, bool ONE_BUF = false>
+__global__ osmos_launch_256_2 void group_gemm_kernel(const uint8_t* const* __restrict__ wt, const int32_t* __restrict__ cnt,
+                                                             uint32_t rows, uint32_t cols, const _Float16* __restrict__ x16a,
+                                                             const uint32_t* __restrict__ xoff, uint32_t xts,
+                                                             float* __restrict__ ya, const uint32_t* __restrict__ yoff,
+                                                             uint32_t ys) {
+  group_gemm_body<T, S, RM, RN, WR, WC, ONE_BUF>(wt, cnt, rows, cols, x16a, xoff, xts, yoff, GroupPutF32{ya, ys});
+}
+template <quant::Type T, class S, int RM, int RN, int WR, int WC, class Put>
+__global__ osmos_launch_256_2 void group_gemm_put_kernel(const uint8_t* const* __restrict__ wt,
+                                                         const int32_t* __restrict__ cnt, uint32_t rows, uint32_t cols,
+                                                         const _Float16* __restrict__ x16a,
+                                                         const uint32_t* __restrict__ xoff, uint32_t xts,
+                                                         const uint32_t* __restrict__ yoff, Put to) {
+  group_gemm_body<T, S, RM, RN, WR, WC, false>(wt, cnt, rows, cols, x16a, xoff, xts, yoff, to);
 }
 
 // n matrices at once (blockIdx.y the matrix m): its w from the table, its x the tiled x16 from x16 + xoff[m] (rows xts

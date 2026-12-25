@@ -109,12 +109,12 @@ constexpr bool bf16_four(uint32_t cols) { return cols == kBf16FourColsA || cols 
 // 64-col Short<kBF16> and osmos1.7b's Bf16Four untouched)
 struct Bf16256 { using S = mm::Shape<64, 4, 4>; };
 struct Bf16512 { using S = mm::Shape<64, 8, 4>; };
+// MM_BF16_SPLIT's (Hy4's: q_b 1,024 columns, the shared expert's down and routed_up 1,536): a row's sum in 8 or 4
+// waves' parts. asked for, never by columns alone - Mistral 5's gdp_out is 1,536 x 3,072 too, its bits Short<kBF16>'s
 struct Bf161024 { using S = mm::Shape<128, 8, 8>; };
 struct Bf161536 { using S = mm::Shape<128, 4, 8>; };
 constexpr bool bf16_256(uint32_t cols) { return cols == 256; }
 constexpr bool bf16_512(uint32_t cols) { return cols == 512; }
-constexpr bool bf16_1024(uint32_t cols) { return cols == 1024; }
-constexpr bool bf16_1536(uint32_t cols) { return cols == 1536; }
 // UD-Q4_K_XL's expert types, on the register-A path (mm.h's kRegA): Q4_K 32 x 16 x 2 (its 2,560-column rows' 80
 // slabs for 16 waves to share: the decode's latency hidden; a 32-value slab's lane holds 2 chunks, so U 2 at most),
 // Q5_1 32 x 8 x 2 (its 640-column down: 20 slabs too few for 16). the 64-value slabs through LDS were not taken: they
@@ -491,7 +491,8 @@ constexpr int kGemmRm = 2, kGemmRn = 2, kGemmWr = 2, kGemmWc = 4;
 constexpr int kGemmRm = 2, kGemmRn = 4, kGemmWr = 2, kGemmWc = 4;
 #endif
 // a type's gemm blocks (kGemm*'s but where measured): its rows and tokens a wave in tiles, its waves' grid
-template <quant::Type T> struct GemmPlan { static constexpr int Rm = kGemmRm, Rn = kGemmRn, Wr = kGemmWr, Wc = kGemmWc; };
+template <quant::Type T> struct GemmPlan { static constexpr int Rm = kGemmRm, Rn = kGemmRn, Wr = kGemmWr, Wc = kGemmWc;
+                                              static constexpr bool Pipe = false; };
 #if defined(__CUDACC__)
 // BF16/BF16R on sm_120: <2,1,2,4> (BM=64, BN=64) drops regs 168->124 (2 CTAs/SM, STACK:0) and pairs with PipeB=true
 // (+26% to +47% across 1024..13824-col dense Hy4.1/Ink2/M5 shapes, 0-ULP identical).
@@ -499,16 +500,28 @@ template <> struct GemmPlan<quant::kBF16> { static constexpr int Rm = 2, Rn = 1,
 template <> struct GemmPlan<quant::kBF16R> { static constexpr int Rm = 2, Rn = 1, Wr = 2, Wc = 4; };
 template <> struct GemmPlan<quant::kQ4_0> { static constexpr int Rm = 2, Rn = 1, Wr = 2, Wc = 4; };
 #endif
+#if !defined(__CUDACC__)
+// RDNA3: a wave a block's whole 64 rows x 32 tokens (each x fragment read for 4 row tiles, not 2), the next fragments'
+// loads under this one's WMMAs: +27% on 3072 x 16384, +5-7% on the rest measured (FP8_128, BF16; the same block, bits)
+struct GemmRowsPlan { static constexpr int Rm = 4, Rn = 2, Wr = 1, Wc = 8; static constexpr bool Pipe = true; };
+template <> struct GemmPlan<quant::kFP8_128> : GemmRowsPlan {};
+template <> struct GemmPlan<quant::kBF16> : GemmRowsPlan {};
+#endif
 #ifdef GEMM_NVFP4
-template <> struct GemmPlan<quant::kNVFP4> { static constexpr int Rm = GEMM_RM, Rn = GEMM_RN, Wr = GEMM_WR, Wc = GEMM_WC; };
+template <> struct GemmPlan<quant::kNVFP4> { static constexpr int Rm = GEMM_RM, Rn = GEMM_RN, Wr = GEMM_WR, Wc = GEMM_WC; static constexpr bool Pipe = false; };
 #endif
 constexpr uint32_t kGemmMinTokens = 4 * mm::kTile;  // past it: CT 8's counts
 
 // Single unified dense-shape resolver shared across launch, silu_launch, batch, gm_launch, fits, and gemm_runs.
 // Passes (ShapeTag{}, std::bool_constant<AllowGemm>{}) so unreachable kBF16R shapes and shadowed CT=8 tile kernels
 // are never instantiated.
-template <quant::Type T, typename Fn>
+template <quant::Type T, bool Split = false, typename Fn>
 bool with_shape(uint32_t cols, Fn&& fn) {
+  if constexpr (Split) {
+    static_assert(T == quant::kBF16, "MM_BF16_SPLIT's type");
+    if (cols == 1024) return fn(Bf161024{}, std::true_type{});
+    if (cols == 1536) return fn(Bf161536{}, std::true_type{});
+  }
   if constexpr (T == quant::kBF16R)
     if (cols < 2048 || cols > 16384 || (cols & (cols - 1))) return false;
   if constexpr (T == quant::kBF16) {
@@ -516,8 +529,6 @@ bool with_shape(uint32_t cols, Fn&& fn) {
     if (bf16_nine(cols)) return fn(Bf16Nine{}, std::true_type{});
     if (bf16_256(cols)) return fn(Bf16256{}, std::true_type{});
     if (bf16_512(cols)) return fn(Bf16512{}, std::true_type{});
-    if (bf16_1024(cols)) return fn(Bf161024{}, std::true_type{});
-    if (bf16_1536(cols)) return fn(Bf161536{}, std::true_type{});
   }
   if constexpr (T == quant::kIQ4_XS) {
     if (iq4xs_wide(cols)) return fn(Iq4xsWide{}, std::bool_constant<kGemm<T>>{});
@@ -642,19 +653,19 @@ bool launch_gemm(const Mats& m, uint32_t cols, const void* x16, uint32_t n, hipS
       return hipGetLastError() == hipSuccess;
     }
   }
-  mm::gemm_kernel<T, S, P::Rm, P::Rn, P::Wr, P::Wc, false>
+  mm::gemm_kernel<T, S, P::Rm, P::Rn, P::Wr, P::Wc, !osmos_cuda && P::Pipe>
       <<<dim3(gx, gy, gz), 256, 0, s>>>(
           (const uint8_t*) m.w[0], (const uint8_t*) m.w[1], m.rows[0], m.rows[1], cols, (const _Float16*) x16, n,
           m.y[0], m.y[1], m.ys[0], m.ys[1]);
   return hipGetLastError() == hipSuccess;
 }
 
-template <quant::Type T>
+template <quant::Type T, bool Split = false>
 bool launch(const Mats& m, uint32_t cols, const void* x16, uint32_t n, hipStream_t s) {
   for (int i = 0; i < (m.w[1] ? 2 : 1); i++)
     if (m.rows[i] % mm::kTile || (n > 1 && m.ys[i] < m.rows[i])) return false;
   if (cols % quant::Block<T>::values) return false;
-  return with_shape<T>(cols, [&](auto tag, auto allow_gemm) {
+  return with_shape<T, Split>(cols, [&](auto tag, auto allow_gemm) {
     using S = typename decltype(tag)::S;
     if (cols % S::kSlab) return false;
     if constexpr (decltype(allow_gemm)::value) {
@@ -829,6 +840,7 @@ bool run(uint32_t type, const Mats& m, uint32_t cols, const void* x16, uint32_t 
   case quant::t: return launch<quant::t>(m, cols, x16, n, s);
     MM_TYPES(RUN)
 #undef RUN
+    case MM_BF16_SPLIT: return launch<quant::kBF16, true>(m, cols, x16, n, s);
     default: return false;
   }
 }
@@ -1210,6 +1222,97 @@ extern "C" bool mm_group_vram(uint32_t type, const void* const* w, const int32_t
                               uint32_t rows, uint32_t cols, const void* x16, const uint32_t* xoff, uint32_t xts,
                               float* y, const uint32_t* yoff, uint32_t ys, void* stream) {
   return group_dispatch(type, w, cnt, n_mat, max_cnt, rows, cols, x16, xoff, xts, y, yoff, ys, stream, true);
+}
+
+// a grouped gemm's f16 outputs (GroupPut's): the per-head matrices' type alone, at the counts group_launch gives the
+// gemm. on CUDA not taken: its Q8_0 shapes are group_gemm's own
+constexpr uint32_t kPutRows = mm::kTile * kGroupGemmRm * kGroupGemmWr;
+extern "C" bool mm_group_put_ok(uint32_t type, uint32_t rows, uint32_t cols, uint32_t max_cnt) {
+  return !osmos_cuda && type == quant::kQ8_0 && rows && cols && rows % kPutRows == 0 && mm_fits(type, rows, cols) &&
+         max_cnt > 4 * mm::kTile && max_cnt <= MM_MAX_TOKENS;
+}
+
+template <class Put>
+static bool group_put(uint32_t type, const void* const* w, const int32_t* cnt, uint32_t n_mat, uint32_t max_cnt,
+                      uint32_t rows, uint32_t cols, const void* x16, const uint32_t* xoff, uint32_t xts,
+                      const uint32_t* yoff, const Put& put, void* stream) {
+  constexpr quant::Type T = quant::kQ8_0;
+  if (!mm_group_put_ok(type, rows, cols, max_cnt) || !w || !cnt || !x16 || !yoff || !n_mat || n_mat > MM_MAX_GROUP ||
+      xts < cols || xts % mm::kTile)
+    return false;
+  auto run = [&](auto tag) {
+    using S = typename decltype(tag)::S;
+    if (cols % S::kSlab) return false;
+    constexpr uint32_t BN = mm::kTile * kGroupGemmRn * kGroupGemmWc;
+    mm::group_gemm_put_kernel<T, S, kGroupGemmRm, kGroupGemmRn, kGroupGemmWr, kGroupGemmWc, Put>
+        <<<dim3(rows / kPutRows, n_mat, (max_cnt + BN - 1) / BN), 256, 0, (hipStream_t) stream>>>(
+            (const uint8_t* const*) w, cnt, rows, cols, (const _Float16*) x16, xoff, xts, yoff, put);
+    return hipGetLastError() == hipSuccess;
+  };
+  return odd<T>(cols) ? run(Odd<T>{}) : run(Tuned<T>{});
+}
+
+extern "C" bool mm_group_rows_f16(uint32_t type, const void* const* w, const int32_t* cnt, uint32_t n_mat,
+                                  uint32_t max_cnt, uint32_t rows, uint32_t cols, const void* x, const uint32_t* xoff,
+                                  uint32_t xs, void* y, const uint32_t* yoff, uint32_t ys, void* stream) {
+  return (uintptr_t) x % 32 == 0 && y && y != x && (uintptr_t) y % 16 == 0 && ys % 8 == 0 &&
+         group_put(type, w, cnt, n_mat, max_cnt, rows, cols, x, xoff, xs, yoff, mm::GroupPutF16{(_Float16*) y, ys},
+                   stream);
+}
+
+// a matrix of heads' rows split as gemm_heads_kernel's: the types and shapes with_shape gives the gemm
+constexpr uint32_t kHeadsRun = 2 * mm::kTile;
+template <quant::Type T, bool Split = false, typename Fn>
+static bool heads_shape(uint32_t rows, uint32_t cols, uint32_t n, Fn&& fn) {
+  if (osmos_cuda || !gemm_runs<T>(rows, cols, n)) return false;
+  return with_shape<T, Split>(cols, [&](auto tag, auto allow_gemm) {
+    if constexpr (decltype(allow_gemm)::value) return fn(tag);
+    else return false;
+  });
+}
+template <typename Fn>
+static bool heads_type(uint32_t type, uint32_t rows, uint32_t cols, uint32_t n, Fn&& fn) {
+  if (type == quant::kFP8_128) return heads_shape<quant::kFP8_128>(rows, cols, n, [&](auto t) {
+    return fn(std::integral_constant<quant::Type, quant::kFP8_128>{}, t);
+  });
+  if (type == quant::kBF16) return heads_shape<quant::kBF16>(rows, cols, n, [&](auto t) {
+    return fn(std::integral_constant<quant::Type, quant::kBF16>{}, t);
+  });
+  if (type == MM_BF16_SPLIT) return heads_shape<quant::kBF16, true>(rows, cols, n, [&](auto t) {
+    return fn(std::integral_constant<quant::Type, quant::kBF16>{}, t);
+  });
+  return false;
+}
+extern "C" bool mm_heads_split_ok(uint32_t type, uint32_t heads, uint32_t hk, uint32_t nk, uint32_t cols, uint32_t n) {
+  return heads && nk && nk < hk && nk % kHeadsRun == 0 && hk % kHeadsRun == 0 &&
+         heads_type(type, heads * hk, cols, n, [](auto, auto) { return true; });
+}
+extern "C" bool mm_heads_split(uint32_t type, const void* w, uint32_t heads, uint32_t hk, uint32_t nk, uint32_t cols,
+                               const void* x16, uint32_t n, void* k16, float* rest, int32_t* overflow, void* stream) {
+  if (!mm_heads_split_ok(type, heads, hk, nk, cols, n) || !w || !x16 || !k16 || !rest || !overflow ||
+      (uintptr_t) k16 % 16 || (uintptr_t) rest % 16)
+    return false;
+  if (__builtin_expect(g_osmos_calib_tap != nullptr, 0))
+    calib_tap_observe_x16(g_osmos_calib_tap, w, x16, n, cols, stream);
+  return heads_type(type, heads * hk, cols, n, [&](auto t, auto tag) {
+    using S = typename decltype(tag)::S;
+    using P = GemmPlan<decltype(t)::value>;
+    constexpr uint32_t BM = mm::kTile * P::Rm * P::Wr, BN = mm::kTile * P::Rn * P::Wc;
+    mm::gemm_heads_kernel<decltype(t)::value, S, P::Rm, P::Rn, P::Wr, P::Wc, P::Pipe>
+        <<<dim3((heads * hk + BM - 1) / BM, 1, (n + BN - 1) / BN), 256, 0, (hipStream_t) stream>>>(
+            (const uint8_t*) w, heads * hk, cols, (const _Float16*) x16, n, hk, nk, (_Float16*) k16, rest, overflow);
+    return hipGetLastError() == hipSuccess;
+  });
+}
+
+extern "C" bool mm_group_rows_gate_x16(uint32_t type, const void* const* w, const int32_t* cnt, uint32_t n_mat,
+                                       uint32_t max_cnt, uint32_t rows, uint32_t cols, const void* x, const uint32_t* xoff,
+                                       uint32_t xs, const float* gate, const uint32_t* yoff, uint32_t ys, void* x16_out,
+                                       int32_t* overflow, void* stream) {
+  return (uintptr_t) x % 32 == 0 && gate && (uintptr_t) gate % 16 == 0 && x16_out && (uintptr_t) x16_out % 16 == 0 &&
+         x16_out != x && overflow && ys && ys % mm::kTile == 0 &&
+         group_put(type, w, cnt, n_mat, max_cnt, rows, cols, x, xoff, xs, yoff,
+                   mm::GroupPutGate{gate, (_Float16*) x16_out, overflow, ys}, stream);
 }
 
 extern "C" bool mm_group_pair(uint32_t type, const void* const* w0, const void* const* w1, const int32_t* cnt,

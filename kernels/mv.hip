@@ -67,6 +67,10 @@ constexpr Wide kWideBf_16 = {4, 16}, kWideBf_28 = {2, 28}, kWideBf_32 = {2, 32};
 // F32's own; and at most kNarrow.r rows (the mixers' inject, the shared expert's gate) mv.h's narrow tile, a wave all
 // the rows of its own tokens. a tile's sums are its rows' and tokens' own: any of them the same bits
 constexpr Wide kWideF32 = {3, 12}, kNarrow = {4, 1};
+// a prompt's tokens (RDNA3): more rows a wave, so x (read whole for each block's rows) read fewer times - BF16 (Engram's
+// projection, 15360 x 1536) +22%, F32 (the routers, 512 x 3072, 256 x 4096) +14-20%; below the counts no gain
+constexpr Wide kWideBfPrompt = {4, 32}, kWideF32Prompt = {4, 16};
+constexpr uint32_t kBfPromptTokens = 64, kF32PromptTokens = 256;
 constexpr bool use_wide16(uint32_t n_tok) { return (n_tok + 15) / 16 < (n_tok + 11) / 12; }
 constexpr int pick_wide_opt(uint32_t n_tok) {
   if (n_tok <= 12) return 12;
@@ -404,6 +408,9 @@ bool by_tokens(const void* w, uint32_t rows, uint32_t cols, const float* x, uint
     if constexpr (T == quant::kF32) {
       if constexpr (osmos_cuda)
         if (n_tok >= 16u) return call_wide<T, 3, 16>(w, rows, cols, x, xs, n_tok, out, s);
+      if constexpr (!osmos_cuda)
+        if (n_tok >= kF32PromptTokens)
+          return call_wide<T, kWideF32Prompt.r, kWideF32Prompt.nw>(w, rows, cols, x, xs, n_tok, out, s);
       return call_wide<T, kWideF32.r, kWideF32.nw>(w, rows, cols, x, xs, n_tok, out, s);
     }
 #if defined(__CUDACC__)
@@ -417,6 +424,8 @@ bool by_tokens(const void* w, uint32_t rows, uint32_t cols, const float* x, uint
       if (n_tok <= 16u) return call_wide<T, kWideBf_16.r, kWideBf_16.nw>(w, rows, cols, x, xs, n_tok, out, s);
       if (n_tok <= 28u) return call_wide<T, kWideBf_28.r, kWideBf_28.nw>(w, rows, cols, x, xs, n_tok, out, s);
       if (n_tok <= 32u) return call_wide<T, kWideBf_32.r, kWideBf_32.nw>(w, rows, cols, x, xs, n_tok, out, s);
+      if (n_tok >= kBfPromptTokens)
+        return call_wide<T, kWideBfPrompt.r, kWideBfPrompt.nw>(w, rows, cols, x, xs, n_tok, out, s);
       const uint32_t p28 = (n_tok + 27u) / 28u, p32 = (n_tok + 31u) / 32u;
       return p28 <= p32 ? call_wide<T, kWideBf_28.r, kWideBf_28.nw>(w, rows, cols, x, xs, n_tok, out, s)
                         : call_wide<T, kWideBf_32.r, kWideBf_32.nw>(w, rows, cols, x, xs, n_tok, out, s);

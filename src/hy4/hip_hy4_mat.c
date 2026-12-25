@@ -23,6 +23,7 @@ static GpuMatCtx hy4_mat_ctx(Hy4Forward *f, uint32_t cols)
                      .overflow = f->overflow,
                      .x16_tokens = f->x16_tokens,
                      .allow_bf16_mm = true,
+                     .bf16_split = true,
                      .prefer_mm_tile = false,
                      .w4_act = {f->w4_x_q, f->w4_x_sx, cols, f->chunk_tokens}};
 }
@@ -72,6 +73,34 @@ bool hy4_joint_n(Hy4Forward *f, const GpuJoint *j, uint32_t cols, const float *x
   return gpu_joint_run(j, &act, cols, x, n, dsts, f->st);
 }
 
+/* the per-head groups' counts and x16 offsets for c tokens at stride values a head (the last call's kept) */
+static bool heads_meta(Hy4Forward *f, uint32_t heads, uint32_t c, uint32_t stride)
+{
+  if (f->hm_heads == heads && f->hm_c == c && f->hm_stride == stride)
+    return true;
+  if (!hy4_head_meta(f->hcnt, f->head_xo, heads, (int32_t)c, stride, f->st))
+    return false;
+  f->hm_heads = heads, f->hm_c = c, f->hm_stride = stride;
+  return true;
+}
+
+static uint32_t head_stride(uint32_t n, uint32_t cols) { return (n + MM_TILE - 1) / MM_TILE * MM_TILE * cols; }
+
+bool hy4_heads_q16(Hy4Forward *f, const void *const *tab, uint32_t heads, uint32_t rows, uint32_t cols, const void *x,
+                   uint32_t n, void *y, uint32_t ys, const uint32_t *yo)
+{
+  return heads_meta(f, heads, n, n * cols) &&
+         mm_group_rows_f16(QTYPE_Q8_0, tab, f->hcnt, heads, n, rows, cols, x, f->head_xo, cols, y, yo, ys, f->st);
+}
+
+bool hy4_heads_gate(Hy4Forward *f, const void *const *tab, uint32_t heads, uint32_t rows, uint32_t cols, const void *x,
+                    uint32_t n, const float *gate, uint32_t ys, const uint32_t *yo)
+{
+  return heads_meta(f, heads, n, n * cols) &&
+         mm_group_rows_gate_x16(QTYPE_Q8_0, tab, f->hcnt, heads, n, rows, cols, x, f->head_xo, cols, gate, yo,
+                                ys, f->x16, f->overflow, f->st);
+}
+
 bool hy4_heads_mm(Hy4Forward *f, const void *const *tab, uint32_t heads, uint32_t rows, uint32_t cols, const float *x,
                   uint32_t xs, uint32_t xh, uint32_t n, float *y, uint32_t ys, const uint32_t *yo)
 {
@@ -79,16 +108,8 @@ bool hy4_heads_mm(Hy4Forward *f, const void *const *tab, uint32_t heads, uint32_
   for (uint32_t a = 0; ok && a < n; a += MM_MAX_TOKENS)
   {
     const uint32_t c = n - a < MM_MAX_TOKENS ? n - a : MM_MAX_TOKENS;
-    const uint32_t c16 = (c + MM_TILE - 1) / MM_TILE * MM_TILE;
-    const uint32_t stride = c16 * cols;
-    bool hm_ok = (f->hm_heads == heads && f->hm_c == c && f->hm_stride == stride);
-    if (!hm_ok)
-    {
-      hm_ok = hy4_head_meta(f->hcnt, f->head_xo, heads, (int32_t)c, stride, f->st);
-      if (hm_ok)
-        f->hm_heads = heads, f->hm_c = c, f->hm_stride = stride;
-    }
-    ok = mm_x16_heads(x + (uint64_t)a * xs, xs, c, heads, xh, cols, f->x16, f->overflow, f->st) && hm_ok &&
+    ok = mm_x16_heads(x + (uint64_t)a * xs, xs, c, heads, xh, cols, f->x16, f->overflow, f->st) &&
+         heads_meta(f, heads, c, head_stride(c, cols)) &&
          mm_group(QTYPE_Q8_0, tab, f->hcnt, heads, c, rows, cols, f->x16, f->head_xo, cols, y + (uint64_t)a * ys, yo,
                   ys, f->st);
   }

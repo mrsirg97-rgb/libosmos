@@ -9,6 +9,9 @@
 #define MM_MAX_TOKENS 2048
 #define MM_MAX_GROUP 65535
 
+/* BF16 for mm_run, mm_tokens*, mm_heads_split alone: its 1,024- and 1,536-column rows summed in 8 or 4 parts at once
+   (faster, other bits: a family asks for it, Hy4 here), any other columns QTYPE_BF16's. what fits is QTYPE_BF16's */
+#define MM_BF16_SPLIT (0x200u | QTYPE_BF16)
 bool mm_known(uint32_t type);
 bool mm_fits(uint32_t type, uint32_t rows, uint32_t cols);
 bool mm_gemm(uint32_t type, uint32_t rows, uint32_t cols, uint32_t n);
@@ -75,6 +78,23 @@ bool mm_group(uint32_t type, const void *const *w, const int32_t *cnt, uint32_t 
 bool mm_group_vram(uint32_t type, const void *const *w, const int32_t *cnt, uint32_t n_mat, uint32_t max_cnt,
                    uint32_t rows, uint32_t cols, const void *x16, const uint32_t *xoff, uint32_t xts, float *y,
                    const uint32_t *yoff, uint32_t ys, void *stream);
+/* mm_group with f16 sides in its F32s' place, where mm_group_put_ok (the per-head matrices' type, a prompt's counts,
+   AMD; else false, nothing written) - the same bits. x: f16 rows, no tiles (matrix m's token t at x + xoff[m] + t * xs,
+   32-byte aligned; read by whole MM_TILEs of rows: readable to them past the tokens). mm_group_rows_f16: y's rows f16.
+   mm_group_rows_gate_x16: y's ys-wide rows times sigmoid(gate) as hy4_gate_mul_x16 lays them (x16_out: not x) */
+bool mm_group_put_ok(uint32_t type, uint32_t rows, uint32_t cols, uint32_t max_cnt);
+bool mm_group_rows_f16(uint32_t type, const void *const *w, const int32_t *cnt, uint32_t n_mat, uint32_t max_cnt,
+                       uint32_t rows, uint32_t cols, const void *x, const uint32_t *xoff, uint32_t xs, void *y,
+                       const uint32_t *yoff, uint32_t ys, void *stream);
+bool mm_group_rows_gate_x16(uint32_t type, const void *const *w, const int32_t *cnt, uint32_t n_mat, uint32_t max_cnt,
+                            uint32_t rows, uint32_t cols, const void *x, const uint32_t *xoff, uint32_t xs,
+                            const float *gate, const uint32_t *yoff, uint32_t ys, void *x16_out, int32_t *overflow,
+                            void *stream);
+/* mm_run's values for a matrix of heads' rows (hk a head), a prompt's counts: each head's first nk f16 (k16 [heads][n]
+   [nk]; past f16's range the flag overflow), its rest F32 (rest [n][heads][hk - nk]). where mm_heads_split_ok (AMD) */
+bool mm_heads_split_ok(uint32_t type, uint32_t heads, uint32_t hk, uint32_t nk, uint32_t cols, uint32_t n);
+bool mm_heads_split(uint32_t type, const void *w, uint32_t heads, uint32_t hk, uint32_t nk, uint32_t cols,
+                    const void *x16, uint32_t n, void *k16, float *rest, int32_t *overflow, void *stream);
 bool mm_group_pair(uint32_t type, const void *const *w0, const void *const *w1, const int32_t *cnt, uint32_t n_mat,
                    uint32_t max_cnt, uint32_t rows, uint32_t cols, const void *x16, const uint32_t *xoff, uint32_t xts,
                    float *y0, float *y1, const uint32_t *yoff, uint32_t ys, void *stream);

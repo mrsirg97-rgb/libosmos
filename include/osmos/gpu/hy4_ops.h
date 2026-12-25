@@ -111,6 +111,9 @@ bool hy4_mla_q(const float *q, const void *k_b, uint32_t heads, uint32_t nope, u
                const float *freqs, const int32_t *pos, uint32_t n_tok, float *qa, void *stream);
 bool hy4_mla_qrope(const float *q, uint32_t heads, uint32_t qk, uint32_t row, uint32_t rope_dim, const float *freqs,
                    const int32_t *pos, uint32_t n_tok, float *qa, void *stream);
+/* hy4_mla_qrope's values rounded to f16, into f16 rows (rope_dim / 2 at most 64, a multiple of 4) */
+bool hy4_mla_qrope16(const float *q, uint32_t heads, uint32_t qk, uint32_t row, uint32_t rope_dim, const float *freqs,
+                     const int32_t *pos, uint32_t n_tok, void *qa, void *stream);
 bool hy4_gate_mul(float *out, const float *gate, uint64_t n, void *stream);
 bool hy4_gate_mul_x16(const float *in, const float *gate, uint32_t cols, uint32_t n_tok, float *out, void *x16,
                       int32_t *overflow, void *stream);

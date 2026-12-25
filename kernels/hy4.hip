@@ -311,7 +311,6 @@ __global__ __launch_bounds__(kThreads) void rms_hc_post_dot_kernel(
   }
 }
 
-#if defined(__CUDACC__)
 // Step 1 of large-N fused post+dot on CUDA: compute per-token RMS reciprocal once (16 KB for N=4096, STACK:0).
 __global__ __launch_bounds__(kThreads) void rms_inv_kernel(const float* __restrict__ x, const float* __restrict__ add,
                                                            float eps, uint32_t dim, float* __restrict__ out_r) {
@@ -383,7 +382,6 @@ __global__ __launch_bounds__(kThreads, 2) void rms_hc_post_dot_pre_r_kernel(
     }
   }
 }
-#endif
 
 __global__ __launch_bounds__(256) void head_meta_kernel(int32_t* cnt, uint32_t* xo, uint32_t heads, int32_t n,
                                                         uint32_t stride) {
@@ -916,6 +914,42 @@ __global__ __launch_bounds__(kThreads) void q_rope_kernel(const float* __restric
       }
     }
     if (cached && t + gridDim.x < n_tok) __syncthreads();
+  }
+}
+
+// q_rope_kernel's values as f16 rows (qa f16): a thread 4 pairs, its two float4s in and one 16-byte store out
+constexpr uint32_t kRope16Pairs = 4;
+__global__ __launch_bounds__(kThreads) void q_rope16_kernel(const float* __restrict__ q, uint32_t n_tok, uint32_t heads,
+                                                            uint32_t qk, uint32_t row, uint32_t rope_dim,
+                                                            const float* __restrict__ freqs,
+                                                            const int32_t* __restrict__ pos,
+                                                            _Float16* __restrict__ qa) {
+  __shared__ float cs[kRopeCacheMax], sn[kRopeCacheMax];
+  const uint32_t half = rope_dim >> 1, per = half / kRope16Pairs, total = heads * per;
+  for (uint32_t t = blockIdx.x; t < n_tok; t += gridDim.x) {
+    const int32_t p = pos[t];
+    if (threadIdx.x < half) {
+      const float a = (float) p * freqs[threadIdx.x];
+      cs[threadIdx.x] = cosf(a), sn[threadIdx.x] = sinf(a);
+    }
+    __syncthreads();
+    for (uint32_t j = threadIdx.x; j < total; j += kThreads) {
+      const uint32_t h = j / per, i = j % per * kRope16Pairs;
+      const float4* in = (const float4*) (q + ((uint64_t) t * heads + h) * qk + qk - rope_dim + 2 * i);
+      const float4 a = in[0], b = in[1];
+      const float x[2 * kRope16Pairs] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+      __attribute__((aligned(16))) _Float16 o[2 * kRope16Pairs];
+#pragma unroll
+      for (uint32_t k = 0; k < kRope16Pairs; k++) {
+        const float c = cs[i + k], s = sn[i + k], x0 = x[2 * k], x1 = x[2 * k + 1];
+        float y0 = x0 * c + (-x1) * s, y1 = x1 * c + x0 * s;
+        osmos_keep(y0);
+        osmos_keep(y1);
+        o[2 * k] = (_Float16) y0, o[2 * k + 1] = (_Float16) y1;
+      }
+      *(uint4*) (qa + ((uint64_t) t * heads + h) * row + row - rope_dim + 2 * i) = *(const uint4*) o;
+    }
+    if (t + gridDim.x < n_tok) __syncthreads();
   }
 }
 
@@ -1790,7 +1824,6 @@ extern "C" bool hy4_rms_hc_post_dot_r(float* h, const float* x, const float* add
     return ok();
   }
   const uint32_t gy = launches::grid_y((uint32_t) (((uint64_t) n_tok + kHcTok - 1) / kHcTok));
-#if defined(__CUDACC__)
   if (rms_tmp) {
     rms_inv_kernel<<<n_tok, kThreads, 0, s>>>(x, add, eps, dim, rms_tmp);
     if (!ok()) return false;
@@ -1802,9 +1835,6 @@ extern "C" bool hy4_rms_hc_post_dot_r(float* h, const float* x, const float* add
           h, x, add, norm_w, rms_tmp, post, dim, n_tok, next_fn, next_scratch);
     return ok();
   }
-#else
-  (void) rms_tmp;
-#endif
   rms_hc_post_kernel<<<n_tok, kThreads, 0, s>>>(h, x, add, norm_w, eps, post, hc, dim);
   if (!ok()) return false;
   if (next_rows == 2 * hc)
@@ -2375,6 +2405,18 @@ extern "C" bool hy4_mla_qrope(const float* q, uint32_t heads, uint32_t qk, uint3
     return false;
   q_rope_kernel<<<launches::grid_y(n_tok), kThreads, 0, st(stream)>>>(q, n_tok, heads, qk, row, rope_dim, freqs, pos,
                                                                       qa);
+  return ok();
+}
+
+extern "C" bool hy4_mla_qrope16(const float* q, uint32_t heads, uint32_t qk, uint32_t row, uint32_t rope_dim,
+                                const float* freqs, const int32_t* pos, uint32_t n_tok, void* qa, void* stream) {
+  constexpr uint32_t kRun = 2 * kRope16Pairs;
+  if (!q || !freqs || !pos || !qa || !heads || heads > launches::kMaxGridY || !n_tok || !rope_dim ||
+      rope_dim % kRun || rope_dim / 2 > kRopeCacheMax || rope_dim > qk || rope_dim > row || qk % 4 || row % kRun ||
+      (uintptr_t) q % 16 || (uintptr_t) qa % 16)
+    return false;
+  q_rope16_kernel<<<launches::grid_y(n_tok), kThreads, 0, st(stream)>>>(q, n_tok, heads, qk, row, rope_dim, freqs, pos,
+                                                                        (_Float16*) qa);
   return ok();
 }
 

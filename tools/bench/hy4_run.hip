@@ -118,6 +118,8 @@ int main(int argc, char** argv) {
   o.budget = getenv("BUDGET") ? (uint64_t) (atof(getenv("BUDGET")) * (1ull << 30)) : FIT_BUDGET_NOW;
   o.ledger = ledger;
   o.dfly = dfly;
+  o.int4 = getenv("INT4") != nullptr;
+  o.int4_dense = getenv("INT4_DENSE") != nullptr;
   o.dfly_q8 = !getenv("DFLY_BF16");
   o.picks = picks_in.empty() ? nullptr : picks_in.data();
   for (uint32_t d = 0; d < n_devs; d++) o.devices[d] = devs[d];

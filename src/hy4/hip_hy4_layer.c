@@ -151,8 +151,17 @@ static bool attention_slice(Hy4Forward *f, const Hy4Run *run, uint32_t runs, con
                              (sw || hy4_mat_on(f, L->ix_proj, IH, ixw, xn, D, n, read, &on_xn)));
   ok = ok && hy4_part_done(f, 8, &t);
   float *qb_dsts[2] = {q_buf, f->ixq};
+  /* a prompt's attention on f16 sides where the kernels take them: its queries split as they come (the keys part f16,
+     the rotary part F32: q_rope, past it in q's room), its queries and output f16 rows in qa's and olat's room, its
+     values gated straight into out's x16 - the same bits, no F32 between */
+  const bool out_mm = read && n <= f->x16_tokens && !((H * vd) % MM_TILE) && hy4_mm_ok(f, L->out, D, H * vd);
+  const bool sides = read && !f->probe && attn_core_f16(f->mla[l]);
+  const bool o16 = sides && out_mm && mm_group_put_ok(QTYPE_Q8_0, vd, lat, n);
   const bool qb_mm = read && n <= f->x16_tokens && !(ql % MM_TILE) && hy4_mm_ok(f, L->q_b, H * qk, ql) &&
                      (sw || hy4_mm_ok(f, L->ix_q_b, IH * ID, ql));
+  const bool q16 = sides && qb_mm && !(rd % 8) && mm_group_put_ok(QTYPE_Q8_0, lat, nope, n) &&
+                   mm_heads_split_ok(hy4_mm_type(f, L->q_b), H, qk, nope, ql, n);
+  float *const q_rope = q16 ? (float *)((uint16_t *)q_buf + (uint64_t)n * H * nope) : q_buf;
   if (qb_mm)
   {
     ok = ok && ops_rms_x16(qr, ql, ql, hy4_fv(f, L->q_a_norm), g->rms_eps, n, f->probe ? qres_buf : NULL, ql, f->x16,
@@ -164,16 +173,23 @@ static bool attention_slice(Hy4Forward *f, const Hy4Run *run, uint32_t runs, con
     ok = ok && ops_rms(qr, ql, ql, hy4_fv(f, L->q_a_norm), g->rms_eps, n, qres_buf, ql, f->st);
   }
   ok = ok && hy4_seen(f, "q_x", l, qres_buf, (uint64_t)n * ql, false) &&
-       (!read && !sw ? hy4_joint_n(f, &f->j_qb[l], ql, qres_buf, n, qb_dsts)
+       (q16 ? mm_heads_split(hy4_mm_type(f, L->q_b), hy4_dev(f, L->q_b), H, qk, nope, ql, f->x16, n, q_buf, q_rope,
+                             f->overflow, f->st) &&
+                  (sw || hy4_mat_on(f, L->ix_q_b, IH * ID, f->ixq, qres_buf, ql, n, read, &on_qres))
+        : !read && !sw
+            ? hy4_joint_n(f, &f->j_qb[l], ql, qres_buf, n, qb_dsts)
                      : hy4_mat_pair(f, L->q_b, H * qk, q_buf, sw ? NULL : L->ix_q_b, IH * ID, f->ixq, qres_buf, ql, n,
                                     read, &on_qres));
   if (ok && !sw)
     ok = hy4_ix_query(f->ixq, ixw, IH, ID, rd, f->freqs_sparse, pos, n, f->st);
   ok = ok && hy4_part_done(f, 9, &t);
-  ok = ok && (read ? hy4_heads_mm(f, f->kb_tab + (uint64_t)l * HY4_MAX_HEADS, H, lat, nope, q_buf, H * qk, qk, n,
-                                  qa_buf, H * row, f->kb_yo) &&
-                         hy4_mla_qrope(q_buf, H, qk, row, rd, freqs, pos, n, qa_buf, f->st)
-                   : hy4_mla_q(q_buf, hy4_dev(f, L->k_b), H, nope, lat, rd, freqs, pos, n, qa_buf, f->st));
+  ok = ok && (q16    ? hy4_heads_q16(f, f->kb_tab + (uint64_t)l * HY4_MAX_HEADS, H, lat, nope, q_buf, n, qa_buf,
+                                     H * row, f->kb_yo) &&
+                           hy4_mla_qrope16(q_rope, H, rd, row, rd, freqs, pos, n, qa_buf, f->st)
+              : read ? hy4_heads_mm(f, f->kb_tab + (uint64_t)l * HY4_MAX_HEADS, H, lat, nope, q_buf, H * qk, qk, n,
+                                    qa_buf, H * row, f->kb_yo) &&
+                           hy4_mla_qrope(q_buf, H, qk, row, rd, freqs, pos, n, qa_buf, f->st)
+                     : hy4_mla_q(q_buf, hy4_dev(f, L->k_b), H, nope, lat, rd, freqs, pos, n, qa_buf, f->st));
   Hy4KvRun kv_runs[HY4_MAX_RUNS];
   AttnStep asteps[HY4_MAX_RUNS];
   for (uint32_t r = 0; r < runs; r++)
@@ -185,11 +201,16 @@ static bool attention_slice(Hy4Forward *f, const Hy4Run *run, uint32_t runs, con
     const int32_t *bt = sw ? NULL : s->kv.d_pages;
     kv_runs[r] = (Hy4KvRun){kva + o * row, pos + o, cache, m, bt, sw ? 0u : KV_PAGE_TOKENS};
     const int32_t last_p = pin_pos[o + m - 1];
-    asteps[r] = (AttnStep){.q = qa_buf + o * H * row,
+    asteps[r] = (AttnStep){.q = q16 ? NULL : qa_buf + o * H * row,
+                           .q16 = q16 ? (const uint16_t *)qa_buf + o * H * row : NULL,
                            .n_tok = m,
                            .pos = pos + o,
                            .sink = hy4_fv(f, L->sinks),
-                           .out = olat_buf + o * H * lat,
+                           .out = o16 ? NULL : olat_buf + o * H * lat,
+                           .out16 = o16 ? olat_buf : NULL,
+                           .out16_rows = o16 ? n : 0,
+                           .x16_row0 = o16 ? (uint32_t)o : 0,
+                           .overflow = o16 ? f->overflow : NULL,
                            .read = read,
                            .keys = {.k = cache,
                                     .v = cache,
@@ -206,8 +227,9 @@ static bool attention_slice(Hy4Forward *f, const Hy4Run *run, uint32_t runs, con
   ok = ok && dfly_snap_all(f, run, runs, snap_run, l);
   ok = ok && attn_core_run_many(f->mla[l], asteps, runs, f->st) && hy4_part_done(f, 12, &t);
   f->x16 = sw ? f->x16_sw3 : f->x16_sp3;
-  const bool out_mm = read && n <= f->x16_tokens && !((H * vd) % MM_TILE) && hy4_mm_ok(f, L->out, D, H * vd);
-  ok = ok && (read ? hy4_heads_mm(f, f->vb_tab + (uint64_t)l * HY4_MAX_HEADS, H, vd, lat, olat_buf, H * lat, lat, n,
+  ok = ok && (o16    ? hy4_heads_gate(f, f->vb_tab + (uint64_t)l * HY4_MAX_HEADS, H, vd, lat, olat_buf, n, gt, H * vd,
+                                      f->vb_yo)
+              : read ? hy4_heads_mm(f, f->vb_tab + (uint64_t)l * HY4_MAX_HEADS, H, vd, lat, olat_buf, H * lat, lat, n,
                                   ao_buf, H * vd, f->vb_yo) &&
                          (out_mm ? hy4_gate_mul_x16(ao_buf, gt, H * vd, n, f->probe ? ao_buf : NULL, f->x16,
                                                     f->overflow, f->st)
@@ -215,7 +237,7 @@ static bool attention_slice(Hy4Forward *f, const Hy4Run *run, uint32_t runs, con
                    : hy4_mla_out(olat_buf, hy4_dev(f, L->v_b), gt, H, lat, vd, n, ao_buf, f->st));
   ok = ok && hy4_part_done(f, 13, &t);
   return ok && hy4_seen(f, "attn_out_x", l, ao_buf, (uint64_t)n * H * vd, false) &&
-         (out_mm ? mm_tokens_x16(hy4_type(f, L->out), hy4_dev(f, L->out), D, out_buf, D, NULL, 0, NULL, 0, H * vd,
+         (out_mm ? mm_tokens_x16(hy4_mm_type(f, L->out), hy4_dev(f, L->out), D, out_buf, D, NULL, 0, NULL, 0, H * vd,
                                  f->x16, n, f->st)
                  : hy4_mat(f, L->out, D, H * vd, ao_buf, n, out_buf, read)) &&
          osmos_adapter_gpu_apply(&f->ad, OSMOS_SITE_ATTN, l, out_buf, n, D, f->st) &&
@@ -300,7 +322,8 @@ static bool dense(Hy4Forward *f, uint32_t n, int l, bool read, bool on_xn, const
   return hy4_seen(f, "ffn_x", l, f->xn, (uint64_t)n * D, false) &&
          (dn_fused ? mm_tokens_swiglu_x16(hy4_type(f, L->ffn_gate), hy4_dev(f, L->ffn_gate), hy4_dev(f, L->ffn_up), ff,
                                           D, f->x16, n, INFINITY, f->dense_ga, f->overflow, f->st) &&
-                         mm_tokens_x16(hy4_type(f, L->ffn_down), hy4_dev(f, L->ffn_down), D, f->dense_out, D, NULL, 0,
+                         mm_tokens_x16(hy4_mm_type(f, L->ffn_down), hy4_dev(f, L->ffn_down), D, f->dense_out, D, NULL,
+                                       0,
                                        NULL, 0, ff, f->dense_ga, n, f->st)
                    : ((joint1    ? hy4_joint(f, &f->j_ffn[l], D, f->xn, f->jo_dense)
                        : joint_n ? hy4_joint_n(f, &f->j_ffn[l], D, f->xn, n, dsts)
@@ -309,7 +332,7 @@ static bool dense(Hy4Forward *f, uint32_t n, int l, bool read, bool on_xn, const
                                               f->overflow, f->st)
                              : ops_swiglu(ga, up, ff, INFINITY, NULL, n, f->dense_act, f->st)) &&
                       hy4_seen(f, "ffn_down_x", l, f->dense_act, (uint64_t)n * ff, false) &&
-                      (dn_mm ? mm_tokens_x16(hy4_type(f, L->ffn_down), hy4_dev(f, L->ffn_down), D, f->dense_out, D,
+                      (dn_mm ? mm_tokens_x16(hy4_mm_type(f, L->ffn_down), hy4_dev(f, L->ffn_down), D, f->dense_out, D,
                                              NULL, 0, NULL, 0, ff, f->x16, n, f->st)
                              : hy4_mat(f, L->ffn_down, D, ff, f->dense_act, n, f->dense_out, read)))) &&
          (!(f->ad.sites & OSMOS_ADAPTER_FFN) ||
