@@ -13,7 +13,7 @@ bool hy4_is_w4(const Hy4Forward *f, const GgufTensor *t)
 bool hy4_mm_ok(const Hy4Forward *f, const GgufTensor *t, uint32_t rows, uint32_t cols)
 {
   const uint32_t ty = t ? hy4_type(f, t) : 0u;
-  return t && !hy4_is_w4(f, t) && mm_known(ty) && mm_fits(ty, rows, cols);
+  return t && !hy4_is_w4(f, t) && (mm_known(ty) || ty == QTYPE_BF16) && mm_fits(ty, rows, cols);
 }
 
 static GpuMatCtx hy4_mat_ctx(Hy4Forward *f, uint32_t cols)
@@ -22,7 +22,7 @@ static GpuMatCtx hy4_mat_ctx(Hy4Forward *f, uint32_t cols)
                      .x16 = f->x16,
                      .overflow = f->overflow,
                      .x16_tokens = f->x16_tokens,
-                     .allow_bf16_mm = false,
+                     .allow_bf16_mm = true,
                      .prefer_mm_tile = false,
                      .w4_act = {f->w4_x_q, f->w4_x_sx, cols, f->chunk_tokens}};
 }

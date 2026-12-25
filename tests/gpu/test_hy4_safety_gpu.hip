@@ -18,6 +18,7 @@ extern "C" {
 #include "osmos/gpu/q8.h"
 #include "osmos/gpu/route.h"
 #include "osmos/hy4/forward.h"
+#include "osmos/model/qtype.h"
 #include "osmos/run/draft.h"
 #include "../../src/hy4/hy4_impl.h"
 }
@@ -1612,6 +1613,64 @@ static void test_mla_mm_and_stage_remap() {
   printf("  moe_stage_remap & mla_mm_kernel (H=16,32,64 F32/Q8 paged 0-ULP + F32 parity) ok\n");
 }
 
+// 17. Hy4 BF16 prefill shapes (Bf161024, Bf161536): 0-ULP batch invariance across 1/16/65/256 tokens & F32 parity
+static void test_bf16_hy4_shapes() {
+  const uint32_t col_list[2] = {1024u, 1536u};
+  const uint32_t n_list[4] = {1u, 16u, 65u, 256u};
+  constexpr uint32_t R = 128u, NMAX = 256u;
+  for (uint32_t C : col_list) {
+    CHECK(mm_fits(QTYPE_BF16, R, C) && mm_gemm(QTYPE_BF16, R, C, 256u));
+    std::vector<uint16_t> hw((size_t) R * C);
+    std::vector<float> hx((size_t) NMAX * C);
+    for (size_t i = 0; i < hw.size(); i++) {
+      const float v = 0.25f * detf((uint32_t) i + C);
+      uint32_t u;
+      memcpy(&u, &v, 4);
+      hw[i] = (uint16_t) (u >> 16);
+    }
+    for (size_t i = 0; i < hx.size(); i++) hx[i] = 0.5f * detf((uint32_t) (i * 3u + 17u));
+    uint16_t *dw = nullptr, *dx16 = nullptr;
+    float *dx = nullptr, *dy = nullptr;
+    int32_t *dovf = nullptr;
+    HIP_OK(hipMalloc(&dw, hw.size() * 2));
+    HIP_OK(hipMalloc(&dx, hx.size() * 4));
+    HIP_OK(hipMalloc(&dx16, (size_t) NMAX * C * 2));
+    HIP_OK(hipMalloc(&dy, (size_t) NMAX * R * 4));
+    HIP_OK(hipMalloc(&dovf, 4));
+    HIP_OK(hipMemcpy(dw, hw.data(), hw.size() * 2, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(dx, hx.data(), hx.size() * 4, hipMemcpyHostToDevice));
+    std::vector<float> ref0(R);
+    for (uint32_t ni = 0; ni < 4u; ni++) {
+      const uint32_t N = n_list[ni];
+      HIP_OK(hipMemset(dovf, 0, 4));
+      CHECK(mm_tokens(QTYPE_BF16, dw, R, dy, R, nullptr, 0, nullptr, 0, C, dx, C, N, dx16, dovf, false, nullptr));
+      HIP_OK(hipDeviceSynchronize());
+      int32_t ovf = 1;
+      HIP_OK(hipMemcpy(&ovf, dovf, 4, hipMemcpyDeviceToHost));
+      CHECK(ovf == 0);
+      std::vector<float> hy((size_t) N * R);
+      HIP_OK(hipMemcpy(hy.data(), dy, hy.size() * 4, hipMemcpyDeviceToHost));
+      if (ni == 0u) {
+        ref0.assign(hy.begin(), hy.begin() + R);
+        for (uint32_t r = 0; r < R; r++) {
+          double acc = 0.0;
+          for (uint32_t c = 0; c < C; c++) {
+            uint32_t u = (uint32_t) hw[(size_t) r * C + c] << 16;
+            float wf;
+            memcpy(&wf, &u, 4);
+            acc += (double) wf * (double) hx[c];
+          }
+          CHECK(fabs(acc - (double) ref0[r]) < 2e-2);
+        }
+      } else {
+        CHECK(memcmp(ref0.data(), hy.data(), R * sizeof(float)) == 0);
+      }
+    }
+    HIP_OK(hipFree(dw)); HIP_OK(hipFree(dx)); HIP_OK(hipFree(dx16)); HIP_OK(hipFree(dy)); HIP_OK(hipFree(dovf));
+  }
+  printf("  Hy4 BF16 prefill shapes (1024, 1536: 1/16/65/256 tok 0-ULP + F32 parity) ok\n");
+}
+
 int main() {
   printf("test_hy4_safety_gpu:\n");
   test_forward_null_guards();
@@ -1630,6 +1689,7 @@ int main() {
   test_dfly21_kernels();
   test_dfly21_loader_guards();
   test_mla_mm_and_stage_remap();
+  test_bf16_hy4_shapes();
   printf("test_hy4_safety_gpu: ALL PASS\n");
   return 0;
 }

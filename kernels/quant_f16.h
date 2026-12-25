@@ -347,6 +347,41 @@ template <> __device__ inline h8 decode_h<kQ4_0>(const uint8_t* b, int k) {
   return q4_0_pair_h(((uint32_t) q >> sh) & 0x0F0F0F0Fu, ((uint32_t) (q >> 32) >> sh) & 0x0F0F0F0Fu, d2);
 }
 
+// Q4_128 as f16: exact packed f16 fast path for all normal FP16-representable scales (incl. all BF16 scales in
+// [2^-14, 4096): |d * (q - 8)| has <= 14 sig bits -> exact in F32, so single f16 rounding matches decode<kQ4_128>
+// bit-for-bit across all 16 nibbles); arbitrary/subnormal/extreme F32 scales fall back to exact F32 -> f16.
+__device__ inline bool q4_128_fast_ok(uint32_t du) {
+  const uint32_t exp_d = (du >> 23) & 0xFFu;
+  return (du & 0x00001FFFu) == 0u && (exp_d - 113u) <= 25u;
+}
+__device__ inline h8 q4_128_chunk_slow_raw(uint32_t du, uint32_t q0, uint32_t q1, uint32_t sh) {
+  const float d = __uint_as_float(du);
+  const uint32_t w0 = (q0 >> sh) & 0x0F0F0F0Fu, w1 = (q1 >> sh) & 0x0F0F0F0Fu;
+  h8 h;
+#pragma unroll
+  for (int j = 0; j < 4; j++) {
+    float v = mul(d, (float) ((int) ((w0 >> (8 * j)) & 0x0Fu) - 8));
+    osmos_keep(v);
+    h[j] = (_Float16) v;
+  }
+#pragma unroll
+  for (int j = 0; j < 4; j++) {
+    float v = mul(d, (float) ((int) ((w1 >> (8 * j)) & 0x0Fu) - 8));
+    osmos_keep(v);
+    h[4 + j] = (_Float16) v;
+  }
+  return h;
+}
+template <> __device__ inline h8 decode_h<kQ4_128>(const uint8_t* b, int k) {
+  const uint32_t du = *(const uint32_t*) b;
+  const int sub = k >> 2, c = k & 3;
+  const uint32_t* qp = (const uint32_t*) (b + 4 + sub * 16 + (c & 1) * kChunk);
+  const uint32_t q0 = qp[0], q1 = qp[1], sh = 4u * (uint32_t) (c >> 1);
+  if (__builtin_expect(!q4_128_fast_ok(du), 0)) return q4_128_chunk_slow_raw(du, q0, q1, sh);
+  const uint32_t d2 = osmos_f16_splat(__builtin_bit_cast(uint16_t, (_Float16) __uint_as_float(du)));
+  return q4_0_pair_h((q0 >> sh) & 0x0F0F0F0Fu, (q1 >> sh) & 0x0F0F0F0Fu, d2);
+}
+
 // Q4_1 as f16, decode<kQ4_1>'s exact bits rounded to f16
 template <> __device__ inline h8 decode_h<kQ4_1>(const uint8_t* b, int k) {
   float v[kChunk];
@@ -1134,6 +1169,35 @@ __device__ __attribute__((always_inline)) inline void decode_hn(const uint8_t* b
       out[0] = q4_0_pair_h((qw[0] >> sh) & 0x0F0F0F0Fu, (qw[1] >> sh) & 0x0F0F0F0Fu, d2);
       out[1] = q4_0_pair_h((qw[2] >> sh) & 0x0F0F0F0Fu, (qw[3] >> sh) & 0x0F0F0F0Fu, d2);
     }
+  } else if constexpr (T == kQ4_128 && N > 1) {  // a 32-value sub-block's F32 scale and 16 nibble bytes loaded once (0-ULP)
+    static_assert(N == 2 || N == 4, "a run within one 32-value sub-block");
+    const uint32_t du = *(const uint32_t*) b;
+    const uint32_t* qp = (const uint32_t*) (b + 4 + (k >> 2) * 16);
+    const uint32_t qw[4] = {qp[0], qp[1], qp[2], qp[3]};
+    if (__builtin_expect(!q4_128_fast_ok(du), 0)) {
+      if constexpr (N == 4) {
+        out[0] = q4_128_chunk_slow_raw(du, qw[0], qw[1], 0u);
+        out[1] = q4_128_chunk_slow_raw(du, qw[2], qw[3], 0u);
+        out[2] = q4_128_chunk_slow_raw(du, qw[0], qw[1], 4u);
+        out[3] = q4_128_chunk_slow_raw(du, qw[2], qw[3], 4u);
+      } else {
+        const uint32_t sh = 4u * (uint32_t) ((k & 3) >> 1);
+        out[0] = q4_128_chunk_slow_raw(du, qw[0], qw[1], sh);
+        out[1] = q4_128_chunk_slow_raw(du, qw[2], qw[3], sh);
+      }
+    } else {
+      const uint32_t d2 = osmos_f16_splat(__builtin_bit_cast(uint16_t, (_Float16) __uint_as_float(du)));
+      if constexpr (N == 4) {
+        out[0] = q4_0_pair_h(qw[0] & 0x0F0F0F0Fu, qw[1] & 0x0F0F0F0Fu, d2);
+        out[1] = q4_0_pair_h(qw[2] & 0x0F0F0F0Fu, qw[3] & 0x0F0F0F0Fu, d2);
+        out[2] = q4_0_pair_h((qw[0] >> 4) & 0x0F0F0F0Fu, (qw[1] >> 4) & 0x0F0F0F0Fu, d2);
+        out[3] = q4_0_pair_h((qw[2] >> 4) & 0x0F0F0F0Fu, (qw[3] >> 4) & 0x0F0F0F0Fu, d2);
+      } else {
+        const uint32_t sh = 4u * (uint32_t) ((k & 3) >> 1);
+        out[0] = q4_0_pair_h((qw[0] >> sh) & 0x0F0F0F0Fu, (qw[1] >> sh) & 0x0F0F0F0Fu, d2);
+        out[1] = q4_0_pair_h((qw[2] >> sh) & 0x0F0F0F0Fu, (qw[3] >> sh) & 0x0F0F0F0Fu, d2);
+      }
+    }
   } else if constexpr (T == kQ6_K && N > 1) {  // a group's d0, scales, ql and qh loaded once via wide memcpy (0-ULP)
     static_assert(N == 2 || N == 4, "a run within one group");
     const int g = k / 4, h = g / 4, r = g % 4, l0 = (k % 4) * kChunk;
@@ -1407,6 +1471,34 @@ struct RawRun<kFP8_128, 4> {
 #pragma unroll
       for (int i = 0; i < 4; i++) out[i] = fp8_128_words_h(q[2 * i], q[2 * i + 1], d256);
     }
+  }
+};
+
+template <>
+struct RawRun<kQ4_128, 4> {
+  static constexpr bool kSplit = true;
+  static constexpr bool kSplitOneBuf = !osmos_cuda;
+  uint32_t du;
+  uint32_t qw[4];
+  __device__ __forceinline__ void load(const uint8_t* b, int k) {
+    du = *(const uint32_t*) b;
+    const uint32_t* qp = (const uint32_t*) (b + 4 + (k >> 2) * 16);
+#pragma unroll
+    for (int i = 0; i < 4; i++) qw[i] = qp[i];
+  }
+  __device__ __forceinline__ void decode(h8* out) const {
+    if (__builtin_expect(!q4_128_fast_ok(du), 0)) {
+      out[0] = q4_128_chunk_slow_raw(du, qw[0], qw[1], 0u);
+      out[1] = q4_128_chunk_slow_raw(du, qw[2], qw[3], 0u);
+      out[2] = q4_128_chunk_slow_raw(du, qw[0], qw[1], 4u);
+      out[3] = q4_128_chunk_slow_raw(du, qw[2], qw[3], 4u);
+      return;
+    }
+    const uint32_t d2 = osmos_f16_splat(__builtin_bit_cast(uint16_t, (_Float16) __uint_as_float(du)));
+    out[0] = q4_0_pair_h(qw[0] & 0x0F0F0F0Fu, qw[1] & 0x0F0F0F0Fu, d2);
+    out[1] = q4_0_pair_h(qw[2] & 0x0F0F0F0Fu, qw[3] & 0x0F0F0F0Fu, d2);
+    out[2] = q4_0_pair_h((qw[0] >> 4) & 0x0F0F0F0Fu, (qw[1] >> 4) & 0x0F0F0F0Fu, d2);
+    out[3] = q4_0_pair_h((qw[2] >> 4) & 0x0F0F0F0Fu, (qw[3] >> 4) & 0x0F0F0F0Fu, d2);
   }
 };
 

@@ -83,6 +83,8 @@ template <> struct Tuned<quant::kMXFP8> { using S = mm::Shape<64, 4, 4>; static 
 // (gate/up: 2 passes, ~190-206 GB/s) and 4 waves for Short<kFP8_128> (down 512 cols: 1 pass, zero idle waves)
 template <> struct Short<quant::kFP8_128> { using S = mm::Shape<128, 4, 8>; };
 template <> struct Tuned<quant::kFP8_128> { using S = mm::Shape<128, 8, 8>; static constexpr int kMaxCt = 8; };
+// Q4_128 (Hy4.1-flash-INT4 lossless gs=128 routed experts: 1536 cols = 12 slabs = 3 passes x 4 waves, zero idle waves)
+template <> struct Tuned<quant::kQ4_128> { using S = mm::Shape<128, 4, 8>; static constexpr int kMaxCt = 8; };
 // BF16 (Inkling-2-Mini's dense weights, as released): a value f16's where it is one - all but those below f16's
 // normal range (each within 2^-25 of its own); not in mm_known's table (QTYPE_MM): a family takes it by name (ink2's
 // mm_takes), the others' BF16 matrices their matvec's
@@ -107,8 +109,12 @@ constexpr bool bf16_four(uint32_t cols) { return cols == kBf16FourColsA || cols 
 // 64-col Short<kBF16> and osmos1.7b's Bf16Four untouched)
 struct Bf16256 { using S = mm::Shape<64, 4, 4>; };
 struct Bf16512 { using S = mm::Shape<64, 8, 4>; };
+struct Bf161024 { using S = mm::Shape<128, 8, 8>; };
+struct Bf161536 { using S = mm::Shape<128, 4, 8>; };
 constexpr bool bf16_256(uint32_t cols) { return cols == 256; }
 constexpr bool bf16_512(uint32_t cols) { return cols == 512; }
+constexpr bool bf16_1024(uint32_t cols) { return cols == 1024; }
+constexpr bool bf16_1536(uint32_t cols) { return cols == 1536; }
 // UD-Q4_K_XL's expert types, on the register-A path (mm.h's kRegA): Q4_K 32 x 16 x 2 (its 2,560-column rows' 80
 // slabs for 16 waves to share: the decode's latency hidden; a 32-value slab's lane holds 2 chunks, so U 2 at most),
 // Q5_1 32 x 8 x 2 (its 640-column down: 20 slabs too few for 16). the 64-value slabs through LDS were not taken: they
@@ -255,7 +261,7 @@ struct GroupPlan {
                                 T == quant::kNVFP4 || T == quant::kIQ3_XXS || T == quant::kIQ3_S || T == quant::kQ2_K || T == quant::kQ3_K ||
                                 T == quant::kIQ2_S || T == quant::kIQ2_XXS || T == quant::kIQ2_XS || T == quant::kIQ1_M ||
                                 T == quant::kIQ1_S || T == quant::kMXFP4 || T == quant::kMXFP8 || T == quant::kFP8_128 ||
-                                T == quant::kQ8_0;
+                                T == quant::kQ4_128 || T == quant::kQ8_0;
   // On CUDA (170-SM sm_120, 65536 regs/SM), group_gemm beats group_ct across all kGemm types including IQ1_M/IQ2/Q2_K.
   static constexpr bool kGemmMid =
       kGemm && (osmos_cuda || !(T == quant::kIQ2_XXS || T == quant::kIQ2_XS || T == quant::kIQ1_M || T == quant::kIQ1_S ||
@@ -437,7 +443,8 @@ struct Mats {
 template <quant::Type T>
 constexpr bool kGemm =
     T == quant::kQ6_K || T == quant::kQ8_0 || T == quant::kQ4_0 || T == quant::kQ4_1 || T == quant::kNVFP4 ||
-    T == quant::kBF16 || T == quant::kBF16R || T == quant::kMXFP8 || T == quant::kFP8_128 || T == quant::kQ5_K ||
+    T == quant::kBF16 || T == quant::kBF16R || T == quant::kMXFP8 || T == quant::kFP8_128 || T == quant::kQ4_128 ||
+    T == quant::kQ5_K ||
     T == quant::kQ5_KR || T == quant::kQ4_K || T == quant::kIQ4_XS || T == quant::kIQ1_M || T == quant::kIQ1_S ||
     T == quant::kIQ2_XXS || T == quant::kIQ2_XS || T == quant::kIQ2_S || T == quant::kQ2_0 || T == quant::kQ2_K ||
     T == quant::kIQ3_XXS || T == quant::kIQ3_S || T == quant::kQ3_K || T == quant::kIQ4_NL || T == quant::kMXFP4;
@@ -467,6 +474,8 @@ bool with_shape(uint32_t cols, Fn&& fn) {
     if (bf16_nine(cols)) return fn(Bf16Nine{}, std::true_type{});
     if (bf16_256(cols)) return fn(Bf16256{}, std::true_type{});
     if (bf16_512(cols)) return fn(Bf16512{}, std::true_type{});
+    if (bf16_1024(cols)) return fn(Bf161024{}, std::true_type{});
+    if (bf16_1536(cols)) return fn(Bf161536{}, std::true_type{});
   }
   if constexpr (T == quant::kIQ4_XS) {
     if (iq4xs_wide(cols)) return fn(Iq4xsWide{}, std::bool_constant<kGemm<T>>{});
@@ -739,7 +748,7 @@ bool batch_x16(mm::PartsX16 px, uint32_t count, uint32_t cols, uint32_t n, hipSt
 #define MM_GROUP_TYPES(X)                                                                                    \
   X(kQ8_0) X(kQ5_K) X(kQ5_KR) X(kQ6_K) X(kIQ1_M) X(kIQ2_XXS) X(kIQ2_XS) X(kIQ1_S) X(kIQ2_S) X(kIQ3_XXS)      \
       X(kIQ3_S) X(kIQ4_NL) X(kQ4_0) X(kQ4_1) X(kIQ4_XS) X(kQ2_0) X(kQ2_K) X(kQ3_K) X(kQ4_K) X(kQ5_1) X(kMXFP4)        \
-      X(kMXFP8) X(kFP8_128) X(kNVFP4)
+      X(kMXFP8) X(kFP8_128) X(kQ4_128) X(kNVFP4)
 #define MM_TYPES(X) MM_GROUP_TYPES(X) X(kBF16) X(kBF16R)
 
 bool run(uint32_t type, const Mats& m, uint32_t cols, const void* x16, uint32_t n, hipStream_t s,
@@ -1151,8 +1160,9 @@ extern "C" bool mm_group_pair(uint32_t type, const void* const* w0, const void* 
 }
 
 #define MM_GROUP_SWIGLU_TYPES(F)                                                                           \
-  F(kQ8_0) F(kFP8_128) F(kIQ3_XXS) F(kIQ3_S) F(kIQ2_XXS) F(kIQ2_XS) F(kIQ2_S) F(kIQ1_M) F(kIQ1_S)         \
-  F(kIQ4_XS) F(kIQ4_NL) F(kQ4_K) F(kQ5_K) F(kQ6_K) F(kQ3_K) F(kQ2_K) F(kNVFP4) F(kMXFP4) F(kMXFP8) F(kQ2_0)
+  F(kQ8_0) F(kFP8_128) F(kQ4_128) F(kIQ3_XXS) F(kIQ3_S) F(kIQ2_XXS) F(kIQ2_XS) F(kIQ2_S) F(kIQ1_M)        \
+  F(kIQ1_S) F(kIQ4_XS) F(kIQ4_NL) F(kQ4_K) F(kQ5_K) F(kQ6_K) F(kQ3_K) F(kQ2_K) F(kNVFP4) F(kMXFP4)        \
+  F(kMXFP8) F(kQ2_0)
 #define MM_GROUP_SWIGLU_INK2_TYPES(F)                                                                      \
   F(kNVFP4) F(kMXFP8) F(kQ2_0) F(kQ8_0) F(kIQ1_S) F(kQ4_K) F(kIQ3_S) F(kIQ3_XXS) F(kIQ2_XXS) F(kIQ2_XS)   \
   F(kIQ2_S) F(kIQ1_M)

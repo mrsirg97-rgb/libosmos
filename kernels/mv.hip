@@ -37,6 +37,7 @@ constexpr Tune tune(quant::Type t, int nt) {
     // tune_group1's
     case quant::kIQ4_NL:
     case quant::kQ4_0:  // not measured: IQ4_NL's (its layout, its block)
+    case quant::kQ4_128:
     case quant::kQ4_1:
     case quant::kQ2_0:
     case quant::kQ2_K:  // not measured: Q2_0's
@@ -374,6 +375,7 @@ constexpr Tune tune_group1(quant::Type t, bool short_row) {
     // Qwen3.8's expert types (tools/bench/mvsweep)
     case quant::kIQ4_NL:
     case quant::kQ4_0:  // not measured: IQ4_NL's
+    case quant::kQ4_128:
     case quant::kIQ3_XXS:
     case quant::kIQ3_S:
     case quant::kIQ4_XS:
@@ -452,12 +454,13 @@ bool group_tok(const void* const* w, const int32_t* cnt, const int32_t* xrow, ui
 }
 
 #define MV_QUANT_TYPES(F)                                                                                   \
-  F(kQ8_0) F(kIQ2_XXS) F(kIQ2_XS) F(kIQ1_M) F(kIQ1_S) F(kIQ2_S) F(kMXFP4) F(kMXFP8) F(kFP8_128) F(kIQ4_NL) \
-  F(kQ4_0) F(kQ4_1) F(kIQ3_XXS) F(kIQ3_S) F(kQ3_K) F(kQ2_K) F(kIQ4_XS) F(kQ4_K) F(kQ5_K) F(kQ6_K) F(kQ5_1) F(kQ2_0) \
-  F(kNVFP4)
+  F(kQ8_0) F(kIQ2_XXS) F(kIQ2_XS) F(kIQ1_M) F(kIQ1_S) F(kIQ2_S) F(kMXFP4) F(kMXFP8) F(kFP8_128) F(kQ4_128) \
+  F(kIQ4_NL) F(kQ4_0) F(kQ4_1) F(kIQ3_XXS) F(kIQ3_S) F(kQ3_K) F(kQ2_K) F(kIQ4_XS) F(kQ4_K) F(kQ5_K) F(kQ6_K) \
+  F(kQ5_1) F(kQ2_0) F(kNVFP4)
 
 #define MV_JOINT_TYPES(F) \
-  F(kF32) F(kBF16) F(kQ8_0) F(kQ6_K) F(kQ5_K) F(kQ4_K) F(kQ4_0) F(kQ4_1) F(kQ3_K) F(kQ5_1) F(kMXFP8) F(kFP8_128) F(kIQ4_NL)
+  F(kF32) F(kBF16) F(kQ8_0) F(kQ6_K) F(kQ5_K) F(kQ4_K) F(kQ4_0) F(kQ4_1) F(kQ3_K) F(kQ5_1) F(kMXFP8) F(kFP8_128) \
+  F(kQ4_128) F(kIQ4_NL)
 
 extern "C" bool mv_group_tok(uint32_t type, const void* const* w, const int32_t* cnt, const int32_t* xrow, uint32_t n,
                              uint32_t max_cnt, uint32_t rows, uint32_t cols, const float* x, uint32_t xs, float* y,

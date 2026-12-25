@@ -807,6 +807,8 @@ static void group_swiglu_case() {
     const SwCase sw_cases[] = {
         {60u, 128u, 132u, 128u, 512u, "FP8_128_short"},
         {60u, 128u, 132u, 128u, 2048u, "FP8_128"},
+        {61u, 128u, 68u, 128u, 1536u, "Q4_128_hy4"},
+        {61u, 128u, 68u, 128u, 2048u, "Q4_128"},
         {39u, 32u, 17u, 128u, 2048u, "MXFP4"},
         {43u, 32u, 33u, 128u, 2048u, "MXFP8"},
         {23u, 256u, 136u, 128u, 2048u, "IQ4_XS"},
@@ -839,6 +841,12 @@ static void group_swiglu_case() {
               std::memcpy(p, &fsc, 4);
               for (uint32_t j = 4; j < sc.bsz; j++)
                 if ((p[j] & 0x7Fu) == 0x7Fu) p[j] &= 0xFEu;
+            } else if (sc.type == 61u) {
+              const float fsc = ((r + b + m) % 2 ? -1.0f : 1.0f) * (0.004f + 0.006f * (float) ((r * 5 + b) % 9));
+              uint32_t bits;
+              std::memcpy(&bits, &fsc, 4);
+              if ((r + b) & 1u) bits &= 0xFFFF0000u;  // mix BF16-exact fast path & arbitrary F32 fallback
+              std::memcpy(p, &bits, 4);
             } else if (sc.type == 39u) {
               p[0] = (uint8_t) ((r == 0 && b == 0) ? 103u : (115u + ((r * 7u + b + m) % 8u)));
             } else if (sc.type == 43u) {
@@ -1192,6 +1200,8 @@ int main() {
         {43u, 32u, 33u, 128u, 2048u, true, "MXFP8"},
         {60u, 128u, 132u, 128u, 512u, true, "FP8_128"},
         {60u, 128u, 132u, 128u, 2048u, true, "FP8_128"},
+        {61u, 128u, 68u, 128u, 1536u, true, "Q4_128"},
+        {61u, 128u, 68u, 128u, 2048u, true, "Q4_128"},
     };
     constexpr uint32_t nmat = 3, ntok = 160;
     for (const KCase& kc : cases) {
@@ -1222,11 +1232,17 @@ int main() {
               std::memcpy(p, &sc, 4);
               for (uint32_t j = 4; j < kc.bsz; j++)
                 if ((p[j] & 0x7Fu) == 0x7Fu) p[j] &= 0xFEu;  // finite E4M3FN
+            } else if (kc.type == 61u) {
+              const float sc = ((r + b) % 2 ? -1.0f : 1.0f) * (0.004f + 0.008f * (float) ((r * 7 + b) % 13));
+              uint32_t bits;
+              std::memcpy(&bits, &sc, 4);
+              if ((r + b) & 1u) bits &= 0xFFFF0000u;
+              std::memcpy(p, &bits, 4);
             } else clean(p);
           }
       uint8_t* wd = nullptr;
       CHECK(hipMalloc(&wd, wh.size()) == hipSuccess && hipMemcpy(wd, wh.data(), wh.size(), hipMemcpyHostToDevice) == hipSuccess);
-      if ((kc.type == 13u || kc.type == 60u) && kc.cols == 512u) {
+      if (((kc.type == 13u || kc.type == 60u) && kc.cols == 512u) || (kc.type == 61u && kc.cols == 1536u)) {
         const uint64_t nv = (uint64_t) kc.rows * kc.cols;
         float* df = nullptr;
         _Float16* dh = nullptr;
