@@ -296,11 +296,15 @@ template <> __device__ inline void codes<quant::kQ4_128>(const uint8_t* b, int j
   const uint32_t* qp = (const uint32_t*) (b + 4 + 16 * j);
 #pragma unroll
   for (int t = 0; t < 4; t++) {
-    const uint32_t w = qp[t];
+    const uint32_t w = __ldg(qp + t);
     c.w[t] = q4_s8(w), c.w[4 + t] = q4_s8(w >> 4);
   }
 #endif
+#if defined(__CUDACC__)
+  const float d = __uint_as_float(__ldg((const uint32_t*) b));
+#else
   const float d = __uint_as_float(*(const uint32_t*) b);
+#endif
   plain(c, d, d, 0);
 }
 // IQ4_NL: d kvalues[code], Q4_0's layout - the table's int8 values the codes

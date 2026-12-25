@@ -124,6 +124,32 @@ bool call_wide(const void* w, uint32_t rows, uint32_t cols, const float* x, uint
   return mv::wide_joint_launch<T, R, NW>(w, rows, cols, x, xs, n_tok, o, s);
 }
 
+#if defined(__CUDACC__)
+template <quant::Type T, int SUB_NT, int S, int R, int WPB>
+bool call_split_nt(const void* w, uint32_t rows, uint32_t cols, const float* x, uint32_t xs, uint32_t n_tok,
+                   const SingleOut& o, hipStream_t s) {
+  return mv::split_nt_launch<T, SUB_NT, S, R, WPB>(w, rows, cols, x, xs, n_tok, mv::PlainOut{o.y, o.ys}, s);
+}
+
+template <quant::Type T, int SUB_NT, int S, int R, int WPB>
+bool call_split_nt(const void* w, uint32_t rows, uint32_t cols, const float* x, uint32_t xs, uint32_t n_tok,
+                   const mv::JointOut& o, hipStream_t s) {
+  return mv::split_nt_launch<T, SUB_NT, S, R, WPB>(w, rows, cols, x, xs, n_tok, o, s);
+}
+
+template <quant::Type T, int R, int NW, int WPB>
+bool call_wide_dbl(const void* w, uint32_t rows, uint32_t cols, const float* x, uint32_t xs, uint32_t n_tok,
+                   const SingleOut& o, hipStream_t s) {
+  return mv::wide_dbl_launch<T, R, NW, WPB>(w, rows, cols, x, xs, n_tok, mv::PlainOut{o.y, o.ys}, s);
+}
+
+template <quant::Type T, int R, int NW, int WPB>
+bool call_wide_dbl(const void* w, uint32_t rows, uint32_t cols, const float* x, uint32_t xs, uint32_t n_tok,
+                   const mv::JointOut& o, hipStream_t s) {
+  return mv::wide_dbl_launch<T, R, NW, WPB>(w, rows, cols, x, xs, n_tok, o, s);
+}
+#endif
+
 // an F32 matrix too short for a block of 8 waves on every CU (Inkling's sink, 48 x 6144, 6 blocks on 40 CUs): a wave
 // a block, its waves over the CUs - each row's sums rows_of's whatever its block, so the same bits
 template <quant::Type T, int NT, typename Out>
@@ -132,7 +158,8 @@ bool launch(const void* w, uint32_t rows, uint32_t cols, const float* x, uint32_
   if constexpr (T == quant::kF32)
     if (rows < (uint64_t) cus() * mv::kWavesPerBlock * k.r) return call_nt<T, NT, k.r, k.u, 1>(w, rows, cols, x, xs, out, s);
   // BF16 on CUDA (sm_120, 170 SMs): 128-bit coalesced BF16 loads with U=4; WPB=1 on short rows (<=512) spreads
-  // narrow projections (hc_inject 4x2048, router, ssm gates) across SMs instead of clamping to 1 CTA (0-ULP exact).
+  // narrow projections across SMs; NT=3..4 uses R=2 WPB=4 on compact matrices; NT=5..8 uses interleaved 2x4 R=4
+  // split_nt_launch (0-ULP exact, STACK:0: +78% on 1536x3072, +40% on 3072x13824, +16% on 120832x3072).
   if constexpr (osmos_cuda && T == quant::kBF16) {
     if constexpr (NT == 1) {
       if (rows <= kCudaRowsSmall) return call_nt<T, NT, 1, 4, 1>(w, rows, cols, x, xs, out, s);
@@ -140,6 +167,12 @@ bool launch(const void* w, uint32_t rows, uint32_t cols, const float* x, uint32_
       return call_nt<T, NT, 1, 4, 8>(w, rows, cols, x, xs, out, s);
     } else if (rows <= kCudaRowsSmall) {
       return call_nt<T, NT, k.r, k.u, 1>(w, rows, cols, x, xs, out, s);
+    } else if constexpr (NT >= 5) {
+#if defined(__CUDACC__)
+      return call_split_nt<T, 4, 2, 4, 2>(w, rows, cols, x, xs, NT, out, s);
+#endif
+    } else if constexpr (NT >= 3) {
+      if (rows <= kCudaRowsWide) return call_nt<T, NT, 2, 1, 4>(w, rows, cols, x, xs, out, s);
     }
   }
   // BF16 on gfx1151 (cold-DRAM sweep across 1536..18432-col shapes, 0-ULP exact):
@@ -175,10 +208,8 @@ bool launch(const void* w, uint32_t rows, uint32_t cols, const float* x, uint32_
       }
     }
   }
-#if !defined(__CUDACC__)
   if constexpr (T == quant::kQ8_0 && std::is_same_v<Out, SingleOut>)
     if (cols == 128u && rows >= 1024u) return mv::q8_cols128_launch<NT>(w, rows, x, xs, out.y, out.ys, s);
-#endif
   // a large Q8_0 matrix, one token: 8 chunks in flight on >= 2048-col rows (-2% to -7% across Nano/Flash shapes,
   // 232-235 GB/s on gfx1151), else 4 chunks in flight. same bits
   if constexpr (T == quant::kQ8_0 && NT == 1)
@@ -194,6 +225,13 @@ bool launch(const void* w, uint32_t rows, uint32_t cols, const float* x, uint32_
         if (rows >= 4096u) return call_wide<T, 4, NT>(w, rows, cols, x, xs, NT, out, s);
         return call_wide<T, 2, NT>(w, rows, cols, x, xs, NT, out, s);
       }
+#if defined(__CUDACC__)
+      if constexpr (NT >= 5) {
+        if (rows > kCudaRowsFp8) return call_nt<T, NT, 4, 1, 2>(w, rows, cols, x, xs, out, s);
+        return call_split_nt<T, 4, 2, 4, 2>(w, rows, cols, x, xs, NT, out, s);
+      }
+      if (rows < cols) return call_nt<T, NT, 1, 2, 8>(w, rows, cols, x, xs, out, s);
+#endif
       if (rows >= cols) {
         if constexpr (NT == 4)
           if (cols > kMidCols) return call_nt<T, NT, 2, 1>(w, rows, cols, x, xs, out, s);
@@ -292,6 +330,25 @@ bool launch(const void* w, uint32_t rows, uint32_t cols, const float* x, uint32_
     if constexpr (NT == 8)
       if (rows >= cols) return call_nt<T, NT, 1, 2>(w, rows, cols, x, xs, out, s);
   }
+  // FP8_128 matrices on CUDA (sm_120 cold-DRAM sweep on Hy4.1-flash-INT4 shapes, 0-ULP exact, STACK:0):
+  // NT=1 U=2/4 (1456-1513 GB/s); NT=2 U=4 tall; NT=3..4 R=2 U=1 WPB=2 (1102-1490 GB/s);
+  // NT=5..8 split_nt_launch: 2x4 R=4 WPB=2 for rows <= 4096 (+59% on 3072x16384), 1xNT R=4 WPB=2 for tall (+95%).
+#if defined(__CUDACC__)
+  if constexpr (T == quant::kFP8_128) {
+    if constexpr (NT == 1) {
+      if (cols >= 8192u) return call_nt<T, NT, 1, 4, 8>(w, rows, cols, x, xs, out, s);
+      return call_nt<T, NT, 1, 2, 8>(w, rows, cols, x, xs, out, s);
+    } else if constexpr (NT == 2) {
+      if (rows >= 8192u) return call_nt<T, NT, 1, 4, 8>(w, rows, cols, x, xs, out, s);
+      return call_nt<T, NT, 1, 1, 8>(w, rows, cols, x, xs, out, s);
+    } else if constexpr (NT <= 4) {
+      return call_nt<T, NT, 2, 1, 2>(w, rows, cols, x, xs, out, s);
+    } else {
+      if (rows <= kCudaRowsFp8) return call_split_nt<T, 4, 2, 4, 2>(w, rows, cols, x, xs, NT, out, s);
+      return call_split_nt<T, NT, 1, 4, 2>(w, rows, cols, x, xs, NT, out, s);
+    }
+  }
+#endif
   // FP8_128 matrices on gfx1151 (cold-DRAM sweep on Hy4.1-flash-INT4 shapes, 0-ULP exact):
   // NT=1 U=2 (>=2048 cols), NT=2 U=4 (>=2048 cols), NT=3..4 U=2 tall >=2048 cols,
   // NT=5..7 wide R=3 for wide cols >= 4096 else U=2, NT=8 wide R=3 for >=2048 cols else R=2 U=1.
@@ -326,7 +383,16 @@ bool by_tokens(const void* w, uint32_t rows, uint32_t cols, const float* x, uint
       if (rows == 1u) return mv::narrow_launch<T, 1, 1, 4>(w, rows, cols, x, xs, n_tok, out.y, out.ys, s);
       if (rows <= (uint32_t) kNarrow.r) return mv::narrow_launch<T, kNarrow.r, 1, 4>(w, rows, cols, x, xs, n_tok, out.y, out.ys, s);
     }
-    if constexpr (T == quant::kF32) return call_wide<T, kWideF32.r, kWideF32.nw>(w, rows, cols, x, xs, n_tok, out, s);
+    if constexpr (T == quant::kF32) {
+      if constexpr (osmos_cuda)
+        if (n_tok >= 16u) return call_wide<T, 3, 16>(w, rows, cols, x, xs, n_tok, out, s);
+      return call_wide<T, kWideF32.r, kWideF32.nw>(w, rows, cols, x, xs, n_tok, out, s);
+    }
+#if defined(__CUDACC__)
+    if constexpr (T == quant::kBF16) {
+      if (n_tok >= 32u && rows >= 32u) return call_wide_dbl<T, 4, 16, 8>(w, rows, cols, x, xs, n_tok, out, s);
+    }
+#endif
     if constexpr (T == quant::kQ8_0 || T == quant::kBF16 || T == quant::kMXFP8 || T == quant::kFP8_128) {
       switch (pick_wide_opt(n_tok)) {
         case 24:

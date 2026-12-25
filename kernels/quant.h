@@ -139,6 +139,23 @@ __device__ __forceinline__ void ldg_q8_block4(const uint8_t* b, uint16_t& d_bits
 #pragma unroll
   for (int i = 0; i < 4; i++) qw[2 * i] = (uint32_t) q64[i], qw[2 * i + 1] = (uint32_t) (q64[i] >> 32);
 }
+__device__ __forceinline__ void ldg_q4_0_block(const uint8_t* b, uint16_t& d_bits, uint32_t (&qw)[4]) {
+  const uintptr_t a = (uintptr_t) b;
+  const uint32_t off = (uint32_t) (a & 7u);
+  const uint64_t* p8 = (const uint64_t*) (a & ~7ull);
+  const uint64_t u0 = __ldg(p8), u1 = __ldg(p8 + 1), u2 = __ldg(p8 + 2);
+  d_bits = (uint16_t) (u0 >> (off * 8u));
+  uint64_t q0, q1;
+  if (off == 6u) {
+    q0 = u1, q1 = u2;
+  } else {
+    const uint32_t sh = (off + 2u) * 8u, rsh = 64u - sh;
+    q0 = (u0 >> sh) | (u1 << rsh);
+    q1 = (u1 >> sh) | (u2 << rsh);
+  }
+  qw[0] = (uint32_t) q0, qw[1] = (uint32_t) (q0 >> 32);
+  qw[2] = (uint32_t) q1, qw[3] = (uint32_t) (q1 >> 32);
+}
 // Register-resident 16-entry int8 LUTs via 2x PRMT + LOP3 (zero memory loads; 0-ULP identical to kIq4nlValues/kMxfp4Values)
 __device__ __forceinline__ uint32_t cuda_lut16_bytes4(uint32_t w, uint32_t t0, uint32_t t1, uint32_t t2, uint32_t t3) {
   const uint32_t wm = w & 0x07070707u;
@@ -696,34 +713,44 @@ template <> __device__ inline void decode<kMXFP8>(const uint8_t* b, int k, float
 // FP8_128 (id 60): 128 values, 4-byte F32 scale then 128 E4M3FN codes (132 bytes, 4-byte aligned): lossless 1x128
 // block-scaled FP8 matching PyTorch float8_e4m3fn * float32 weight_scale_inv
 template <> __device__ inline void decode<kFP8_128>(const uint8_t* b, int k, float* v) {
+#if defined(__CUDACC__)
+  const float d = __uint_as_float(__ldg((const uint32_t*) b));
+  const uint32_t q0 = __ldg((const uint32_t*) (b + 4 + k * kChunk));
+  const uint32_t q1 = __ldg((const uint32_t*) (b + 8 + k * kChunk));
+  float f0, f1;
+  rnd::e4m3x2_to_f32((uint16_t) q0, f0, f1), v[0] = mul(d, f0), v[1] = mul(d, f1);
+  rnd::e4m3x2_to_f32((uint16_t) (q0 >> 16), f0, f1), v[2] = mul(d, f0), v[3] = mul(d, f1);
+  rnd::e4m3x2_to_f32((uint16_t) q1, f0, f1), v[4] = mul(d, f0), v[5] = mul(d, f1);
+  rnd::e4m3x2_to_f32((uint16_t) (q1 >> 16), f0, f1), v[6] = mul(d, f0), v[7] = mul(d, f1);
+#else
   const float d = __uint_as_float(*(const uint32_t*) b);
-  if constexpr (osmos_cuda) {
-    const uint32_t q0 = *(const uint32_t*) (b + 4 + k * kChunk);
-    const uint32_t q1 = *(const uint32_t*) (b + 8 + k * kChunk);
-    float f0, f1;
-    rnd::e4m3x2_to_f32((uint16_t) q0, f0, f1), v[0] = mul(d, f0), v[1] = mul(d, f1);
-    rnd::e4m3x2_to_f32((uint16_t) (q0 >> 16), f0, f1), v[2] = mul(d, f0), v[3] = mul(d, f1);
-    rnd::e4m3x2_to_f32((uint16_t) q1, f0, f1), v[4] = mul(d, f0), v[5] = mul(d, f1);
-    rnd::e4m3x2_to_f32((uint16_t) (q1 >> 16), f0, f1), v[6] = mul(d, f0), v[7] = mul(d, f1);
-  } else {
-    const uint64_t q = ld64_u(b + 4 + k * kChunk);
-    const uint32_t q0 = (uint32_t) q, q1 = (uint32_t) (q >> 32);
+  const uint64_t q = ld64_u(b + 4 + k * kChunk);
+  const uint32_t q0 = (uint32_t) q, q1 = (uint32_t) (q >> 32);
 #pragma unroll
-    for (int j = 0; j < 4; j++) v[j] = mul(d, rnd::e4m3_value((q0 >> (8 * j)) & 0xFFu));
+  for (int j = 0; j < 4; j++) v[j] = mul(d, rnd::e4m3_value((q0 >> (8 * j)) & 0xFFu));
 #pragma unroll
-    for (int j = 0; j < 4; j++) v[4 + j] = mul(d, rnd::e4m3_value((q1 >> (8 * j)) & 0xFFu));
-  }
+  for (int j = 0; j < 4; j++) v[4 + j] = mul(d, rnd::e4m3_value((q1 >> (8 * j)) & 0xFFu));
+#endif
 }
 
 // Q4_128 (id 61): 128 values, 4-byte F32 scale then 64 bytes = four 16-byte Q4_0 split-nibble sub-blocks (68 bytes,
 // 4-byte aligned): lossless gs=128 symmetric INT4 matching (nibble - 8) * scale
 template <> __device__ inline void decode<kQ4_128>(const uint8_t* b, int k, float* v) {
+#if defined(__CUDACC__)
+  const float d = __uint_as_float(__ldg((const uint32_t*) b));
+#else
   const float d = __uint_as_float(*(const uint32_t*) b);
+#endif
   const int sub = k >> 2, c = k & 3;
   const uint32_t* qp = (const uint32_t*) (b + 4 + sub * 16 + (c & 1) * kChunk);
   const uint32_t sh = 4u * (uint32_t) (c >> 1);
+#if defined(__CUDACC__)
+  const uint32_t w0 = (__ldg(qp) >> sh) & 0x0F0F0F0Fu;
+  const uint32_t w1 = (__ldg(qp + 1) >> sh) & 0x0F0F0F0Fu;
+#else
   const uint32_t w0 = (qp[0] >> sh) & 0x0F0F0F0Fu;
   const uint32_t w1 = (qp[1] >> sh) & 0x0F0F0F0Fu;
+#endif
 #pragma unroll
   for (int j = 0; j < 4; j++) v[j] = mul(d, (float) ((int) ((w0 >> (8 * j)) & 0x0Fu) - 8));
 #pragma unroll

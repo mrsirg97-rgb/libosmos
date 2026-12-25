@@ -490,7 +490,11 @@ void gate_up_fused_16_kernel(const uint8_t* const* __restrict__ wg, const uint8_
 }
 
 template <quant::Type T, int MAX_NT, int WAVES_EU, int MIN_NT = 1>
+#if defined(__CUDACC__)
+__global__ __launch_bounds__(kWave* kMultiFusedWaves<MAX_NT>, (MAX_NT == 8 && MIN_NT >= 5) ? 2 : 1)
+#else
 __global__ __launch_bounds__(kWave* kMultiFusedWaves<MAX_NT>) osmos_waves_per_eu(WAVES_EU)
+#endif
 void gate_up_multi_16_kernel(const uint8_t* const* __restrict__ wg, const uint8_t* const* __restrict__ wu,
                              const int32_t* __restrict__ cnt, const int32_t* __restrict__ xrow,
                              const int32_t* __restrict__ xin, uint32_t rows, uint32_t cols,
