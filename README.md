@@ -176,8 +176,8 @@ Once you're up and running, these three are worth a look:
 
 A few numbers to set expectations:
 
-- **Strix Halo, one coding session:** the 95B `nemochonk-nano --q8-dense` writes about 67 tok/s, and the 768B `osmos-evo-1214-s --q5k-dense` about 39 tok/s while streaming from the SSD.
-- **One RTX 5090, eight streams at once:** `qwen4-35b-a3b-fp8 --int4` reaches about 1,125 tok/s in total.
+- **Strix Halo, one coding session:** the 95B `nemochonk-nano --q8-dense` writes about 75 tok/s, the 180B lossless `hy4.1-flash` about 44 tok/s, and the 768B `osmos-evo-1214-s --q5k-dense` about 39 tok/s while streaming from the SSD.
+- **RTX 5090, eight streams at once:** `qwen4-35b-a3b-fp8 --int4` reaches about 1,125 tok/s on 1× 5090, and lossless 180B `hy4.1-flash` reaches 264 tok/s on 2× 5090.
 
 Speeds with drafting depend on the text: code and structured output run faster than free-form prose. The charts show the overall picture, and the full tables are folded underneath.
 
@@ -206,19 +206,21 @@ Measured on one **Ryzen AI MAX+ 395 / Radeon 8060S** (`gfx1151`, 128 GB LPDDR5X,
 | `osmos35b` | 51.4 / 92.4 / 149.6 / **227.7 tok/s** | 100.2 / 166.5 / 246.0 / **328.9 tok/s** |
 | `qwen4-35b-a3b-fp8 --int4` | 43.9 / 75.8 / 126.2 / **202.2 tok/s** | 87.1 / 136.9 / 226.1 / **324.3 tok/s** |
 | `qwen4-35b-a3b-q4` | 48.3 / 80.1 / 128.7 / **193.0 tok/s** | 100.5 / 143.0 / 219.6 / **295.3 tok/s** |
-| `qwen4-35b-a3b-fp8` *(v0.37.1)* | 31.0 / 52.3 / 83.2 / **127.3 tok/s** *(190.3 S=16)* | 69.8 / 107.8 / 167.2 / **246.7 tok/s** *(325.2 S=16)* |
+| `qwen4-35b-a3b-fp8` *(v0.37.1)* | 30.9 / 52.6 / 84.2 / **129.3 tok/s** *(193.3 S=16)* | 74.0 / 119.2 / 182.5 / **272.9 tok/s** *(356.2 S=16)* |
 | `muse-glimmer-1.5` *(30B dense, v0.37.1)* | 14.6 / 29.5 / 57.7 / **110.7 tok/s** *(206.8 S=16)* | 60.8 / 117.2 / 219.6 / **264.2 tok/s** *(306.5 S=16)* |
 | `nemochonk-nano-liberated-q1 --q8-dense` *(v0.37.2)* | 39.0 / 68.5 / 113.4 / **153.6 tok/s** | 81.6 / 113.2 / 143.5 / **174.4 tok/s** |
 | `nemochonk-nano-liberated-q1 --q5k-dense` | 43.5 / 73.0 / 118.8 / **135.2 tok/s** *(176.3 S=16)* | 53.8 / 113.7 / 131.3 / **156.0 tok/s** *(181.5 S=16)* |
 | `nemochonk-nano --int4` | 35.5 / 57.5 / 91.0 / **132.5 tok/s** *(172.1 S=16)* | 54.9 / 85.9 / 115.5 / **154.0 tok/s** *(198.8 S=16)* |
 | `nemochonk-nano --q8-dense` *(v0.37.2)* | 37.5 / 63.7 / 100.7 / **133.3 tok/s** | 66.9 / 96.5 / 125.2 / **154.0 tok/s** |
-| `nemochonk-nano` *(lossless BF16, v0.37.2)* | 29.8 / 51.3 / 85.5 / **116.7 tok/s** | 57.2 / 82.3 / 112.2 / **137.1 tok/s** |
+| `nemochonk-nano` *(lossless BF16, v0.38.0)* | 29.9 / 52.0 / 85.8 / **116.1 tok/s** | 57.6 / 83.1 / 115.0 / **151.4 tok/s** |
 | `inkling-2-mini` | 29.2 / 42.2 / 58.7 / **82.0 tok/s** | 35.2 / 51.5 / 73.9 / **99.4 tok/s** |
 | `osmos-evo-1214-s --q5k-dense` *(768B)* | 19.0 / 31.9 / 48.9 / **64.6 tok/s** | 30.3 / 42.8 / 53.6 / **70.3 tok/s** |
+| `hy4.1-flash` *(180B lossless INT4\*, v0.38.0)* | 16.9 / 27.2 / 41.1 / **57.3 tok/s** | 38.9 / 51.5 / 62.9 / **67.7 tok/s** |
 | `ud-iq1_m-1214` *(768B)* | 16.7 / 27.9 / 43.7 / **60.8 tok/s** | 27.6 / 39.2 / 48.8 / **65.1 tok/s** |
-| `hy4.1-flash` *(180B lossless INT4, v0.38.0)* | 16.9 / 27.2 / 41.1 / **57.3 tok/s** | 38.9 / 51.5 / 62.9 / **67.7 tok/s** |
 | `ud-q2_k_xl-1214` *(768B)* | 11.8 / 18.3 / 27.8 / **32.6 tok/s** | 16.0 / 23.5 / 30.9 / **31.2 tok/s** |
 | `nemochonk-flash --q5k-dense` *(422B)* | 8.6 / 11.3 / **12.7 tok/s** *(S=1/2/4)* | 9.6 / 11.0 / **11.6 tok/s** *(S=1/2/4)* |
+
+*\*`hy4.1-flash` measured on Hy4-tokenized 2K/128 prompts (`S=8` steady on `stride=768`; `63.6` clean on `stride=512`). Chat decode is 21–31 tok/s; coding session is 43.6 tok/s.*
 
 </details>
 
@@ -249,14 +251,16 @@ Measured on one **Ryzen AI MAX+ 395 / Radeon 8060S** (`gfx1151`, 128 GB LPDDR5X,
 | --- | ---: | ---: | ---: | ---: |
 | `osmos1.7b-q4` | **301.8** / 152.7 tok/s | 8,624 / 6,080 / 5,239 @ 508K | 67.1% · 94.0% | 10/10 @ 503K |
 | `qwen4-35b-a3b-q4` | **124.6** / 48.9 tok/s | 2,302 / 2,121 / 1,334 @ 1M | 93.9% · 99.0% | 10/10 · 1/1 @ 1M |
-| `qwen4-35b-a3b-fp8` | **82.3** / 30.5 tok/s | 2,410 / 2,239 / 1,379 @ 1M | 93.3% · 99.0% | — |
 | `qwen4-35b-a3b-fp8 --int4` | **102.4** / 43.5 tok/s | 2,901 / 2,576 tok/s | 92.1% · 99.0% | — |
-| `muse-glimmer-1.5` | **95.3** / 14.6 tok/s *(114.2 greedy)* | 662 / 480 / 351 @ 340K | 92.1% · 98.0% | 10/10 · 1/1 @ 258K |
+| `muse-glimmer-1.5` | **95.3** / 14.6 tok/s *(114.3 greedy)* | 662 / 480 / 351 @ 340K | 92.1% · 98.0% | 10/10 · 1/1 @ 258K |
 | `inkling-2-mini` | **90.9** / 29.6 tok/s | 1,516 / 1,095 / 523 @ 512K | 92.1% · 96.0% | 10/10 · 1/1 @ 1M |
+| `qwen4-35b-a3b-fp8` *(v0.38.0)* | **89.7** / 31.2 tok/s *(94.3 greedy)* | 2,410 / 2,239 / 1,379 @ 1M | 93.3% · 99.0% | — |
+| `nemochonk-nano-liberated-q1 --q8-dense` *(v0.38.0)* | **82.5** / 40.4 tok/s | — | — | — |
 | `minicpm5` | **76.3** / 65.6 tok/s | 4,440 / 974 / 533 @ 256K | 86.6% · 96.0% | 10/10 · 1/1 @ 128K |
+| `nemochonk-nano --q8-dense` *(v0.38.0)* | **74.7** / 38.5 tok/s | 2,007 / 1,722 / 721 @ 1M | 95.1% · 98.0% | 10/10 @ 512K |
 | `nemochonk-nano --int4` | **63.8** / 36.8 tok/s | 2,067 / 1,794 / 800 @ 1M | 95.1% · 99.0% | 10/10 · 1/1 @ 1M |
-| `nemochonk-nano --q8-dense` | **59.6** / 33.6 tok/s | 2,007 / 1,722 / 721 @ 1M | 95.1% · 98.0% | 10/10 @ 512K |
-| `nemochonk-nano` *(lossless)* | **48.9** / 25.3 tok/s | 1,921 / 1,664 / 710 @ 1M | 96.3% · 97.0% | 10/10 · 1/1 @ 1M |
+| `nemochonk-nano` *(lossless, v0.38.0)* | **62.3** / 30.6 tok/s | 1,921 / 1,664 / 710 @ 1M | 96.3% · 97.0% | 10/10 · 1/1 @ 1M |
+| `hy4.1-flash` *(180B lossless INT4, v0.38.0)* | **43.6** / 17.4 tok/s | 790–807 @ 4K | — | — |
 | `osmos-evo-1214-s --q5k-dense` | **39.2** / 19.7 tok/s | 183\* / 637 / 571 @ 256K | 95.1% · 98.0% | — |
 | `ud-iq1_m-1214` | **39.1** / 17.5 tok/s | 172\* / 636 / 557 @ 256K | 97.0% · 97.0% | — |
 | `ud-q2_k_xl-1214` | **26.9** / 13.6 tok/s *(32.1 Q5)* | 164\* / 454 / 425 @ 256K | — | — |
@@ -291,10 +295,14 @@ Measured on **1× & 2× RTX 5090** (`sm_120`, 32 GB GDDR7 each, CUDA 13.0 + Clan
 | `nemochonk-nano-liberated --int4-dense` | 2×5090 | 160.2 / 325.9 / 475.2 / **694.9 tok/s** | 232.4 / 410.5 / 523.9 / **632.2 tok/s** |
 | `nemochonk-nano-liberated --q8-dense` *(v0.37.1)* | 2×5090 | 160.9 / 269.9 / 456.3 / **607.3 tok/s** | 214.6 / 305.7 / 460.0 / **500.2 tok/s** |
 | `nemochonk-nano-liberated` *(lossless, 24T)* | 2×5090 | 131.0 / 258.4 / 411.2 / **529.0 tok/s** | 175.5 / 296.8 / 410.4 / **534.8 tok/s** |
+| `hy4.1-flash` *(180B lossless INT4†, v0.38.0)* | 2×5090 | 54.7 / — / 150.1 / **264.0 tok/s** | 56.5 / — / 144.3 / **222.9 tok/s** *(74.8 C99; 4,173 tok/s 8K prefill)* |
 | `nemochonk-nano-liberated` *(lossless, 24T)* | 1×5090 | 98.3 / 137.5 / 172.0 / **188.7 tok/s** | **114.0** / 140.6 / 166.3 / 181.6 tok/s |
+| `hy4.1-flash` *(180B lossless INT4†, v0.38.0)* | 1×5090 | 32.0 / — / **81.6 tok/s** *(S=1/4)* | 27.1 / — / **78.8 tok/s** *(S=1/4; 38.0 C99; 2,774 tok/s 4K prefill)* |
 | `osmos-evo-1214-s --q5k-dense` *(768B, 24T)* | 2×5090 | 37.1 / 55.0 / **71.2 tok/s** *(S=1/2/4)* | 42.2 / 59.5 / **73.8 tok/s** *(S=1/2/4)* |
 | `osmos-evo-1214-s --q5k-dense` *(768B, 24T)* | 1×5090 | 27.3 / 36.6 / **45.0 tok/s** *(S=1/2/4)* | 28.7 / 39.5 / **48.7 tok/s** *(S=1/2/4)* |
 | `ud-q2_k_xl-1214 --q5k-dense` *(768B, 24T)* | 2×5090 | 21.7 / 32.3 / **42.3 tok/s** *(S=1/2/4)* | 26.3 / 34.1 / **44.2 tok/s** *(S=1/2/4)* |
+
+*†`hy4.1-flash` Blackwell multi-stream measured via warm `osmos-api` C11 code decode with `--picks` (0-ULP bit-exact across 1×/2× GPU and plain/DFly2.1).*
 
 </details>
 
