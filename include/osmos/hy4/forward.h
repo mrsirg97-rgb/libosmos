@@ -159,6 +159,7 @@ void hy4_forward_adapter_note(const Hy4Forward *f, char *out, size_t cap);
 #define HY4_DRAFT_LANES 8 /* a draft pass's most sequences: MV_MAX_TOKENS, the head's and correction's one-row matvecs'
                              rows a launch (their weights read once for them all) */
 uint32_t hy4_dfly_max_drafts(const Hy4Forward *f);
+bool hy4_dfly_has_conf(const Hy4Forward *f);
 int hy4_seq_draft(Hy4Forward *f, Hy4Seq *s, int32_t y, uint32_t most, float conf_min, float cum_min, int32_t *drafts,
                   float *conf, char err[OSMOS_ERR]);
 uint32_t hy4_seq_draft_most(const Hy4Forward *f, const Hy4Seq *s, int32_t y, uint32_t most);

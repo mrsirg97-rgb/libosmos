@@ -235,11 +235,13 @@ template <> __device__ inline void codes<quant::kQ4_K>(const uint8_t* b, int j, 
     c.w[2 * t] = (int) (uint32_t) w, c.w[2 * t + 1] = (int) (uint32_t) (w >> 32);
   }
   for (int k = 0; k < 4; k++) c.delta[k] = 0;
-  const uint8_t* sc = b + 4;
-  const int s = j < 4 ? sc[j] & 63 : (sc[j + 4] & 0x0F) | ((sc[j - 4] >> 6) << 4);
-  const int m = j < 4 ? sc[j + 4] & 63 : (sc[j + 4] >> 4) | ((sc[j] >> 6) << 4);
+  // 16-byte header [d, dmin, scales[12]] in one 128-bit load (Q4_K blocks are 144 B = 9 x 16 B)
+  const uint4 h = *(const uint4*) b;
+  const uint32_t sh = (uint32_t) ((j & 3) << 3);
+  const int s = j < 4 ? (int) ((h.y >> sh) & 63u) : (int) (((h.w >> sh) & 0x0Fu) | (((h.y >> sh) >> 2) & 0x30u));
+  const int m = j < 4 ? (int) ((h.z >> sh) & 63u) : (int) ((((h.w >> sh) >> 4) & 0x0Fu) | (((h.z >> sh) >> 2) & 0x30u));
   c.s21[0] = c.s21[1] = 8 * s, c.m8[0] = c.m8[1] = 8 * m;
-  c.d = quant::f16(quant::ld16(b)), c.dmin = quant::f16(quant::ld16(b + 2));
+  c.d = quant::f16(h.x & 0xFFFFu), c.dmin = quant::f16(h.x >> 16);
 }
 
 // Q3_K: the 32's 3-bit codes q | (hmask bit) << 2, unsigned (0 .. 7: the value's code + 4), each half its signed 6-bit

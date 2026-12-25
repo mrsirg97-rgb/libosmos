@@ -814,27 +814,6 @@
       "path": "mmproj-NemoChonk-Nano-95B-BF16.gguf",
       "bytes": 3341926400,
       "sha256": "c2aa1924dc7d1fb18d8273e71e97d69d7336e761d3edf39a06cc9a906e6796b5"
-    },
-    "hy4.1-q3k-1": {
-      "repo": "AngelSlim/Hy4.1-flash-GGUF",
-      "revision": "68a67da720ac2fe79f950a713855cbf538ee4915",
-      "path": "Hy4.1-flash-Q3_K-00001-of-00002.gguf",
-      "bytes": 92010389536,
-      "sha256": "f254417f51860a692a5a09b3785704fc0befa26d162e21ef2f8c018a2a0ab335"
-    },
-    "hy4.1-q3k-2": {
-      "repo": "AngelSlim/Hy4.1-flash-GGUF",
-      "revision": "68a67da720ac2fe79f950a713855cbf538ee4915",
-      "path": "Hy4.1-flash-Q3_K-00002-of-00002.gguf",
-      "bytes": 63360616128,
-      "sha256": "653156720fd560fea0f2c9b9cd5d25bef4b6946008d8624709e88bd3ad693ae3"
-    },
-    "hy4.1-dfly2.1": {
-      "repo": "tencent/Hy4.1-flash",
-      "revision": "e08355106a4203e212bc512c809912a28d2509ff",
-      "path": "model-00132-of-00132.safetensors",
-      "bytes": 1704241544,
-      "sha256": "0017e72ef2670e5b4ac205c8d5538b6ee4c6bd1ae5e94fc5c83c0fb61197e172"
     }
   },
   "recur": {
@@ -1765,43 +1744,6 @@
         "temperature": 1.0,
         "top_p": 1.0,
         "min_p": 0.005
-      }
-    },
-    "hy4.1-flash": {
-      "title": "Tencent Hy4.1-flash (AngelSlim's Q3_K) with its DFly2.1 drafter (B=8, logit correction + confidence head), 1M context",
-      "shards": [
-        "hy4.1-q3k-1",
-        "hy4.1-q3k-2"
-      ],
-      "gpu_gib": 17,
-      "table": null,
-      "picks": null,
-      "drafter": [
-        "hy4.1-dfly2.1"
-      ],
-      "drafter_kind": "dfly",
-      "overlay": null,
-      "rig": {
-        "id": "hy4.1-flash",
-        "max_tokens": 131072,
-        "reserve": 131072,
-        "efforts": [
-          "none",
-          "low",
-          "high",
-          "max"
-        ],
-        "effort": "high",
-        "aliases": [
-          "hy4.1",
-          "hy4"
-        ]
-      },
-      "settings": {
-        "max_context": 1048576,
-        "max_tokens": 4096,
-        "temperature": 0.9,
-        "top_p": 1.0
       }
     }
   }

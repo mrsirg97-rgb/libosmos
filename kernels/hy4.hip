@@ -253,8 +253,8 @@ __global__ __launch_bounds__(kThreads) void rms_hc_post_kernel(float* __restrict
 template <uint32_t rows>
 __global__ __launch_bounds__(kThreads) void rms_hc_post_dot_kernel(
     float* __restrict__ h, const float* __restrict__ x, const float* __restrict__ add, const float* __restrict__ norm_w,
-    float eps, const float* __restrict__ post, uint32_t dim, uint32_t n_tok, const float* __restrict__ fn,
-    float* __restrict__ partial) {
+    float eps, const float* __restrict__ post, uint32_t dim, uint32_t n_tok, uint32_t tok_step,
+    const float* __restrict__ fn, float* __restrict__ partial) {
   extern __shared__ float fs[];
   __shared__ float rlds[rows + 1][kThreads];
   __shared__ float rms_lds[kThreads];
@@ -264,8 +264,8 @@ __global__ __launch_bounds__(kThreads) void rms_hc_post_dot_kernel(
   for (uint32_t q = threadIdx.x; q < rows * seg; q += kThreads) fs[q] = fn[(uint64_t) (q / seg) * len + i0 + q % seg];
   __syncthreads();
   const uint32_t wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
-  for (uint32_t t0 = blockIdx.y * kHcTok; t0 < n_tok; t0 += gridDim.y * kHcTok) {
-    for (uint32_t t = t0; t < t0 + kHcTok && t < n_tok; t++) {
+  for (uint32_t t0 = blockIdx.y * tok_step; t0 < n_tok; t0 += gridDim.y * tok_step) {
+    for (uint32_t t = t0; t < t0 + tok_step && t < n_tok; t++) {
       const float* xr = x + (uint64_t) t * dim;
       const float* ar = add ? add + (uint64_t) t * dim : nullptr;
       float ss = 0.0f;
@@ -721,7 +721,7 @@ template <int NT>
 bool launch_heads_q(const uint8_t* base, uint64_t head_bytes, uint32_t heads, uint32_t rows, uint32_t cols,
                     const float* x, uint32_t xh, uint32_t xs, float* y, uint32_t yh, uint32_t ys, uint32_t rope_dim,
                     const float* freqs, const int32_t* pos, hipStream_t s) {
-  constexpr int R = NT > 4 ? 2 : 1;
+  constexpr int R = (!osmos_cuda && NT == 1) ? 2 : (NT > 4 ? 2 : 1);
   constexpr uint32_t per_block = mv::kWavesPerBlock * R;
   heads_mv_q_kernel<NT, R, 1><<<dim3((rows + per_block - 1) / per_block, heads), mv::kWave * mv::kWavesPerBlock, 0, s>>>(
       base, head_bytes, rows, cols, x, xh, xs, y, yh, ys, rope_dim, freqs, pos);
@@ -751,8 +751,9 @@ bool launch_heads_out(const uint8_t* base, uint64_t head_bytes, uint32_t heads, 
                       const float* x, uint32_t xh, uint32_t xs, float* y, const float* gate, uint32_t yh, uint32_t ys,
                       hipStream_t s) {
   constexpr int R = NT > 4 ? 2 : 1;
+  constexpr int U = (!osmos_cuda && NT <= 4) ? 2 : 1;
   constexpr uint32_t per_block = mv::kWavesPerBlock * R;
-  heads_mv_out_kernel<NT, R, 1><<<dim3((rows + per_block - 1) / per_block, heads), mv::kWave * mv::kWavesPerBlock, 0,
+  heads_mv_out_kernel<NT, R, U><<<dim3((rows + per_block - 1) / per_block, heads), mv::kWave * mv::kWavesPerBlock, 0,
                                   s>>>(base, head_bytes, rows, cols, x, xh, xs, y, gate, yh, ys);
   return ok();
 }
@@ -1097,9 +1098,9 @@ __global__ __launch_bounds__(kThreads) void ix_score_kernel(const float* q, cons
 // under this one's math. ix_score_kernel's a block a tile: its keys' load, then the queries' (8 KB a token, read by
 // every one of 8,192 blocks at 1M), then the math, serial - latency-bound, not the bytes
 constexpr uint32_t kIxPTok = osmos_cuda ? 2u : 4u, kIxPBlocks = 160, kIxPLoads = kIxTile * kIxDim / 4 / kThreads;
-__device__ inline void ix_score_persist_body(const float* q, const float* w, const float* groups, uint32_t pool,
-                                             uint32_t top, const int32_t* pos, uint32_t n_tok, uint32_t max_groups,
-                                             const int32_t* block_table, uint32_t gpp_shift, float* scores) {
+__device__ inline __attribute__((always_inline)) void ix_score_persist_body(
+    const float* q, const float* w, const float* groups, uint32_t pool, uint32_t top, const int32_t* pos,
+    uint32_t n_tok, uint32_t max_groups, const int32_t* block_table, uint32_t gpp_shift, float* scores) {
   __shared__ __attribute__((aligned(16))) float qs[kIxPTok][16 * kIxRow], ks[kIxTile][kIxRow];
   __shared__ float ws[kIxPTok][16], ds[kIxTile][17];
   uint32_t most = 0;
@@ -1144,6 +1145,7 @@ __device__ inline void ix_score_persist_body(const float* q, const float* w, con
           const uint32_t gl = e / 16, h = e % 16;
           float d0 = 0, d1 = 0, d2 = 0, d3 = 0;
           const float4 *qh = (const float4*) (qs[tt] + h * kIxRow), *kg = (const float4*) ks[gl];
+#pragma unroll 4
           for (uint32_t i = 0; i < kIxDim / 4; i++) {
             const float4 a = qh[i], b = kg[i];
             d0 = fmaf(a.x, b.x, d0), d1 = fmaf(a.y, b.y, d1), d2 = fmaf(a.z, b.z, d2), d3 = fmaf(a.w, b.w, d3);
@@ -1698,19 +1700,21 @@ extern "C" bool hy4_rms_hc_post_dot(float* h, const float* x, const float* add, 
   const uint32_t len = (uint32_t) len64, seg = len / kHcParts;
   if ((uint64_t) next_rows * seg * 4 + (uint64_t) (next_rows + 1) * kThreads * 4 > 48 * 1024) return false;
   const hipStream_t s = st(stream);
-  const uint32_t gy = launches::grid_y((uint32_t) (((uint64_t) n_tok + kHcTok - 1) / kHcTok));
-  constexpr uint32_t kFusedMaxTok = 8;
+  constexpr uint32_t kFusedMaxTok = osmos_cuda ? 8u : 32u;
   const bool fuse = n_tok <= kFusedMaxTok &&
                     (uint64_t) next_rows * seg * 4 + (uint64_t) (next_rows + 2) * kThreads * 4 <= 48 * 1024;
   if (fuse) {
+    const uint32_t tok_step = osmos_cuda ? kHcTok : (n_tok <= 16u ? 1u : 2u);
+    const uint32_t gy = launches::grid_y((uint32_t) (((uint64_t) n_tok + tok_step - 1) / tok_step));
     if (next_rows == 2 * hc)
       rms_hc_post_dot_kernel<2 * HY4_HC_MAX><<<dim3(kHcParts, gy), kThreads, 2 * HY4_HC_MAX * seg * 4, s>>>(
-          h, x, add, norm_w, eps, post, dim, n_tok, next_fn, next_scratch);
+          h, x, add, norm_w, eps, post, dim, n_tok, tok_step, next_fn, next_scratch);
     else
       rms_hc_post_dot_kernel<HY4_HC_MAX><<<dim3(kHcParts, gy), kThreads, HY4_HC_MAX * seg * 4, s>>>(
-          h, x, add, norm_w, eps, post, dim, n_tok, next_fn, next_scratch);
+          h, x, add, norm_w, eps, post, dim, n_tok, tok_step, next_fn, next_scratch);
     return ok();
   }
+  const uint32_t gy = launches::grid_y((uint32_t) (((uint64_t) n_tok + kHcTok - 1) / kHcTok));
   rms_hc_post_kernel<<<n_tok, kThreads, 0, s>>>(h, x, add, norm_w, eps, post, hc, dim);
   if (!ok()) return false;
   if (next_rows == 2 * hc)
@@ -1845,10 +1849,22 @@ extern "C" bool hy4_mla_q(const float* q, const void* k_b, uint32_t heads, uint3
     case 2: return launch_heads_q<2>(kb, hb, heads, latent, nope, q, qk, xs, qa, row, ys, rope_dim, freqs, pos, s);
     case 3: return launch_heads_q<3>(kb, hb, heads, latent, nope, q, qk, xs, qa, row, ys, rope_dim, freqs, pos, s);
     case 4: return launch_heads_q<4>(kb, hb, heads, latent, nope, q, qk, xs, qa, row, ys, rope_dim, freqs, pos, s);
-    case 5: return launch_heads_q<5>(kb, hb, heads, latent, nope, q, qk, xs, qa, row, ys, rope_dim, freqs, pos, s);
-    case 6: return launch_heads_q<6>(kb, hb, heads, latent, nope, q, qk, xs, qa, row, ys, rope_dim, freqs, pos, s);
-    case 7: return launch_heads_q<7>(kb, hb, heads, latent, nope, q, qk, xs, qa, row, ys, rope_dim, freqs, pos, s);
-    case 8: return launch_heads_q<8>(kb, hb, heads, latent, nope, q, qk, xs, qa, row, ys, rope_dim, freqs, pos, s);
+    case 5:
+      if constexpr (!osmos_cuda)
+        return launch_heads_q_wide<2, 5>(kb, hb, heads, latent, nope, q, qk, xs, 5, qa, row, ys, rope_dim, freqs, pos, s);
+      return launch_heads_q<5>(kb, hb, heads, latent, nope, q, qk, xs, qa, row, ys, rope_dim, freqs, pos, s);
+    case 6:
+      if constexpr (!osmos_cuda)
+        return launch_heads_q_wide<2, 6>(kb, hb, heads, latent, nope, q, qk, xs, 6, qa, row, ys, rope_dim, freqs, pos, s);
+      return launch_heads_q<6>(kb, hb, heads, latent, nope, q, qk, xs, qa, row, ys, rope_dim, freqs, pos, s);
+    case 7:
+      if constexpr (!osmos_cuda)
+        return launch_heads_q_wide<2, 7>(kb, hb, heads, latent, nope, q, qk, xs, 7, qa, row, ys, rope_dim, freqs, pos, s);
+      return launch_heads_q<7>(kb, hb, heads, latent, nope, q, qk, xs, qa, row, ys, rope_dim, freqs, pos, s);
+    case 8:
+      if constexpr (!osmos_cuda)
+        return launch_heads_q_wide<2, 8>(kb, hb, heads, latent, nope, q, qk, xs, 8, qa, row, ys, rope_dim, freqs, pos, s);
+      return launch_heads_q<8>(kb, hb, heads, latent, nope, q, qk, xs, qa, row, ys, rope_dim, freqs, pos, s);
     default: return false;
   }
 }
@@ -1876,10 +1892,22 @@ extern "C" bool hy4_mla_out(const float* o_lat, const void* v_b, const float* ga
     case 2: return launch_heads_out<2>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, out, gate, v_dim, ys, s);
     case 3: return launch_heads_out<3>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, out, gate, v_dim, ys, s);
     case 4: return launch_heads_out<4>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, out, gate, v_dim, ys, s);
-    case 5: return launch_heads_out<5>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, out, gate, v_dim, ys, s);
-    case 6: return launch_heads_out<6>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, out, gate, v_dim, ys, s);
-    case 7: return launch_heads_out<7>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, out, gate, v_dim, ys, s);
-    case 8: return launch_heads_out<8>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, out, gate, v_dim, ys, s);
+    case 5:
+      if constexpr (!osmos_cuda)
+        return launch_heads_out_wide<2, 5>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, 5, out, gate, v_dim, ys, s);
+      return launch_heads_out<5>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, out, gate, v_dim, ys, s);
+    case 6:
+      if constexpr (!osmos_cuda)
+        return launch_heads_out_wide<2, 6>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, 6, out, gate, v_dim, ys, s);
+      return launch_heads_out<6>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, out, gate, v_dim, ys, s);
+    case 7:
+      if constexpr (!osmos_cuda)
+        return launch_heads_out_wide<2, 7>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, 7, out, gate, v_dim, ys, s);
+      return launch_heads_out<7>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, out, gate, v_dim, ys, s);
+    case 8:
+      if constexpr (!osmos_cuda)
+        return launch_heads_out_wide<2, 8>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, 8, out, gate, v_dim, ys, s);
+      return launch_heads_out<8>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, out, gate, v_dim, ys, s);
     default: return false;
   }
 }
@@ -1909,10 +1937,22 @@ extern "C" bool hy4_mla_out_x16(const float* o_lat, const void* v_b, const float
     case 2: return launch_heads_out_x16<2>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, x16p, gate, v_dim, ys, overflow, s);
     case 3: return launch_heads_out_x16<3>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, x16p, gate, v_dim, ys, overflow, s);
     case 4: return launch_heads_out_x16<4>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, x16p, gate, v_dim, ys, overflow, s);
-    case 5: return launch_heads_out_x16<5>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, x16p, gate, v_dim, ys, overflow, s);
-    case 6: return launch_heads_out_x16<6>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, x16p, gate, v_dim, ys, overflow, s);
-    case 7: return launch_heads_out_x16<7>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, x16p, gate, v_dim, ys, overflow, s);
-    case 8: return launch_heads_out_x16<8>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, x16p, gate, v_dim, ys, overflow, s);
+    case 5:
+      if constexpr (!osmos_cuda)
+        return launch_heads_out_x16_wide<2, 5>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, 5, x16p, gate, v_dim, ys, overflow, s);
+      return launch_heads_out_x16<5>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, x16p, gate, v_dim, ys, overflow, s);
+    case 6:
+      if constexpr (!osmos_cuda)
+        return launch_heads_out_x16_wide<2, 6>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, 6, x16p, gate, v_dim, ys, overflow, s);
+      return launch_heads_out_x16<6>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, x16p, gate, v_dim, ys, overflow, s);
+    case 7:
+      if constexpr (!osmos_cuda)
+        return launch_heads_out_x16_wide<2, 7>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, 7, x16p, gate, v_dim, ys, overflow, s);
+      return launch_heads_out_x16<7>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, x16p, gate, v_dim, ys, overflow, s);
+    case 8:
+      if constexpr (!osmos_cuda)
+        return launch_heads_out_x16_wide<2, 8>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, 8, x16p, gate, v_dim, ys, overflow, s);
+      return launch_heads_out_x16<8>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, x16p, gate, v_dim, ys, overflow, s);
     default: return false;
   }
 }
@@ -2474,6 +2514,73 @@ extern "C" bool hy4_dfly_add_pick_fast(const float* base, uint32_t base_stride, 
       delta, base, base_stride, n, rows, pv, pi, ps);
   if (!ok()) return false;
   dfly_pick_merge_kernel<<<rows, kPickSplit, 0, ss>>>(pv, pi, ps, id, p);
+  return ok();
+}
+
+// Argmax-only DFly2.1 base + delta picker when confidence_head supplies prob: skips V expf() softmax calls per step
+// while preserving exact NaN/Inf fail-closed semantics (any NaN or non-finite max -> id = -1, lowest-index tie-break).
+__global__ __launch_bounds__(kPickBlock) void dfly_argmax_part_kernel(const float* __restrict__ delta,
+                                                                      const float* __restrict__ base,
+                                                                      uint32_t base_stride, uint32_t n, uint32_t rows,
+                                                                      float* __restrict__ pv, int32_t* __restrict__ pi,
+                                                                      float* __restrict__ pnan) {
+  __shared__ float lds[kPickBlock];
+  __shared__ int ldi[kPickBlock];
+  __shared__ uint32_t any_nan;
+  const uint32_t b = blockIdx.x;
+  const uint32_t per = (n + kPickSplit - 1) / kPickSplit;
+  const uint32_t lo = b * per, hi = lo + per < n ? lo + per : n;
+  for (uint32_t r = blockIdx.y; r < rows; r += gridDim.y) {
+    if (!threadIdx.x) any_nan = 0u;
+    __syncthreads();
+    const float* drow = delta + (uint64_t) r * n;
+    const float* brow = base + (uint64_t) r * base_stride;
+    float bv = -INFINITY;
+    int bi = 0;
+    bool local_nan = false;
+    for (uint32_t i = lo + threadIdx.x; i < hi; i += kPickBlock) {
+      const float v = drow[i] + brow[i];
+      if (isnan(v)) local_nan = true;
+      else if (v > bv) bv = v, bi = (int) i;
+    }
+    if (local_nan) atomicOr(&any_nan, 1u);
+    const int best = block_argmax<kPickBlock>(&bv, bi, lds, ldi);
+    if (!threadIdx.x) {
+      pv[(uint64_t) r * kPickSplit + b] = bv;
+      pi[(uint64_t) r * kPickSplit + b] = best;
+      pnan[(uint64_t) r * kPickSplit + b] = any_nan ? NAN : 1.0f;
+    }
+    if (r + gridDim.y < rows) __syncthreads();
+  }
+}
+
+__global__ __launch_bounds__(kPickSplit) void dfly_argmax_merge_kernel(const float* __restrict__ pv,
+                                                                       const int32_t* __restrict__ pi,
+                                                                       const float* __restrict__ pnan,
+                                                                       int32_t* __restrict__ id) {
+  __shared__ float lds[kPickSplit];
+  __shared__ int ldi[kPickSplit];
+  const uint32_t r = blockIdx.x, t = threadIdx.x;
+  float v = pv[(uint64_t) r * kPickSplit + t];
+  const int best = block_argmax<kPickSplit>(&v, pi[(uint64_t) r * kPickSplit + t], lds, ldi);
+  const float nf = block_sum<kPickSplit>(pnan[(uint64_t) r * kPickSplit + t], lds);
+  const bool valid = isfinite(v) && isfinite(nf);
+  if (!t) id[r] = valid ? best : -1;
+}
+
+extern "C" bool hy4_dfly_add_argmax_fast(const float* base, uint32_t base_stride, const float* delta, uint32_t n,
+                                         uint32_t rows, int32_t* id, void* scratch, void* stream) {
+  if (!base || !delta || !n || n > (uint32_t) INT32_MAX || base_stride < n || !rows || rows > (uint32_t) INT32_MAX ||
+      !id || !scratch)
+    return false;
+  const hipStream_t ss = st(stream);
+  float* pv = (float*) scratch;
+  int32_t* pi = (int32_t*) (pv + (uint64_t) rows * kPickSplit);
+  float* pnan = (float*) (pi + (uint64_t) rows * kPickSplit);
+  dfly_argmax_part_kernel<<<dim3(kPickSplit, launches::grid_y(rows)), kPickBlock, 0, ss>>>(
+      delta, base, base_stride, n, rows, pv, pi, pnan);
+  if (!ok()) return false;
+  dfly_argmax_merge_kernel<<<rows, kPickSplit, 0, ss>>>(pv, pi, pnan, id);
   return ok();
 }
 

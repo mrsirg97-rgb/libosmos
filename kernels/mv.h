@@ -398,16 +398,37 @@ __device__ inline void step(const uint8_t* const* base, const uint32_t* rid, uin
       xa0[t] = xp[0], xb0[t] = xp[1];
     }
     float v[R][quant::kChunk];
+    if constexpr (!osmos_cuda && T == quant::kQ8_0 && R > 1) {
+      // Hoist all R rows' Q8_0 DRAM loads before decoding so LLVM overlaps rows instead of serializing vmcnt(0).
+      const uint32_t q_off = 2u + (c0 & 3u) * quant::kChunk;
+      uint16_t qd[R];
+      uint64_t qq[R];
 #pragma unroll
-    for (int q = 0; q < R; q++) {
-      int k;
-      const uint8_t* b = quant::chunk_at<T>(base[q], rid[q], c0, &k);
-      quant::decode<T>(b, k, v[q]);
+      for (int q = 0; q < R; q++) {
+        int k;
+        const uint8_t* b = quant::chunk_at<T>(base[q], rid[q], c0, &k);
+        __builtin_memcpy(&qd[q], b, sizeof qd[q]);
+        __builtin_memcpy(&qq[q], b + q_off, sizeof qq[q]);
+      }
+#pragma unroll
+      for (int q = 0; q < R; q++) {
+        const float d = quant::f16(qd[q]);
+        const int8_t* qs = (const int8_t*) &qq[q];
+#pragma unroll
+        for (int j = 0; j < quant::kChunk; j++) v[q][j] = quant::mul((float) qs[j], d);
+      }
+    } else {
+#pragma unroll
+      for (int q = 0; q < R; q++) {
+        int k;
+        const uint8_t* b = quant::chunk_at<T>(base[q], rid[q], c0, &k);
+        quant::decode<T>(b, k, v[q]);
+      }
     }
 #pragma unroll
     for (int t = 0; t < 4; t++) {
       const float4 a = xa0[t], b = xb0[t];
-      if constexpr (T == quant::kQ4_0 && R > 1) {
+      if constexpr ((T == quant::kQ4_0 || (!osmos_cuda && T == quant::kQ8_0)) && R > 1) {
 #pragma unroll
         for (int q = 0; q < R; q++) acc[q][t] = fmaf(v[q][0], a.x, acc[q][t]);
 #pragma unroll
@@ -444,7 +465,7 @@ __device__ inline void step(const uint8_t* const* base, const uint32_t* rid, uin
 #pragma unroll
     for (int t = 4; t < NT; t++) {
       const float4 a = xa1[t - 4], b = xb1[t - 4];
-      if constexpr (T == quant::kQ4_0 && R > 1) {
+      if constexpr ((T == quant::kQ4_0 || (!osmos_cuda && T == quant::kQ8_0)) && R > 1) {
 #pragma unroll
         for (int q = 0; q < R; q++) acc[q][t] = fmaf(v[q][0], a.x, acc[q][t]);
 #pragma unroll
@@ -806,6 +827,52 @@ __global__ __launch_bounds__(kWave* WPB) void kernel(const uint8_t* __restrict__
   rows_of<T, NT, R, U, WPB>(w, rows, cols, x, xs, y, ys);
 }
 
+#if !defined(__CUDACC__)
+// 16-lane 2-row/wave Q8_0 kernel for cols == 128 (16 chunks = half a wave -> 100% lane utilization, 2x fewer blocks
+// on DFly2.1 lc_out 120832x128; s += 0.0f matches the 32-lane kernel's o=16 XOR against idle +0.0f lanes -> 0-ULP).
+template <int NT>
+__global__ __launch_bounds__(kWave* kWavesPerBlock) void q8_cols128_kernel(const uint8_t* __restrict__ w, uint32_t rows,
+                                                                           const float* __restrict__ x, uint32_t xs,
+                                                                           float* __restrict__ y, uint32_t ys) {
+  const uint32_t wave = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+  const uint32_t half = lane >> 4, c = lane & 15u;
+  const uint32_t row = (blockIdx.x * kWavesPerBlock + wave) * 2u + half;
+  const bool valid = row < rows;
+  const uint32_t rid = valid ? row : 0u;
+  const uint8_t* blk = w + (uint64_t) rid * (4u * 34u) + (uint64_t) (c >> 2) * 34u;
+  uint16_t qd;
+  uint64_t qq;
+  __builtin_memcpy(&qd, blk, sizeof qd);
+  __builtin_memcpy(&qq, blk + 2u + (c & 3u) * quant::kChunk, sizeof qq);
+  const float d = quant::f16(qd);
+  const int8_t* qs = (const int8_t*) &qq;
+  float v[quant::kChunk];
+#pragma unroll
+  for (int j = 0; j < quant::kChunk; j++) v[j] = quant::mul((float) qs[j], d);
+#pragma unroll
+  for (int t = 0; t < NT; t++) {
+    const float4* xp = (const float4*) (x + (uint64_t) t * xs + (uint64_t) c * quant::kChunk);
+    const float4 a = xp[0], b = xp[1];
+    float s = 0.0f;
+    s = fmaf(v[0], a.x, s), s = fmaf(v[1], a.y, s), s = fmaf(v[2], a.z, s), s = fmaf(v[3], a.w, s);
+    s = fmaf(v[4], b.x, s), s = fmaf(v[5], b.y, s), s = fmaf(v[6], b.z, s), s = fmaf(v[7], b.w, s);
+    s += 0.0f;
+#pragma unroll
+    for (int o = 8; o > 0; o >>= 1) s += __shfl_xor(s, o, kWave);
+    if (c == 0u && valid) y[(uint64_t) t * ys + row] = s;
+  }
+}
+
+template <int NT>
+bool q8_cols128_launch(const void* w, uint32_t rows, const float* x, uint32_t xs, float* y, uint32_t ys,
+                       hipStream_t s) {
+  constexpr uint32_t per_block = kWavesPerBlock * 2u;
+  q8_cols128_kernel<NT><<<(rows + per_block - 1u) / per_block, kWave * kWavesPerBlock, 0, s>>>(
+      (const uint8_t*) w, rows, x, xs, y, ys);
+  return hipGetLastError() == hipSuccess;
+}
+#endif
+
 template <quant::Type T, int NT, int R, int U, int WPB = kWavesPerBlock>
 __global__ __launch_bounds__(kWave* WPB) void joint_kernel(const uint8_t* __restrict__ w, uint32_t rows, uint32_t cols,
                                                             const float* __restrict__ x, uint32_t xs, JointOut out) {
@@ -848,11 +915,12 @@ __device__ inline __attribute__((always_inline)) void wide_body(const uint8_t* _
       xl[t][h][c] = s + c < chunks ? ((const float4*) xp)[h] : float4{0, 0, 0, 0};
     }
     const uint32_t c = s + lane;
-    // overlap Q8_0 / Q4_0 / MXFP8 / BF16 DRAM weight fetch with the xl LDS write + barrier (0-ULP identical FMA order)
+    // overlap Q8_0 / Q4_0 / MXFP8 / BF16 / F32 DRAM weight fetch with the xl LDS write + barrier (0-ULP identical)
     uint16_t qd[R];
     uint8_t qm[R];
     uint64_t qq[R];
     uint4 bf[R];
+    float4 fa[R], fb[R];
     if constexpr (T == quant::kQ8_0 || T == quant::kQ4_0) {
       if (c < chunks) {
         const uint32_t q_off = T == quant::kQ8_0 ? 2u + (uint32_t) (lane & 3) * quant::kChunk
@@ -883,6 +951,15 @@ __device__ inline __attribute__((always_inline)) void wide_body(const uint8_t* _
           int k;
           const uint8_t* b = quant::chunk_at<T>(base[q], rid[q], c, &k);
           __builtin_memcpy(&bf[q], b, sizeof bf[q]);
+        }
+      }
+    } else if constexpr (!osmos_cuda && T == quant::kF32) {
+      if (c < chunks) {
+#pragma unroll
+        for (int q = 0; q < R; q++) {
+          int k;
+          const float4* bp = (const float4*) quant::chunk_at<T>(base[q], rid[q], c, &k);
+          fa[q] = bp[0], fb[q] = bp[1];
         }
       }
     }
@@ -931,6 +1008,12 @@ __device__ inline __attribute__((always_inline)) void wide_body(const uint8_t* _
           v[q][6] = __uint_as_float(bf[q].w << 16);
           v[q][7] = __uint_as_float(bf[q].w & 0xFFFF0000u);
         }
+      } else if constexpr (!osmos_cuda && T == quant::kF32) {
+#pragma unroll
+        for (int q = 0; q < R; q++) {
+          v[q][0] = fa[q].x, v[q][1] = fa[q].y, v[q][2] = fa[q].z, v[q][3] = fa[q].w;
+          v[q][4] = fb[q].x, v[q][5] = fb[q].y, v[q][6] = fb[q].z, v[q][7] = fb[q].w;
+        }
       } else {
 #pragma unroll
         for (int q = 0; q < R; q++) {
@@ -942,7 +1025,8 @@ __device__ inline __attribute__((always_inline)) void wide_body(const uint8_t* _
 #pragma unroll
       for (int t = 0; t < NW; t++) {
         const float4 a = xl[t][0][lane], b = xl[t][1][lane];
-        if constexpr (T == quant::kQ8_0 || T == quant::kQ4_0 || T == quant::kMXFP8 || T == quant::kBF16) {
+        if constexpr (T == quant::kQ8_0 || T == quant::kQ4_0 || T == quant::kMXFP8 || T == quant::kBF16 ||
+                      (!osmos_cuda && T == quant::kF32)) {
           // j-outer q-inner interleaves R independent accumulator chains (enables RDNA3 VOPD dual-issue, 0-ULP exact)
 #pragma unroll
           for (int q = 0; q < R; q++) acc[q][t] = fmaf(v[q][0], a.x, acc[q][t]);

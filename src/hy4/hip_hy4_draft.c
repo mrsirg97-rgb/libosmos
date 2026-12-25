@@ -252,6 +252,11 @@ bool hy4_seq_draft_all(Hy4Forward *f, Hy4Seq *const *s, const int32_t *y, uint32
     }
   }
   ok = ok && hy4_draft_part(df, 25, &pt) && (mm_fast || ops_rms(d->h, D, D, d->final_norm, eps, n, d->z, D, df->st));
+  const QTypeInfo *corr_qi = qtype_info(d->wtype);
+  const bool corr_fused =
+      mv_gate_up_swiglu_ok(d->wtype) && corr_qi && corr_qi->values && (2 * D) % corr_qi->values == 0;
+  const uint64_t corr_half =
+      corr_fused ? (uint64_t)d->corr_ff * ((2 * D) / corr_qi->values) * corr_qi->bytes : 0;
   if (d->lc)
   { /* DFly2.1: one batched lm_head across all lanes * R rows, then sequential low-rank logit correction + conf head */
     ok = ok &&
@@ -268,16 +273,20 @@ bool hy4_seq_draft_all(Hy4Forward *f, Hy4Seq *const *s, const int32_t *y, uint32
       ok = q4x_rows(emb->type, hy4_dev(df, emb), erow, D, prev, lanes, d->e, df->st) &&
            hy4_dfly_cat_rms(z_row, R * D, NULL, d->e, D, NULL, d->hidden_norm, d->embed_norm, eps, D, lanes, d->cat,
                             df->st) &&
-           mv_joint(d->wtype, d->corr_gu, 2 * D, d->cat, 2 * D, lanes, corr_outs, 2, df->st) &&
-           ops_swiglu(d->ga, d->up, d->corr_ff, INFINITY, NULL, lanes, d->act, df->st) &&
+           (corr_fused ? mv_gate_up_swiglu(d->wtype, d->corr_gu, (const uint8_t *)d->corr_gu + corr_half, d->corr_ff,
+                                           2 * D, d->cat, 2 * D, lanes, d->act, d->corr_ff, df->st)
+                       : mv_joint(d->wtype, d->corr_gu, 2 * D, d->cat, 2 * D, lanes, corr_outs, 2, df->st) &&
+                             ops_swiglu(d->ga, d->up, d->corr_ff, INFINITY, NULL, lanes, d->act, df->st)) &&
            mat(df, d->wtype, d->corr_down, d->lc_rank, d->corr_ff, d->act, lanes, d->lc_low) &&
            hy4_dfly_lc_scale_conf(d->lc_low, d->lc_rank, d->slot_scale ? d->slot_scale + step : NULL, z_row, R * D, D,
                                   d->conf_w, d->conf_b, d->conf_with_lc, lanes,
                                   d->conf_w ? d->prob + (uint64_t)step * lanes : NULL, df->st) &&
            mat(df, d->wtype, d->lc_out, V, d->lc_rank, d->lc_low, lanes, d->lc_delta) && hy4_draft_part(df, 26, &pt) &&
-           hy4_dfly_add_pick_fast(d->logits + (uint64_t)slot * V, R * V, d->lc_delta, V, lanes,
-                                  d->pick + (uint64_t)step * lanes,
-                                  d->conf_w ? d->prob_soft : d->prob + (uint64_t)step * lanes, d->pick_scr, df->st) &&
+           (d->conf_w ? hy4_dfly_add_argmax_fast(d->logits + (uint64_t)slot * V, R * V, d->lc_delta, V, lanes,
+                                                 d->pick + (uint64_t)step * lanes, d->pick_scr, df->st)
+                      : hy4_dfly_add_pick_fast(d->logits + (uint64_t)slot * V, R * V, d->lc_delta, V, lanes,
+                                               d->pick + (uint64_t)step * lanes, d->prob + (uint64_t)step * lanes,
+                                               d->pick_scr, df->st)) &&
            hy4_draft_part(df, 27, &pt);
     }
   }
@@ -290,8 +299,10 @@ bool hy4_seq_draft_all(Hy4Forward *f, Hy4Seq *const *s, const int32_t *y, uint32
       ok = q4x_rows(emb->type, hy4_dev(df, emb), erow, D, prev, lanes, d->e, df->st) &&
            hy4_dfly_cat_rms(d->z + (uint64_t)j * D, R * D, NULL, d->e, D, NULL, d->hidden_norm, d->embed_norm, eps, D,
                             lanes, d->cat, df->st) &&
-           mv_joint(d->wtype, d->corr_gu, 2 * D, d->cat, 2 * D, lanes, corr_outs, 2, df->st) &&
-           ops_swiglu(d->ga, d->up, d->corr_ff, INFINITY, NULL, lanes, d->act, df->st) &&
+           (corr_fused ? mv_gate_up_swiglu(d->wtype, d->corr_gu, (const uint8_t *)d->corr_gu + corr_half, d->corr_ff,
+                                           2 * D, d->cat, 2 * D, lanes, d->act, d->corr_ff, df->st)
+                       : mv_joint(d->wtype, d->corr_gu, 2 * D, d->cat, 2 * D, lanes, corr_outs, 2, df->st) &&
+                             ops_swiglu(d->ga, d->up, d->corr_ff, INFINITY, NULL, lanes, d->act, df->st)) &&
            mat(df, d->wtype, d->corr_down, D, d->corr_ff, d->act, lanes, d->c) &&
            ops_add_strided(d->c, D, d->z + (uint64_t)j * D, R * D, D, lanes, df->st) && hy4_draft_part(df, 26, &pt) &&
            (d->head4    ? mat(df, QTYPE_Q4_0, d->head4, V, D, d->c, lanes, d->logits)

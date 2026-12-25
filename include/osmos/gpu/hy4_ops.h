@@ -182,6 +182,8 @@ bool hy4_dfly_pick_fast(const float *logits, uint32_t n, uint32_t rows, int32_t 
                         void *stream);
 bool hy4_dfly_add_pick_fast(const float *base, uint32_t base_stride, const float *delta, uint32_t n, uint32_t rows,
                             int32_t *id, float *p, void *scratch, void *stream);
+bool hy4_dfly_add_argmax_fast(const float *base, uint32_t base_stride, const float *delta, uint32_t n, uint32_t rows,
+                              int32_t *id, void *scratch, void *stream);
 bool hy4_dfly_cat_rms(const float *a, uint32_t a_stride, const float *const *a_ptrs, const float *b, uint32_t b_stride,
                       const float *const *b_ptrs, const float *wa, const float *wb, float eps, uint32_t dim,
                       uint32_t lanes, float *cat, void *stream);

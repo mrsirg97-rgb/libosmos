@@ -54,8 +54,8 @@ constexpr int tile_sub_slab() {
 
 template <quant::Type T, class S, int CT>
 constexpr int tile_lds_halves() {
-  // kRegAShape keeps the full slab LDS at CT == 1: sized to the partial sums alone, a one-token step measured slower on
-  // gfx1151 (plain decode, 1 stream: Qwen4 Q4_K_M -4%, MiniCPM5 -2%)
+  // kRegAShape (and Q8_0 / Q4_0 CT==1 streaming) keeps the full slab LDS at CT == 1: sized to the partial sums alone,
+  // oversubscribing CTAs/CU thrashes LPDDR5X/MALL on gfx1151 (measured slower on Qwen4, MiniCPM5, and Hy4.1 DFly2.1).
   if constexpr (CT == 1 && (kBf16RegA<T> ||
                             (!osmos_cuda && T == quant::kNVFP4 && S::kSlab == quant::Block<T>::values)))
     return S::kPartHalves;
@@ -238,6 +238,79 @@ __device__ __attribute__((always_inline)) inline void tile(const uint8_t* __rest
           ag[j] = half ? theirs[j] : mine[j], ag[quant::kChunk + j] = half ? mine[j] : theirs[j];
         const osmos_fb bg = osmos_load_b(xb[0] + (uint64_t) (k0 / kTile + g) * kFrag);
         acc[0] = osmos_mma(ag, bg, acc[0]);
+      }
+    }
+  } else if constexpr (!osmos_cuda && CT == 1 && T == quant::kQ8_0 && SL == 128) {
+    // Register-direct streaming Q8_0 on HIP CT==1: preloads all 4 compact 34-byte blocks (18 VGPRs vs 128 VGPRs for
+    // a[8]+bx[8]), reads each block's f16 scale once, streams osmos_q8_dequant4_u32 -> lane_other_half -> WMMA with
+    // zero weight LDS (2 KB reduction LDS vs 34.8 KB -> 4x CTA occupancy, 0 spills, 0-ULP identical to tile).
+    const size_t rb = (size_t) (cols >> 5) * 34u;
+    const uint8_t* rp = w + (size_t) (row0 + (uint32_t) col) * rb;
+    const uint32_t qoff0 = 2u + (uint32_t) half * 8u, qoff1 = qoff0 + 16u;
+    for (uint32_t k0 = wave * SL; k0 < cols; k0 += S::kWaves * SL) {
+      const uint8_t* bp = rp + (size_t) (k0 >> 5) * 34u;
+      uint16_t ds[4];
+      uint64_t q0[4], q1[4];
+#pragma unroll
+      for (int blk = 0; blk < 4; blk++) {
+        const uint8_t* p = bp + blk * 34;
+        ds[blk] = (uint16_t) quant::ld16(p);
+        __builtin_memcpy(&q0[blk], p + qoff0, sizeof q0[blk]);
+        __builtin_memcpy(&q1[blk], p + qoff1, sizeof q1[blk]);
+      }
+      typedef uint32_t u4v __attribute__((ext_vector_type(4)));
+#pragma unroll
+      for (int blk = 0; blk < 4; blk++) {
+        const uint32_t d2 = osmos_f16_splat(ds[blk]);
+        const uint64_t qq[2] = {q0[blk], q1[blk]};
+#pragma unroll
+        for (int sub = 0; sub < 2; sub++) {
+          uint32_t lo0, hi0, lo1, hi1;
+          osmos_q8_dequant4_u32((uint32_t) qq[sub], d2, lo0, hi0);
+          osmos_q8_dequant4_u32((uint32_t) (qq[sub] >> 32), d2, lo1, hi1);
+          const h8 mine = __builtin_bit_cast(h8, u4v{lo0, hi0, lo1, hi1});
+          const h8 theirs = lane_other_half(mine);
+          h16 ag;
+#pragma unroll
+          for (int j = 0; j < quant::kChunk; j++)
+            ag[j] = half ? theirs[j] : mine[j], ag[quant::kChunk + j] = half ? mine[j] : theirs[j];
+          const osmos_fb bg = osmos_load_b(xb[0] + (uint64_t) (k0 / kTile + 2 * blk + sub) * kFrag);
+          acc[0] = osmos_mma(ag, bg, acc[0]);
+        }
+      }
+    }
+  } else if constexpr (!osmos_cuda && CT == 1 && T == quant::kQ4_0 && SL == 128) {
+    // Register-direct streaming Q4_0 on HIP CT==1: preloads 4 compact 18-byte blocks (10 VGPRs; each lane reads its
+    // 8-byte nibble half once for both low & high WMMA steps), zero weight LDS (1 KB vs 17.4 KB), 0-ULP identical.
+    const size_t rb = (size_t) (cols >> 5) * 18u;
+    const uint8_t* rp = w + (size_t) (row0 + (uint32_t) col) * rb;
+    const uint32_t qoff = 2u + (uint32_t) half * 8u;
+    for (uint32_t k0 = wave * SL; k0 < cols; k0 += S::kWaves * SL) {
+      const uint8_t* bp = rp + (size_t) (k0 >> 5) * 18u;
+      uint16_t ds[4];
+      uint64_t qs[4];
+#pragma unroll
+      for (int blk = 0; blk < 4; blk++) {
+        const uint8_t* p = bp + blk * 18;
+        ds[blk] = (uint16_t) quant::ld16(p);
+        __builtin_memcpy(&qs[blk], p + qoff, sizeof qs[blk]);
+      }
+#pragma unroll
+      for (int blk = 0; blk < 4; blk++) {
+        const uint32_t d2 = osmos_f16_splat(ds[blk]);
+        const uint32_t w0 = (uint32_t) qs[blk], w1 = (uint32_t) (qs[blk] >> 32);
+#pragma unroll
+        for (int sub = 0; sub < 2; sub++) {
+          const uint32_t sh = (uint32_t) (4 * sub);
+          const h8 mine = quant::q4_0_pair_h((w0 >> sh) & 0x0F0F0F0Fu, (w1 >> sh) & 0x0F0F0F0Fu, d2);
+          const h8 theirs = lane_other_half(mine);
+          h16 ag;
+#pragma unroll
+          for (int j = 0; j < quant::kChunk; j++)
+            ag[j] = half ? theirs[j] : mine[j], ag[quant::kChunk + j] = half ? mine[j] : theirs[j];
+          const osmos_fb bg = osmos_load_b(xb[0] + (uint64_t) (k0 / kTile + 2 * blk + sub) * kFrag);
+          acc[0] = osmos_mma(ag, bg, acc[0]);
+        }
       }
     }
   } else if constexpr (CT == 1 && kRegAShape<T, S>) {  // the A operand straight from the decode (kRegA)

@@ -116,6 +116,11 @@ uint32_t hy4_dfly_max_drafts(const Hy4Forward *f)
   const Hy4Forward *df = hy4_dfly_stage(f);
   return df && df->dfly ? df->dfly->max_drafts : 0u;
 }
+bool hy4_dfly_has_conf(const Hy4Forward *f)
+{
+  const Hy4Forward *df = hy4_dfly_stage(f);
+  return df && df->dfly && df->dfly->conf_w != NULL;
+}
 
 void hy4_dfly_free(Hy4Forward *f)
 {

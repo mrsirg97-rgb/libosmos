@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <type_traits>
 
 #include "launch.h"
 #include "mla_row.h"
@@ -88,14 +89,20 @@ constexpr uint32_t kMlaRow = 576;  // a row at most (Hy4-flash's 512 + 64: the L
 constexpr uint32_t kMlaQc = (kMlaRow / 16 + 3) / 4, kMlaKeys = 16, kMlaKRow = kMlaRow + 8, kMlaVRow = kMlaKeys + 8;
 template <uint32_t G>
 struct MlaSmem {
+  static constexpr bool kAliased = osmos_cuda || (G > 2);
   alignas(32) _Float16 ks[kMlaKeys * kMlaKRow];
   alignas(32) _Float16 vt[HY4_MLA_MAX_LATENT * kMlaVRow];
-  // sp (score partial sum) and ps (softmax probabilities) have disjoint lifetimes; aliasing keeps G=4 within 64 KB
-  // LDS even with bank-conflict-padded kMlaVRow = 24
-  alignas(32) union {
-    _Float16 ps[4 * G][16 * kMlaVRow];
-    float sp[G][4][8][32];
-  } sh;
+  // sp (score partial sum) and ps (softmax probabilities) have disjoint lifetimes: on HIP G <= 2 (64 KB LDS) keeping
+  // them separate (57.7 KB total) eliminates 1 __syncthreads() per 16-key tile; G == 4 (59.9 KB) & CUDA alias them.
+  struct Separate {
+    alignas(32) _Float16 ps[4 * G][16 * kMlaVRow];
+    alignas(32) float sp[G][4][8][32];
+  };
+  union Aliased {
+    alignas(32) _Float16 ps[4 * G][16 * kMlaVRow];
+    alignas(32) float sp[G][4][8][32];
+  };
+  std::conditional_t<kAliased, Aliased, Separate> sh;
   int64_t rows[kMlaKeys];
 };
 template <uint32_t G>  // head groups a block (each 16 heads, 4 waves): the key tile loaded once for all
@@ -271,7 +278,8 @@ __global__ __launch_bounds__(128 * G) void mla_mm_kernel(const float* qa, const 
                        sh.sp[grp][3][j][lane];
       sv[j] = (uint32_t) osmos_acc_col(j) < nt ? s4 * scale : -INFINITY;
     }
-    __syncthreads();  // all waves in grp done reading sh.sp before writing aliased sh.ps
+    if constexpr (MlaSmem<G>::kAliased)
+      __syncthreads();  // all waves in grp done reading sh.sp before writing aliased sh.ps
 #pragma unroll
     for (int r = 0; r < osmos_slots; r++) {
       float mx = -INFINITY;
@@ -459,19 +467,19 @@ __global__ __launch_bounds__(WAVES * 32) void mla_split_many_kernel(MlaBatch<N> 
     if (q8 && kt + kTileKeys < k1)
       fetch_q8(kt + kTileKeys, k1 - (kt + kTileKeys) < kTileKeys ? k1 - (kt + kTileKeys) : kTileKeys);
     if (!live) continue;
-    float sc[kTileKeys];
-    float mt = m;
     float a[kTileKeys];
 #pragma unroll
-    for (uint32_t kk = 0; kk < kTileKeys; kk++) {
-      a[kk] = 0.0f;
+    for (uint32_t kk = 0; kk < kTileKeys; kk++) a[kk] = 0.0f;
 #pragma unroll
-      for (uint32_t j = 0; j < kQ4; j++) {
-        const uint32_t d = 4 * (lane + kLanes * j);
-        if (d < row) {
+    for (uint32_t j = 0; j < kQ4; j++) {
+      const uint32_t d = 4 * (lane + kLanes * j);
+      if (d < row) {
+        const float4 qj = q[j];
+#pragma unroll
+        for (uint32_t kk = 0; kk < kTileKeys; kk++) {
           const float4 k4 = *(const float4*) &tile[kk][d];
-          a[kk] = fmaf(q[j].x, k4.x, a[kk]), a[kk] = fmaf(q[j].y, k4.y, a[kk]);
-          a[kk] = fmaf(q[j].z, k4.z, a[kk]), a[kk] = fmaf(q[j].w, k4.w, a[kk]);
+          a[kk] = fmaf(qj.x, k4.x, a[kk]), a[kk] = fmaf(qj.y, k4.y, a[kk]);
+          a[kk] = fmaf(qj.z, k4.z, a[kk]), a[kk] = fmaf(qj.w, k4.w, a[kk]);
         }
       }
     }
@@ -489,20 +497,23 @@ __global__ __launch_bounds__(WAVES * 32) void mla_split_many_kernel(MlaBatch<N> 
     }
 #pragma unroll
     for (uint32_t off = kLanes / kTileKeys / 2; off > 0; off >>= 1) a[0] += __shfl_xor(a[0], off, kLanes);
+    float mt = m, sc_lane = -INFINITY;
 #pragma unroll
     for (uint32_t kk = 0; kk < kTileKeys; kk++) {
       const float dot = __shfl(a[0], (int) (kk * (kLanes / kTileKeys)), kLanes);
-      sc[kk] = kk < nt ? dot * scale : -INFINITY;
-      mt = fmaxf(mt, sc[kk]);
+      const float sv = kk < nt ? dot * scale : -INFINITY;
+      mt = fmaxf(mt, sv);
+      if (lane == kk) sc_lane = sv;
     }
     const float alpha = mt == -INFINITY ? 1.0f : expf(m - mt);
     l *= alpha;
+    const float p_lane = (lane < nt) ? (mt == -INFINITY ? 0.0f : expf(sc_lane - mt)) : 0.0f;
 #pragma unroll
     for (uint32_t j = 0; j < kO4; j++) o[j].x *= alpha, o[j].y *= alpha, o[j].z *= alpha, o[j].w *= alpha;
 #pragma unroll
     for (uint32_t kk = 0; kk < kTileKeys; kk++) {
+      const float p = __shfl(p_lane, (int) kk, kLanes);
       if (kk < nt) {
-        const float p = mt == -INFINITY ? 0.0f : expf(sc[kk] - mt);
         l += p;
 #pragma unroll
         for (uint32_t j = 0; j < kO4; j++) {

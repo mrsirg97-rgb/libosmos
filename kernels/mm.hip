@@ -279,7 +279,7 @@ bool group_gemm(const void* const* w, const int32_t* cnt, uint32_t n_mat, uint32
                 uint32_t cols, const void* x16, const uint32_t* xoff, uint32_t xts, float* y, const uint32_t* yoff,
                 uint32_t ys, hipStream_t s) {
   constexpr uint32_t BM = mm::kTile * RM * WR, BN = mm::kTile * RN * WC;
-  if constexpr (!ONE_BUF && T == quant::kQ8_0 && S::kSlab == 128) {
+  if constexpr (osmos_cuda && !ONE_BUF && T == quant::kQ8_0 && S::kSlab == 128) {
     if (cols <= 1024) {
       mm::group_gemm_kernel<T, S, RM, RN, WR, WC, true>
           <<<dim3(rows / BM, n_mat, (max_cnt + BN - 1) / BN), 256, 0, s>>>((const uint8_t* const*) w, cnt, rows, cols,
@@ -399,6 +399,11 @@ bool group_launch(const void* const* w, const int32_t* cnt, uint32_t n_mat, uint
     if (odd<T>(cols)) {
       using OS = typename Odd<T>::S;
       if (cols % OS::kSlab) return false;
+      if constexpr (T == quant::kQ8_0) {
+        constexpr uint32_t gemm_rows = mm::kTile * kGroupGemmRm * kGroupGemmWr;
+        if (max_cnt > 4 * mm::kTile && rows % gemm_rows == 0)
+          return group_gemm<T, OS, 2, 2, 2, 4>(w, cnt, n_mat, max_cnt, rows, cols, x16, xoff, xts, y, yoff, ys, s);
+      }
       switch (col_tiles<T>(max_cnt)) {
         case 1: return group_ct<T, 1, OS>(w, cnt, n_mat, max_cnt, rows, cols, x16, xoff, xts, y, yoff, ys, s);
         case 2: return group_ct<T, 2, OS>(w, cnt, n_mat, max_cnt, rows, cols, x16, xoff, xts, y, yoff, ys, s);
@@ -1175,6 +1180,14 @@ bool group_swiglu_launch_shape(const void* const* wg, const void* const* wu, con
                                float lim, float ucap, void* xe16, int32_t* overflow, hipStream_t s) {
 #if !defined(__CUDACC__)
   if (max_cnt > 4 * mm::kTile) {
+    if constexpr (S::kSlab <= 64) {
+      constexpr uint32_t BM = mm::kTile * 1 * 2, BN = mm::kTile * 2 * 4;
+      mm::group_gemm_swiglu_kernel<T, S, 1, 2, 2, 4, INK2>
+          <<<dim3(rows / BM, n_mat, (max_cnt + BN - 1) / BN), 256, 0, s>>>(
+              (const uint8_t* const*) wg, (const uint8_t* const*) wu, cnt, rows, cols, (const _Float16*) x16, xoff,
+              gidx, scale, su_scale, yoff, lim, ucap, (_Float16*) xe16, overflow);
+      return hipGetLastError() == hipSuccess;
+    }
     constexpr uint32_t BM = mm::kTile * kGroupGemmRm * kGroupGemmWr, BN = mm::kTile * kGroupGemmRn * kGroupGemmWc;
     mm::group_gemm_swiglu_kernel<T, S, kGroupGemmRm, kGroupGemmRn, kGroupGemmWr, kGroupGemmWc, INK2>
         <<<dim3(rows / BM, n_mat, (max_cnt + BN - 1) / BN), 256, 0, s>>>(

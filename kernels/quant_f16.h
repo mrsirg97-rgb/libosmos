@@ -1456,10 +1456,8 @@ struct RawRun<kQ4_K, 2> {
     a2 = __ldg((const uint32_t*) (b + 12));
     w = __ldg((const uint4*) (b + 16 + (g >> 1) * 32 + l0));
 #else
-    dd = *(const uint32_t*) b;
-    a0 = *(const uint32_t*) (b + 4);
-    a1 = *(const uint32_t*) (b + 8);
-    a2 = *(const uint32_t*) (b + 12);
+    const uint4 hdr = *(const uint4*) b;
+    dd = hdr.x, a0 = hdr.y, a1 = hdr.z, a2 = hdr.w;
     w = *(const uint4*) (b + 16 + (g >> 1) * 32 + l0);
 #endif
   }

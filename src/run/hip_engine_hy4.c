@@ -253,7 +253,7 @@ static bool s_draft_all(void *p, OsmosSeq *const *seqs, const int32_t *y, uint32
 {
   _Static_assert(HY4_DFLY_MAX_DRAFTS <= OSMOS_MAX_BLOCK, "a lane's drafts within the engine's row");
   Eng *e = p;
-  if (cum_min < HY4_DRAFT_CUM_MIN)
+  if ((!hy4_dfly_has_conf(e->f) || n > 1u) && cum_min < HY4_DRAFT_CUM_MIN)
     cum_min = HY4_DRAFT_CUM_MIN;
   for (uint32_t base = 0; base < n; base += OSMOS_MAX_LANES)
   {

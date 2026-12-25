@@ -1300,12 +1300,31 @@ static void test_dfly21_kernels() {
       HIP_OK(hipMemcpy(&po, dp_one, 4, hipMemcpyDeviceToHost));
       CHECK(io == i2[l] && fbits(po) == fbits(p2[l]));
     }
+    // 14d. hy4_dfly_add_argmax_fast: exact parity with add_pick_fast (ties, NaN/Inf fail-closed, 1-lane == 4-lane, guards)
+    CHECK(!hy4_dfly_add_argmax_fast(dbase, V - 1, ddelta, V, LANES, di1, dscr, nullptr));
+    CHECK(!hy4_dfly_add_argmax_fast(nullptr, R * V, ddelta, V, LANES, di1, dscr, nullptr));
+    CHECK(!hy4_dfly_add_argmax_fast(dbase, R * V, ddelta, 0, LANES, di1, dscr, nullptr));
+    CHECK(!hy4_dfly_add_argmax_fast(dbase, R * V, ddelta, V, 0, di1, dscr, nullptr));
+    CHECK(!hy4_dfly_add_argmax_fast(dbase, R * V, ddelta, V, LANES, nullptr, dscr, nullptr));
+    CHECK(!hy4_dfly_add_argmax_fast(dbase, R * V, ddelta, V, LANES, di1, nullptr, nullptr));
+    CHECK(hy4_dfly_add_argmax_fast(dbase + (size_t) SLOT * V, R * V, ddelta, V, LANES, di1, dscr, nullptr));
+    HIP_OK(hipDeviceSynchronize());
+    HIP_OK(hipMemcpy(i1, di1, sizeof i1, hipMemcpyDeviceToHost));
+    for (uint32_t l = 0; l < LANES; l++) {
+      CHECK(i1[l] == i2[l]);
+      CHECK(hy4_dfly_add_argmax_fast(dbase + ((size_t) l * R + SLOT) * V, R * V, ddelta + (size_t) l * V, V, 1, di_one,
+                                     dscr, nullptr));
+      HIP_OK(hipDeviceSynchronize());
+      int32_t io = 0;
+      HIP_OK(hipMemcpy(&io, di_one, 4, hipMemcpyDeviceToHost));
+      CHECK(io == i1[l]);
+    }
     HIP_OK(hipFree(dbase)); HIP_OK(hipFree(ddelta)); HIP_OK(hipFree(dsum));
     HIP_OK(hipFree(di1)); HIP_OK(hipFree(di2)); HIP_OK(hipFree(di_one));
     HIP_OK(hipFree(dp1)); HIP_OK(hipFree(dp2)); HIP_OK(hipFree(dp_one));
     HIP_OK(hipFree(dscr));
   }
-  printf("  DFly2.1 kernels (fuse012_add, lc_scale_conf, add_pick_fast) parity & fail-closed ok\n");
+  printf("  DFly2.1 kernels (fuse012_add, lc_scale_conf, add_pick_fast, add_argmax_fast) parity & fail-closed ok\n");
 }
 
 // 15. DFly2.1 loader fail-closed guards (missing/both corrections, incomplete fuse012, bad slot_scale)
@@ -1343,6 +1362,8 @@ static void test_dfly21_loader_guards() {
   for (int l = 0; l < HY4_MAX_LAYERS; l++) f.dfly_slot[l] = -1;
   CHECK(hy4_dfly_max_drafts(&f) == 0u);
   CHECK(hy4_dfly_max_drafts(nullptr) == 0u);
+  CHECK(!hy4_dfly_has_conf(&f));
+  CHECK(!hy4_dfly_has_conf(nullptr));
   const std::string p = "/tmp/test_hy4_safety_dfly21_" + std::to_string((unsigned long long)(uintptr_t)&f) + ".safetensors";
   char err[OSMOS_ERR] = "";
   write_st(p, {{"model.dfly_layers.final_norm.weight", {3072}}});

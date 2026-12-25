@@ -291,17 +291,25 @@ static bool dense(Hy4Forward *f, uint32_t n, int l, bool read, bool on_xn, const
                     : hy4_rms_hc_post(f->h, f->dense_out, NULL, hy4_fv(f, L->post_ffn_norm), g->rms_eps, f->post,
                                       (uint32_t)g->hc, D, n, f->st));
   }
+  const uint64_t n16 = ((uint64_t)n + MM_TILE - 1u) / MM_TILE * MM_TILE;
+  const bool dn_fused = dn_mm && on_xn && !f->probe && n16 * 2u <= (uint64_t)f->chunk_tokens * 4u &&
+                        hy4_type(f, L->ffn_gate) == hy4_type(f, L->ffn_up) &&
+                        mm_swiglu_x16_ok(hy4_type(f, L->ffn_gate), ff, D);
   return hy4_seen(f, "ffn_x", l, f->xn, (uint64_t)n * D, false) &&
-         (joint1    ? hy4_joint(f, &f->j_ffn[l], D, f->xn, f->jo_dense)
-          : joint_n ? hy4_joint_n(f, &f->j_ffn[l], D, f->xn, n, dsts)
-                    : hy4_mat_pair(f, L->ffn_gate, ff, ga, L->ffn_up, ff, up, f->xn, D, n, read, &on_xn)) &&
-         (dn_mm ? ops_swiglu_x16(ga, up, ff, INFINITY, NULL, n, f->probe ? f->dense_act : NULL, f->x16, f->overflow,
-                                 f->st)
-                : ops_swiglu(ga, up, ff, INFINITY, NULL, n, f->dense_act, f->st)) &&
-         hy4_seen(f, "ffn_down_x", l, f->dense_act, (uint64_t)n * ff, false) &&
-         (dn_mm ? mm_tokens_x16(hy4_type(f, L->ffn_down), hy4_dev(f, L->ffn_down), D, f->dense_out, D, NULL, 0, NULL,
-                                0, ff, f->x16, n, f->st)
-                : hy4_mat(f, L->ffn_down, D, ff, f->dense_act, n, f->dense_out, read)) &&
+         (dn_fused ? mm_tokens_swiglu_x16(hy4_type(f, L->ffn_gate), hy4_dev(f, L->ffn_gate), hy4_dev(f, L->ffn_up), ff,
+                                          D, f->x16, n, INFINITY, f->dense_ga, f->overflow, f->st) &&
+                         mm_tokens_x16(hy4_type(f, L->ffn_down), hy4_dev(f, L->ffn_down), D, f->dense_out, D, NULL, 0,
+                                       NULL, 0, ff, f->dense_ga, n, f->st)
+                   : ((joint1    ? hy4_joint(f, &f->j_ffn[l], D, f->xn, f->jo_dense)
+                       : joint_n ? hy4_joint_n(f, &f->j_ffn[l], D, f->xn, n, dsts)
+                                 : hy4_mat_pair(f, L->ffn_gate, ff, ga, L->ffn_up, ff, up, f->xn, D, n, read, &on_xn)) &&
+                      (dn_mm ? ops_swiglu_x16(ga, up, ff, INFINITY, NULL, n, f->probe ? f->dense_act : NULL, f->x16,
+                                              f->overflow, f->st)
+                             : ops_swiglu(ga, up, ff, INFINITY, NULL, n, f->dense_act, f->st)) &&
+                      hy4_seen(f, "ffn_down_x", l, f->dense_act, (uint64_t)n * ff, false) &&
+                      (dn_mm ? mm_tokens_x16(hy4_type(f, L->ffn_down), hy4_dev(f, L->ffn_down), D, f->dense_out, D,
+                                             NULL, 0, NULL, 0, ff, f->x16, n, f->st)
+                             : hy4_mat(f, L->ffn_down, D, ff, f->dense_act, n, f->dense_out, read)))) &&
          (!(f->ad.sites & OSMOS_ADAPTER_FFN) ||
           osmos_adapter_gpu_apply(&f->ad, OSMOS_SITE_FFN, l, f->dense_out, n, D, f->st)) &&
          (next_fn ? hy4_rms_hc_post_dot(f->h, f->dense_out, NULL, hy4_fv(f, L->post_ffn_norm), g->rms_eps, f->post,

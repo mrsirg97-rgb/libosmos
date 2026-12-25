@@ -31,7 +31,7 @@ constexpr Tune tune(quant::Type t, int nt) {
     case quant::kQ8_0: return nt > 4 ? Tune{2, 1} : Tune{1, 1};
     // an F32 router and its guess's BF16 copy: one token 4 chunks in flight a lane, 2 to 4 tokens 2; BF16 past 4
     // tokens drops to U=1 (mv_sweep_ru: -8% to -25% on gfx1151, halved x/w live set with mv::step's split load)
-    case quant::kF32: return nt == 1 ? Tune{1, 4} : Tune{1, 2};
+    case quant::kF32: return nt == 1 ? Tune{1, 4} : (!osmos_cuda && nt > 4) ? Tune{1, 1} : Tune{1, 2};
     case quant::kBF16: return nt == 1 ? Tune{1, 4} : nt <= 4 ? Tune{1, 2} : Tune{1, 1};
     // Qwen3.8's expert types read for several tokens (an expert two or more of a step's tokens picked). one token:
     // tune_group1's
@@ -153,8 +153,14 @@ bool launch(const void* w, uint32_t rows, uint32_t cols, const float* x, uint32_
         if (cols <= kMidCols) return call_nt<T, NT, 1, 4>(w, rows, cols, x, xs, out, s);
         if (rows >= cols) return call_nt<T, NT, 2, 1>(w, rows, cols, x, xs, out, s);
       }
+    } else if constexpr (!osmos_cuda && NT >= 5) {
+      if ((uint64_t) rows * cols >= kBf16LargeElems) return call_wide<T, 3, NT>(w, rows, cols, x, xs, NT, out, s);
     }
   }
+#if !defined(__CUDACC__)
+  if constexpr (T == quant::kQ8_0 && std::is_same_v<Out, SingleOut>)
+    if (cols == 128u && rows >= 1024u) return mv::q8_cols128_launch<NT>(w, rows, x, xs, out.y, out.ys, s);
+#endif
   // a large Q8_0 matrix, one token: 8 chunks in flight on >= 2048-col rows (-2% to -7% across Nano/Flash shapes,
   // 232-235 GB/s on gfx1151), else 4 chunks in flight. same bits
   if constexpr (T == quant::kQ8_0 && NT == 1)
@@ -162,10 +168,14 @@ bool launch(const void* w, uint32_t rows, uint32_t cols, const float* x, uint32_
       if (cols >= kWideCols) return call_nt<T, NT, 1, 8>(w, rows, cols, x, xs, out, s);
       return call_nt<T, NT, 1, 4>(w, rows, cols, x, xs, out, s);
     }
-  // a verify's few tokens on a large Q8_0 matrix: tall 1 row 2 in flight to 4 tokens (cols > 4096 at NT=4 uses {2,1},
-  // -8% on 36864x5632), and at NT=8 for >= 8M, rows <= 16384; wide 4 rows 1 to 4 tokens, 1 and 1 at 5, 2 and 2 at 6.
+  // a verify's few tokens on a large Q8_0 matrix: on gfx1151 NT=5..8 uses LDS wide_kernel (shares x across 8 waves,
+  // overlaps Q8_0 DRAM loads with __syncthreads(), VOPD j-outer q-inner -> 0-ULP identical to NT=1).
   if constexpr (T == quant::kQ8_0 && NT > 1)
     if ((uint64_t) rows * cols >= kQ8Wide) {
+      if constexpr (!osmos_cuda && NT >= 5) {
+        if (rows >= 4096u) return call_wide<T, 4, NT>(w, rows, cols, x, xs, NT, out, s);
+        return call_wide<T, 2, NT>(w, rows, cols, x, xs, NT, out, s);
+      }
       if (rows >= cols) {
         if constexpr (NT == 4)
           if (cols > kMidCols) return call_nt<T, NT, 2, 1>(w, rows, cols, x, xs, out, s);
