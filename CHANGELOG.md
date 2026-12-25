@@ -69,9 +69,10 @@ Adds day-1 support for **Tencent `Hy4.1-flash`** (`180B-A12B` latent MoE + compr
 ### Benchmarks & Verification (AMD Strix Halo — 128 GB, `gfx1151`, ROCm 7.2)
 
 - **Single-stream `hy4_run` (`Hy4.1-flash-INT4` lossless + BF16 Engram, `HEAD_Q8=1`, `LEDGER=1`, 100% resident `83.50 / 84.35 GiB`, 0 leaked bytes, `plain == DFly2.1` 0-ULP `47455f4f5b272983`):**
-  - `P=2048, S=2048, D=64`: prefill **`671.4 tok/s`** plain (`3.05 s`) / **`682.2 tok/s`** DFly2.1 (`3.00 s`); decode **`16.72 tok/s`** plain (`59.8 ms/tok`) / **`43.92 tok/s`** DFly2.1 (`22.8 ms/tok`, `5.00` drafts accepted/round, `71%`).
+  - `P=2048, S=2048, D=64`: prefill **`671.4 tok/s`** plain (`3.05 s`) / **`682.2 tok/s`** DFly2.1 (`3.00 s`); decode **`16.72 tok/s`** plain (`59.8 ms/tok`) (`hy4_run`'s formula-made default ids, before the f16 prompt pass above).
+  - Drafted (DFly2.1), chat requests through the model's own template (`192` tokens greedy, `S=1`, plain `17.1-17.6 tok/s`): **`21-31 tok/s`** (`1.3-1.8x`; a Python function `31.1` without thinking / `25.2` with, an explanation `29.4` / `23.3`, a C file's review `21.5` / `29.4`), **`59.7 tok/s`** on CSV to JSON without thinking (`29.7` with), every answer plain's.
   - Smallest build (`BUDGET=0`, `HEAD_Q8=1` + DFly2.1, all experts streamed): `15.06 GiB` (`gpu_gib: 18` in `packs.json`).
-- **Multi-stream `decode_bench.py` (`Hy4.1-flash-INT4` + DFly2.1, `2K` prompt / `128` decode, `S=1/2/4/8`, `plain == drafted` 0-ULP bit-exact):**
+- **Multi-stream `decode_bench.py` (`Hy4.1-flash-INT4` + DFly2.1, `2K` prompt / `128` decode, `S=1/2/4/8`, `plain == drafted` 0-ULP bit-exact; documents continued, tokenized for Hy4, `stride=512` but where said - drafted speed moves with the text):**
   - Plain steady: **`16.9 / 27.2 / 41.1 / 57.3 tok/s`** (`S=8` steady on `stride=768`; `51.5` clean on default `stride=512` where stream 7 hits EOS on token 1).
   - Drafted (DFly2.1) steady: **`38.9 / 51.5 / 62.9 / 67.7 tok/s`** (`S=8` steady on `stride=768`, `73.0%` acc; `63.6` clean on default `stride=512`).
   - Multi-stream verify kernel pass (`2K/64`, `534676b → 1e223cb`, 0 diffs vs baseline): plain clean `15.8 / 26.9 / 40.4 / 50.8 →` **`17.1 / 27.3 / 41.2 / 52.8 tok/s`** (`+1.5%` to `+8.2%`); drafted `36.8 / 43.4 (45.4c) / 50.9 (48.2c) / 51.7c →` **`38.8 / 45.4 (47.5c) / 55.6 (51.9c) / 57.5c tok/s`** (`+5.4%` S=1, `+4.6%` S=2, **`+9.2%`** S=4 steady, **`+11.2%`** S=8 clean).
