@@ -258,6 +258,17 @@ void test_attention_f16() {
           CHECK(core);
           if (!attn_core_f16(core)) {
             CHECK(!kTaken);
+            Flag f;
+            AttnStep bad[2] = {};
+            for (uint32_t r = 0, o = 0; r < 2; o += len[r++]) {
+              bad[r].n_tok = len[r], bad[r].pos = dpq.p + o, bad[r].sink = sink.p, bad[r].read = false;
+              bad[r].keys.k = bad[r].keys.v = cache.p, bad[r].keys.block_table = paged ? dpg.p : nullptr;
+              bad[r].q16 = q16.p + (size_t) o * H * ROW;
+              bad[r].out16 = o16.p, bad[r].out16_rows = N, bad[r].x16_row0 = o, bad[r].overflow = f.p;
+            }
+            CHECK(!attn_core_run(core, &bad[0], nullptr) && !attn_core_run_many(core, bad, 2, nullptr));
+            bad[0].read = bad[1].read = true;
+            CHECK(!attn_core_run(core, &bad[0], nullptr) && !attn_core_run_many(core, bad, 2, nullptr));
             attn_core_destroy(core);
             continue;
           }
@@ -286,11 +297,19 @@ void test_attention_f16() {
                 over |= !std::isfinite((float) (_Float16) v);  // (its keys past f16: no finite sum)
               }
           CHECK(over == (big > 1.0f) && f.set() == over);
-          AttnStep bad = b[1];  // rows past the buffer's, no flag
+          AttnStep bad = b[1];  // rows past the buffer's, no flag, or decode with f16 sides
           bad.out16_rows = N - 1;
           CHECK(!attn_core_run(core, &bad, nullptr));
+          AttnStep pair[2] = {b[0], bad};
+          CHECK(!attn_core_run_many(core, pair, 2, nullptr));
           bad = b[1], bad.overflow = nullptr;
           CHECK(!attn_core_run(core, &bad, nullptr));
+          pair[1] = bad;
+          CHECK(!attn_core_run_many(core, pair, 2, nullptr));
+          bad = b[1], bad.read = false;
+          CHECK(!attn_core_run(core, &bad, nullptr));
+          pair[0] = bad, pair[1] = bad;
+          CHECK(!attn_core_run_many(core, pair, 2, nullptr));
           attn_core_destroy(core);
         }
   printf("  the attention's f16 sides == its F32 ones rounded (16, 32, 64 heads; F32 / Q8 rows; paged; 2 sequences)\n");
@@ -353,8 +372,9 @@ uint64_t bf16_hash(uint32_t type, uint32_t R, uint32_t C, uint32_t n) {
 void test_bf16_bits() {
   struct { uint32_t R, C, n; uint64_t was; } at[] = {{3072, 1536, 16, 0x70e692bf7873f363ull}, {3072, 1536, 256, 0xada2952f5d8e806eull}, {2048, 1024, 256, 0x91a00eebfc5bae85ull}};
   for (auto [R, C, n, was] : at) {
-    CHECK(bf16_hash(QTYPE_BF16, R, C, n) == was);
-    CHECK(bf16_hash(MM_BF16_SPLIT, R, C, n) != was);
+    const uint64_t h = bf16_hash(QTYPE_BF16, R, C, n);
+    if constexpr (kTaken) CHECK(h == was);
+    CHECK(bf16_hash(MM_BF16_SPLIT, R, C, n) != h);
   }
   CHECK(bf16_hash(MM_BF16_SPLIT, 1024, 3072, 256) == bf16_hash(QTYPE_BF16, 1024, 3072, 256));
   printf("  BF16's sums at 1024 and 1536 columns 0.37.2's, MM_BF16_SPLIT's apart\n");

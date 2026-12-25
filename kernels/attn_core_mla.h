@@ -1201,7 +1201,7 @@ inline bool run(const float* qa, const void* cache, uint32_t slots, bool q8, con
                 uint32_t max_keys = HY4_MLA_MAX_KEYS, const MlaF16& f16 = {}) {
   if ((!qa && !f16.q) || !cache || !sinks || !pos || (!o_lat && !f16.o) || !scratch || !heads || !latent || latent > HY4_MLA_MAX_LATENT ||
       !rope_dim || rope_dim > kMaxRope || !n_tok || (window && window > HY4_MLA_MAX_KEYS) || latent % 4 ||
-      rope_dim % 4 || (uintptr_t) cache % 16 || (uintptr_t) qa % 16 || (uintptr_t) o_lat % 16 || (uintptr_t) f16.q % 16 || (uintptr_t) f16.o % 16 ||
+      rope_dim % 4 || (uintptr_t) cache % 16 || (uintptr_t) qa % 16 || (uintptr_t) o_lat % 16 || (uintptr_t) f16.q % 32 || (uintptr_t) f16.o % 16 ||
       (uintptr_t) scratch % 16 || (q8 && (latent % 32 || mla_row_bytes(latent, rope_dim, true) % 16)))
     return false;
   if (sel && (!n_sel || window || !pool || !sel_cap || (uint64_t) sel_cap * pool > HY4_MLA_MAX_KEYS)) return false;
@@ -1212,11 +1212,11 @@ inline bool run(const float* qa, const void* cache, uint32_t slots, bool q8, con
     const uint32_t row = latent + rope_dim;
     for (uint32_t t0 = 0; t0 < n_tok; t0 += launches::kMaxGridY) {
       const uint32_t nt = n_tok - t0 < launches::kMaxGridY ? n_tok - t0 : launches::kMaxGridY;
-      const float* qa0 = qa + (uint64_t) t0 * heads * row;
+      const float* qa0 = qa ? qa + (uint64_t) t0 * heads * row : nullptr;
       const int32_t* sel0 = sel ? sel + (uint64_t) t0 * sel_cap : nullptr;
       const int32_t* nsel0 = n_sel ? n_sel + t0 : nullptr;
       const int32_t* pos0 = pos + t0;
-      float* ol0 = o_lat + (uint64_t) t0 * heads * latent;
+      float* ol0 = o_lat ? o_lat + (uint64_t) t0 * heads * latent : nullptr;
       MlaF16 f0 = f16;
       if (f0.q) f0.q += (uint64_t) t0 * heads * row;
       f0.row0 += t0;
@@ -1293,7 +1293,9 @@ inline bool run(const float* qa, const void* cache, uint32_t slots, bool q8, con
 inline bool run_many(const AttnCoreDesc& d, const AttnStep* steps, uint32_t n_steps, float* scratch, hipStream_t s) {
   if (!scratch || (uintptr_t) scratch % 16) return false;
   for (uint32_t i = 0; i < n_steps; i++)
-    if ((uintptr_t) steps[i].keys.k % 16 || (uintptr_t) steps[i].q % 16 || (uintptr_t) steps[i].out % 16) return false;
+    if (!steps[i].q || !steps[i].out || steps[i].q16 || steps[i].out16 || (uintptr_t) steps[i].keys.k % 16 ||
+        (uintptr_t) steps[i].q % 16 || (uintptr_t) steps[i].out % 16)
+      return false;
   const uint32_t row = d.dk, lat = d.dv, rope_dim = d.dk - d.dv;
   const uint32_t page_shift = d.page_size ? (uint32_t) __builtin_ctz(d.page_size) : 0u;
   const bool q8 = d.k_rows == ATTN_ROWS_MLA_Q8;

@@ -63,14 +63,16 @@ constexpr Wide kWideBf_20 = {3, 20};
 #if !defined(__CUDACC__)
 constexpr Wide kWideOpt_28 = {3, 28}, kWideOpt_32 = {3, 32};
 constexpr Wide kWideBf_16 = {4, 16}, kWideBf_28 = {2, 28}, kWideBf_32 = {2, 32};
+constexpr Wide kWideBfPrompt = {4, 32};
+constexpr uint32_t kBfPromptTokens = 64;
 #endif
 // F32's own; and at most kNarrow.r rows (the mixers' inject, the shared expert's gate) mv.h's narrow tile, a wave all
 // the rows of its own tokens. a tile's sums are its rows' and tokens' own: any of them the same bits
 constexpr Wide kWideF32 = {3, 12}, kNarrow = {4, 1};
 // a prompt's tokens (RDNA3): more rows a wave, so x (read whole for each block's rows) read fewer times - BF16 (Engram's
 // projection, 15360 x 1536) +22%, F32 (the routers, 512 x 3072, 256 x 4096) +14-20%; below the counts no gain
-constexpr Wide kWideBfPrompt = {4, 32}, kWideF32Prompt = {4, 16};
-constexpr uint32_t kBfPromptTokens = 64, kF32PromptTokens = 256;
+constexpr Wide kWideF32Prompt = {4, 16};
+constexpr uint32_t kF32PromptTokens = 256;
 constexpr bool use_wide16(uint32_t n_tok) { return (n_tok + 15) / 16 < (n_tok + 11) / 12; }
 constexpr int pick_wide_opt(uint32_t n_tok) {
   if (n_tok <= 12) return 12;

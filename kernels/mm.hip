@@ -496,9 +496,9 @@ template <quant::Type T> struct GemmPlan { static constexpr int Rm = kGemmRm, Rn
 #if defined(__CUDACC__)
 // BF16/BF16R on sm_120: <2,1,2,4> (BM=64, BN=64) drops regs 168->124 (2 CTAs/SM, STACK:0) and pairs with PipeB=true
 // (+26% to +47% across 1024..13824-col dense Hy4.1/Ink2/M5 shapes, 0-ULP identical).
-template <> struct GemmPlan<quant::kBF16> { static constexpr int Rm = 2, Rn = 1, Wr = 2, Wc = 4; };
-template <> struct GemmPlan<quant::kBF16R> { static constexpr int Rm = 2, Rn = 1, Wr = 2, Wc = 4; };
-template <> struct GemmPlan<quant::kQ4_0> { static constexpr int Rm = 2, Rn = 1, Wr = 2, Wc = 4; };
+template <> struct GemmPlan<quant::kBF16> { static constexpr int Rm = 2, Rn = 1, Wr = 2, Wc = 4; static constexpr bool Pipe = true; };
+template <> struct GemmPlan<quant::kBF16R> { static constexpr int Rm = 2, Rn = 1, Wr = 2, Wc = 4; static constexpr bool Pipe = true; };
+template <> struct GemmPlan<quant::kQ4_0> { static constexpr int Rm = 2, Rn = 1, Wr = 2, Wc = 4; static constexpr bool Pipe = false; };
 #endif
 #if !defined(__CUDACC__)
 // RDNA3: a wave a block's whole 64 rows x 32 tokens (each x fragment read for 4 row tiles, not 2), the next fragments'
@@ -637,13 +637,6 @@ bool launch_gemm(const Mats& m, uint32_t cols, const void* x16, uint32_t n, hipS
   const uint32_t gx = (rows + BM - 1) / BM, gy = m.w[1] ? 2u : 1u, gz = (n + BN - 1) / BN;
   // a grid of at most kLowGridBlocks (e.g. hc_down 256x8192) leaves CUs idle whatever its registers: its x16 loads
   // double-buffered (PipeB) to hide their latency; wider grids keep the single-buffered loop and its occupancy
-  if constexpr (osmos_cuda && (T == quant::kBF16 || T == quant::kBF16R)) {
-    mm::gemm_kernel<T, S, P::Rm, P::Rn, P::Wr, P::Wc, true>
-        <<<dim3(gx, gy, gz), 256, 0, s>>>(
-            (const uint8_t*) m.w[0], (const uint8_t*) m.w[1], m.rows[0], m.rows[1], cols, (const _Float16*) x16, n,
-            m.y[0], m.y[1], m.ys[0], m.ys[1]);
-    return hipGetLastError() == hipSuccess;
-  }
   if constexpr (!osmos_cuda && T != quant::kBF16 && T != quant::kBF16R) {
     if (gx * gy * gz <= kLowGridBlocks) {
       mm::gemm_kernel<T, S, P::Rm, P::Rn, P::Wr, P::Wc, true>
@@ -653,7 +646,7 @@ bool launch_gemm(const Mats& m, uint32_t cols, const void* x16, uint32_t n, hipS
       return hipGetLastError() == hipSuccess;
     }
   }
-  mm::gemm_kernel<T, S, P::Rm, P::Rn, P::Wr, P::Wc, !osmos_cuda && P::Pipe>
+  mm::gemm_kernel<T, S, P::Rm, P::Rn, P::Wr, P::Wc, P::Pipe>
       <<<dim3(gx, gy, gz), 256, 0, s>>>(
           (const uint8_t*) m.w[0], (const uint8_t*) m.w[1], m.rows[0], m.rows[1], cols, (const _Float16*) x16, n,
           m.y[0], m.y[1], m.ys[0], m.ys[1]);
@@ -1236,26 +1229,29 @@ template <class Put>
 static bool group_put(uint32_t type, const void* const* w, const int32_t* cnt, uint32_t n_mat, uint32_t max_cnt,
                       uint32_t rows, uint32_t cols, const void* x16, const uint32_t* xoff, uint32_t xts,
                       const uint32_t* yoff, const Put& put, void* stream) {
-  constexpr quant::Type T = quant::kQ8_0;
-  if (!mm_group_put_ok(type, rows, cols, max_cnt) || !w || !cnt || !x16 || !yoff || !n_mat || n_mat > MM_MAX_GROUP ||
-      xts < cols || xts % mm::kTile)
-    return false;
-  auto run = [&](auto tag) {
-    using S = typename decltype(tag)::S;
-    if (cols % S::kSlab) return false;
-    constexpr uint32_t BN = mm::kTile * kGroupGemmRn * kGroupGemmWc;
-    mm::group_gemm_put_kernel<T, S, kGroupGemmRm, kGroupGemmRn, kGroupGemmWr, kGroupGemmWc, Put>
-        <<<dim3(rows / kPutRows, n_mat, (max_cnt + BN - 1) / BN), 256, 0, (hipStream_t) stream>>>(
-            (const uint8_t* const*) w, cnt, rows, cols, (const _Float16*) x16, xoff, xts, yoff, put);
-    return hipGetLastError() == hipSuccess;
-  };
-  return odd<T>(cols) ? run(Odd<T>{}) : run(Tuned<T>{});
+  if constexpr (osmos_cuda) return false;
+  else {
+    constexpr quant::Type T = quant::kQ8_0;
+    if (!mm_group_put_ok(type, rows, cols, max_cnt) || !w || !cnt || !x16 || !yoff || !n_mat || n_mat > MM_MAX_GROUP ||
+        xts < cols || xts % mm::kTile)
+      return false;
+    auto run = [&](auto tag) {
+      using S = typename decltype(tag)::S;
+      if (cols % S::kSlab) return false;
+      constexpr uint32_t BN = mm::kTile * kGroupGemmRn * kGroupGemmWc;
+      mm::group_gemm_put_kernel<T, S, kGroupGemmRm, kGroupGemmRn, kGroupGemmWr, kGroupGemmWc, Put>
+          <<<dim3(rows / kPutRows, n_mat, (max_cnt + BN - 1) / BN), 256, 0, (hipStream_t) stream>>>(
+              (const uint8_t* const*) w, cnt, rows, cols, (const _Float16*) x16, xoff, xts, yoff, put);
+      return hipGetLastError() == hipSuccess;
+    };
+    return odd<T>(cols) ? run(Odd<T>{}) : run(Tuned<T>{});
+  }
 }
 
 extern "C" bool mm_group_rows_f16(uint32_t type, const void* const* w, const int32_t* cnt, uint32_t n_mat,
                                   uint32_t max_cnt, uint32_t rows, uint32_t cols, const void* x, const uint32_t* xoff,
                                   uint32_t xs, void* y, const uint32_t* yoff, uint32_t ys, void* stream) {
-  return (uintptr_t) x % 32 == 0 && y && y != x && (uintptr_t) y % 16 == 0 && ys % 8 == 0 &&
+  return (uintptr_t) x % 32 == 0 && y && y != x && (uintptr_t) y % 16 == 0 && ys >= rows && ys % 8 == 0 &&
          group_put(type, w, cnt, n_mat, max_cnt, rows, cols, x, xoff, xs, yoff, mm::GroupPutF16{(_Float16*) y, ys},
                    stream);
 }
@@ -1264,11 +1260,14 @@ extern "C" bool mm_group_rows_f16(uint32_t type, const void* const* w, const int
 constexpr uint32_t kHeadsRun = 2 * mm::kTile;
 template <quant::Type T, bool Split = false, typename Fn>
 static bool heads_shape(uint32_t rows, uint32_t cols, uint32_t n, Fn&& fn) {
-  if (osmos_cuda || !gemm_runs<T>(rows, cols, n)) return false;
-  return with_shape<T, Split>(cols, [&](auto tag, auto allow_gemm) {
-    if constexpr (decltype(allow_gemm)::value) return fn(tag);
-    else return false;
-  });
+  if constexpr (osmos_cuda) return false;
+  else {
+    if (!gemm_runs<T>(rows, cols, n)) return false;
+    return with_shape<T, Split>(cols, [&](auto tag, auto allow_gemm) {
+      if constexpr (decltype(allow_gemm)::value) return fn(tag);
+      else return false;
+    });
+  }
 }
 template <typename Fn>
 static bool heads_type(uint32_t type, uint32_t rows, uint32_t cols, uint32_t n, Fn&& fn) {
@@ -1310,7 +1309,7 @@ extern "C" bool mm_group_rows_gate_x16(uint32_t type, const void* const* w, cons
                                        uint32_t xs, const float* gate, const uint32_t* yoff, uint32_t ys, void* x16_out,
                                        int32_t* overflow, void* stream) {
   return (uintptr_t) x % 32 == 0 && gate && (uintptr_t) gate % 16 == 0 && x16_out && (uintptr_t) x16_out % 16 == 0 &&
-         x16_out != x && overflow && ys && ys % mm::kTile == 0 &&
+         x16_out != x && overflow && ys >= rows && ys % mm::kTile == 0 &&
          group_put(type, w, cnt, n_mat, max_cnt, rows, cols, x, xoff, xs, yoff,
                    mm::GroupPutGate{gate, (_Float16*) x16_out, overflow, ys}, stream);
 }

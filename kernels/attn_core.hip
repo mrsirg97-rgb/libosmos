@@ -533,7 +533,9 @@ bool step_valid(const AttnCore& c, const AttnStep& s) {
   if (mla)
     return s.pos && s.sink && k.k == k.v && !k.lists && (k.sel != nullptr) == (d.ratio != 0) &&
            (!k.sel || (k.npick && k.stride && (uint64_t) k.stride * d.ratio <= d.max_keys)) && !s.x16 && s.n_tok &&
-           s.n_tok <= d.max_tokens && (k.block_table != nullptr) == (d.page_size != 0);
+           s.n_tok <= d.max_tokens && (k.block_table != nullptr) == (d.page_size != 0) &&
+           (!(s.q16 || s.out16) || (s.read && attn_core_f16(&c))) &&
+           (!s.out16 || (s.overflow && (uint64_t) s.x16_row0 + s.n_tok <= s.out16_rows));
   if (d.block == ATTN_BLOCK_HEADS && is_latent(d)) {
     const bool need_bt = d.page_size != 0 && k.rows != nullptr && !k.rows_wide;
     return s.pos && s.sink && k.k == k.v && !k.lists && s.n_tok && s.n_tok <= d.max_tokens && k.floor >= 0 && !s.x16 &&
