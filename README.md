@@ -266,7 +266,7 @@ Measured on one **Ryzen AI MAX+ 395 / Radeon 8060S** (`gfx1151`, 128 GB LPDDR5X,
 | `ud-q2_k_xl-1214` | **26.9** / 13.6 tok/s *(32.1 Q5)* | 164\* / 454 / 425 @ 256K | — | — |
 | `nemochonk-flash --q5k-dense` | **11.7** / 10.0 tok/s | — | — | — |
 
-*\*4K includes cold SSD expert/Engram warmup (`hy4.1-flash` warm 4K is 790–807 tok/s).*
+*\*4K includes cold SSD expert/Engram warmup (`hy4.1-flash` warm 4K is 858 tok/s and 128K is 786 tok/s in v0.38.1).*
 *†`hy4.1-flash` (`P=8`, `effort=high`, `max_tokens=4096`): 138/140 (98.6%) HumanEval and 96/97 (99.0%) GSM8K on finished answers (24 and 3 items hit the 4,096-token thinking cap).*
 
 </details>

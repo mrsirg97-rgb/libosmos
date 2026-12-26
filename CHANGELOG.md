@@ -1,5 +1,52 @@
 # Changelog
 
+## [0.38.1]: Hy4.1-Flash Prefill Engine (`858 tok/s` 4K, `786 tok/s` 128K), `mark_save_back`, DFly2.1 Fusion & API/Parser Fixes
+
+Pushes **AMD Strix Halo (`gfx1151`)** lossless `Hy4.1-flash-INT4` prefill past `850 tok/s` — **`578.7 tok/s`** at 512 (`+21.1%` vs `v0.38.0`), **`858.2 tok/s`** at warm 4K (`+7.6%`), **`821.5 tok/s`** at 16K (`+8.2%`), and **`786.0 tok/s`** at 128K (`+9.4%`, `-15.6 s` per prompt) — adds rollback-ring prompt mark saving (`hy4_seq_mark_save_back`, eliminating the extra 1-token full-model tail prefill on every prompt in `osmos-serve`), fuses DFly2.1's low-rank logit correction and argmax (`-22.3%` on `corrections + head + pick`), fixes OpenAI `reasoning_effort` aliasing and trailing-whitespace tool-call parsing on Hy4, and drops total HIP spilling kernels from `118` → **`98`** (`0` new spills) while preserving **0-ULP bit-exact parity** against `v0.38.0` across all 6 tested model packs (`hy4.1-flash`, `nemochonk-nano`, `qwen4-35b-a3b-fp8`, `muse-glimmer-1.5`, `minicpm5`, `osmos1.7b`).
+
+### Hy4 API & Chat Parser (`tools/api/request_family.c`, `src/text/chat_hy4_parse.c`, `tests/{test_chat_hy4.c,test_api_safety.c}`)
+
+- **Standard OpenAI `reasoning_effort` aliasing on Hy4 (`tools/api/request_family.c`):**
+  - Maps standard OpenAI effort values `"low"` and `"medium"` cleanly onto Hy4's native thinking-on mode (`"high"`) and `"minimal"` onto `"none"` (matching `m5`/`q4x` client ergonomics without breaking native `"none"`/`"high"`).
+- **Trailing whitespace after `<tool_call>` blocks (`src/text/chat_hy4_parse.c`):**
+  - Allows trailing whitespace after closing `</tool_call>` tags instead of dropping parsed tool calls into raw content text; covered by unit tests in `tests/test_chat_hy4.c` and `tests/test_api_safety.c`.
+
+### Hy4 Rollback-Ring Prompt Mark Saving (`include/osmos/{run/engine.h,hy4/forward.h}`, `src/run/`, `src/hy4/hip_hy4_state.c`, `tools/serve/conv.c`)
+
+- **`hy4_seq_mark_save_back` & position-dependent `oseq_mark_bytes_back` (`src/hy4/hip_hy4_state.c`, `src/run/{engine_impl.h,hip_engine_seq.c,hip_engine_hy4.c}`, `tools/serve/conv.c`):**
+  - Implemented `hy4_seq_mark_bytes_back` and `hy4_seq_mark_save_back` (handling Hy4's position-dependent trailing unpooled sparse key count `pos % ix_pool` across both 1-GPU and multi-GPU stages) and enabled `osmos_can_mark_back` on `osmos_hy4`.
+  - Eliminates `osmos-serve`'s `(n - 1) + 1` prompt split (which previously ran a full 42-layer 1-token prefill step at the end of every single-stream and batched prompt), cutting `~100–180 ms` off every prompt TTFT (`short_512` `530.8 → 578.7 tok/s`) with byte-identical mark saves and 0-ULP post-load logits (verified in `tests/gpu/test_hy4_forward_gpu.hip`, `turn_test.py`, `slot_test.py`, and `parallel_test.py`).
+
+### Strix Halo (`gfx1151`) Hy4.1-Flash Prefill Kernel Pass (`kernels/`, `include/osmos/gpu/hy4_ops.h`, `src/hy4/`)
+
+- **Zero-spill `Q4_128` MoE & `Q8_0` absorb grouped GEMMs (`kernels/{quant_f16.h,mm_group.h,mm.hip}`):**
+  - Added `q4_128_dequant4_d256` (`exp_d ∈ [105, 130]`, 100% hit rate across all 41 MoE layers) for packed f16 `Q4_128` dequantization.
+  - Added single-buffered `RawRun` software pipelining (`kRawPipe1`) overlapping both `wg` and `wu` prefetch behind WMMAs plus split `a_mat[RM]` loads in `group_gemm_swiglu_kernel` (`<2,2,2,4>` `238` VGPRs, `<2,1,2,4>` `149` VGPRs, `<1,1,4,2>` `114` VGPRs — `0` spills; `-74 ms` at 4K), restored `<2,1,2,4>` (`BM=64, BN=64`) for HIP `Q4_128 r=2`, and added `kPipeU` `wu` prefetch + coalesced `uint4` epilogue bursts to `group_swiglu_kernel<CT==1>` (`206` VGPRs, `0` spills).
+  - Reduced VGPRs by 32–55 across every `ONE_BUF` `group_gemm_body` kernel via split `RM == 4` A-loads and 1-run-at-a-time decode/put (`<4,2,2,4,true>` `256+SPILL=48 → 219` VGPRs `SPILL=0`, `<4,1,2,4,true>` `186 → 131`, `<2,1,4,2,true>` `132 → 100`, `<1,1,8,1,true>` `175 → 143`), enabling `Q4_128` `ONE_BUF` shapes across `r=0..3` (`-23 ms` at 4K) and `group_gemm_put_kernel<Q8_0, 2, 2, 4, 2, true>` (`BM=128, BN=64`, `165` VGPRs `SPILL=0`, `-12 ms` at 4K on `q`/`v` absorb).
+- **Hybrid `G=2` / `G=4` MLA prefill (`kernels/attn_core_mla.h`):**
+  - On HIP `G == 2` (all 12 sparse 32-head layers): eliminated `vt` LDS (`kNoVt = true`), added wave-coalesced 800 B `Q8_0` row loader (`mla_load_q8_wave`) + zero-bank-conflict DPP V-fragment load directly from `ks` (`mla_load_v_from_ks`), and enabled `kStreamQ16` + `kPrefetchQ8` (`30.6 KB` LDS, `0` spills).
+  - On HIP `G == 4` (all 30 sliding 64-head layers): unioned `ps` into dead `ks` (`kPsInKs = true`, removing 1 barrier per 16 keys) + `kStreamQ16` (`183` VGPRs, `0` spills).
+- **Dense `FP8_128` / `BF16` GEMM, long-context indexer & MoE plumbing (`kernels/{quant_f16.h,mm.h,mm.hip,hy4.hip,q4x_moe.hip,ops.hip}`, `src/hy4/`):**
+  - Added packed `v_pk_mul_f16` fast path `fp8_128_words_pk_h` (`#if !defined(__CUDACC__)`) and fixed `fp8_128_chunk_slow_raw` register spilling (`SPILL=16 → 0` on all `FP8_128` GEMMs), coalesced `FP8_128` `gemm_kernel` LDS epilogue, 2D MALL tile swizzle on `gemm_heads_kernel` / `gemm_swiglu_kernel`, and double-buffered `gemm_swiglu_kernel<1,2,2,4>` (`161` VGPRs, `0` spills) for HIP `BF16` dense FFN.
+  - Rewrote HIP `ix_score_mm2_kernel` to 8-wave (`256` threads, `64`-group `17.4 KB` LDS, `145` VGPRs `0` spills) keeping `q` fragments in registers across consecutive tiles (up to 16× fewer `q` reloads at `16K–1M`).
+  - Added fused BF16 `hy4_engram_rows_bf16`, `POSIX_FADV_RANDOM` hint on resident `engram_table`, 4-stripe SWAR `uint64_t` scan in `q4x_moe` `place_kernel`, specialized `gather_sum4_x16_kernel<8>` (`44` VGPRs, `0` spills), persistent `attn_x16_in_xn` + paired `ix_k`/`ix_proj`, fused `wsel` scatter into `q4x_expert_tiles`, and a 4-slot `heads_meta` cache.
+
+### DFly2.1 & Batched Decode (`kernels/{q4x_dflash.hip,mm.hip}`, `include/osmos/gpu/q4x_ops.h`, `src/hy4/{hip_hy4_draft.c,hip_hy4_draft_make.c}`)
+
+- **Fused DFly2.1 `lc_out` + `add_argmax` (`q4x_df_markov_pick_finite`):**
+  - Added `FiniteOnly = true` template specialization on `markov_merge_kernel` (`q4x_df_markov_pick_finite`, leaving `q4x_df_markov_pick` untouched) and wired it into DFly2.1's 7-step low-rank logit correction loop (`hip_hy4_draft.c`), eliminating 7 `lc_delta` DRAM write/read roundtrips and 7 kernel launches per draft pass (`corrections + head + pick` `7.12 → 5.53 ms/draft`, `-22.3%`, verified in `tests/gpu/test_q4x_dflash_ops_gpu.hip`).
+- **Tall `Q4_0` `gemm_kernel` on HIP (`kernels/mm.hip`):**
+  - Enabled the `rows >= 8192, n = 17..64` `gemm_kernel<1,1,4,2,true>` (`75` VGPRs, `0` spills) / `launch_gemm` path on HIP for multi-stream DFly2.1 `lm_head` (`S=4` `n=28`, `S=8` `n=56`).
+
+### Benchmarks & Verification (AMD Strix Halo — 128 GB, `gfx1151`, ROCm 7.2)
+
+- **`Hy4.1-flash-INT4` + DFly2.1 (`osmos-serve`, 100% resident, `0-ULP=MATCH` vs `v0.38.0` locked hashes):**
+  - Prefill: `short_512` `477.7 →` **`578.7 tok/s`** (`+21.1%`), `warm_4k` `797.8 / 796.8 →` **`858.2 / 857.4 tok/s`** (`+7.6%`), `warm_16k` `758.9 →` **`821.5 tok/s`** (`+8.2%`), `128K` `718.7 →` **`786.0 tok/s`** (`+9.4%`, `-15.6 s`).
+  - Drafted multi-stream `decode_bench.py` (`2K/128`, `S=1/2/4/8`, `plain == drafted` 0-ULP): `39.2 / 51.1 / 62.6 / 63.8c →` **`39.3 / 51.6 / 63.2 / 63.9c tok/s`**.
+- **Cross-pack 0-ULP parity vs `v0.38.0` (`tools/bench/release_bits.py` + `osmos-serve`):**
+  - `hy4.1-flash`, `nemochonk-nano`, `qwen4-35b-a3b-fp8`, `minicpm5`, `osmos1.7b`: **10/10 `prompt same, decode same`** byte-identical log-prob SHA-256 vs `v0.38.0`; `muse-glimmer-1.5` (`512+32`): `654.7 → 662.2 tok/s` (`+1.1%`, `0-ULP=MATCH`).
+- **Verification:** `TOTAL_SPILLING_KERNELS=98` (down from `118` in `v0.38.0`, `0` spills across all modified kernels), `make tests` (100% pass), `test_api.py` (279/279 runnable pass), 10/10 runnable GPU parity suites (`test_hy4_f16_gpu`, `test_hy4_hc_gpu`, `test_hy4_indexer_gpu`, `test_hy4_mla_gpu`, `test_hy4_moe_gpu`, `test_hy4_safety_gpu`, `test_mm_gpu`, `test_mv_gpu`, `test_q4x_dflash_ops_gpu`, `test_attn_core_mla_gpu`), and live serve correctness suites (`turn_test.py`, `slot_test.py`, `parallel_test.py`) all pass.
+
 ## [0.38.0]: Day-1 Tencent Hy4.1-Flash (Lossless INT4) & DFly2.1 Drafter, Hy4 `--picks`, Multi-GPU Pipeline Split & CUDA/HIP Prefill + Decode Engine
 
 Adds day-1 support for **Tencent `Hy4.1-flash`** (`180B-A12B` latent MoE + compressed sparse MLA + Engram, lossless **`Hy4.1-flash-INT4`** `Q4_128` routed experts + `FP8_128` attention + `BF16` dense/shared/head/Engram + official `tencent/Hy4.1-flash` **DFly2.1** parallel drafter), adds the lossless **`Q4_128`** quantization type (`id 61`) and streaming converter (`tools/convert/hy4_int4_gguf.py`), brings **`--picks`** hot-expert ranking and **`--devices`** multi-GPU pipeline layer splitting to the `hy4` family, delivers **4,173 tok/s** `8K` piped prefill (`+19.7%` over `bbc9ffe7`), **74.8 tok/s** held-out C99 drafted decode (**`13.4 ms/tok`**), and **264.0 agg tok/s** `S=8` plain decode (`+10.9%`) on 2× RTX 5090 (plus **2,774 tok/s** `4K` prefill, **38.0 tok/s** drafted decode on 1× RTX 5090), and ships a dedicated AMD Strix Halo (`gfx1151`) single- and multi-stream verify + prompt kernel pass reaching **`790 tok/s`** 4K prefill (`+14.6%`), **`21–31 tok/s`** chat / **`38.9 tok/s`** document-continuation `S=1` DFly2.1 decode, and **`67.7 tok/s`** `S=8` drafted steady decode (`+9.2%` S=4, `+11.2%` S=8) — all while maintaining strict **0-ULP determinism** (`1 GPU == 2 GPU`, `plain == DFly2.1`, `S=1 == S=2 == S=4 == S=8`, `S=2048 == S=4096 == S=8192`), **0 new register spills (`STACK:0` CUDA, `121 → 118` HIP)**, and **0 leaked GPU bytes**.
