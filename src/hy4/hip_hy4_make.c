@@ -199,7 +199,7 @@ static bool head_tables(Hy4Forward *f, char *err)
   const uint64_t tb = (uint64_t)L * M * sizeof *vb;
   const bool ok = hy4_alloc(&f->bufs, &f->kb_tab, tb) && hy4_alloc(&f->bufs, &f->vb_tab, tb) &&
                   hy4_alloc(&f->bufs, &f->kb_yo, M * 4) && hy4_alloc(&f->bufs, &f->vb_yo, M * 4) &&
-                  hy4_alloc(&f->bufs, &f->head_xo, M * 4) && hy4_alloc(&f->bufs, &f->hcnt, M * 4) &&
+                  hy4_alloc(&f->bufs, &f->head_xo, 4 * M * 4) && hy4_alloc(&f->bufs, &f->hcnt, 4 * M * 4) &&
                   hipMemcpy(f->kb_tab, kb, tb, hipMemcpyHostToDevice) == hipSuccess &&
                   hipMemcpy(f->vb_tab, vb, tb, hipMemcpyHostToDevice) == hipSuccess &&
                   hipMemcpy(f->kb_yo, kyo, M * 4, hipMemcpyHostToDevice) == hipSuccess &&

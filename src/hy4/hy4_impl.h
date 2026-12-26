@@ -218,7 +218,7 @@ struct Hy4Forward
   uint64_t kv_bytes;
   void *cache_pool[HY4_MAX_LAYERS];
   float *groups_pool[HY4_MAX_LAYERS];
-  uint32_t hm_heads, hm_c, hm_stride; /* cached hy4_head_meta params for f->hcnt / f->head_xo */
+  uint32_t hm_heads[4], hm_c[4], hm_stride[4], hm_next; /* 4-slot hy4_head_meta cache (sw/sp x kb/vb) */
   GpuBufs bufs;
   OsmosAdapterGpu ad;
 };

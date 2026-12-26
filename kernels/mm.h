@@ -799,7 +799,7 @@ __global__ __launch_bounds__(256) void gemm_kernel(const uint8_t* __restrict__ w
   f8 run[RM][RN];
   gemm_body<T, S, RM, RN, WR, WC, true, PipeB>(w, row0, rows, cols, xb, live, wr, lds2, run);
   const uint32_t slabs = cols / SL;
-  if constexpr (!PipeB || osmos_cuda || T == quant::kBF16 || T == quant::kBF16R) {
+  if constexpr (!PipeB || osmos_cuda || T == quant::kBF16 || T == quant::kBF16R || T == quant::kFP8_128) {
     constexpr int kEpiStride = kTile + 1;
     static_assert(8 * kTile * kEpiStride * sizeof(float) <= sizeof(lds2), "lds2 fits per-wave 16x17 float tile");
     __syncthreads();
@@ -855,7 +855,19 @@ __global__ __launch_bounds__(256) void gemm_heads_kernel(const uint8_t* __restri
   static_assert(WR * WC * kWave == 256 && RM % 2 == 0, "8 waves, row tiles in twos");
   constexpr int SL = S::kSlab, W = S::kWaves, BM = kTile * RM * WR, BN = kTile * RN * WC, RL = SL + kPad;
   __shared__ __attribute__((aligned(32))) _Float16 lds2[2][gemm_stage_slabs<T, S>() * BM * RL];
-  const uint32_t row0 = blockIdx.x * BM, c0 = blockIdx.z * BN;
+  uint32_t bx = blockIdx.x, bz = blockIdx.z;
+  if (gridDim.z > 1u && gridDim.x > 8u) {
+    constexpr uint32_t kGM = 8u;
+    const uint32_t lin = bz * gridDim.x + bx;
+    const uint32_t group_sz = kGM * gridDim.z;
+    const uint32_t grp = lin / group_sz;
+    const uint32_t r0 = grp * kGM;
+    const uint32_t gm = gridDim.x - r0 < kGM ? gridDim.x - r0 : kGM;
+    const uint32_t rem = lin - grp * group_sz;
+    bx = r0 + rem % gm;
+    bz = rem / gm;
+  }
+  const uint32_t row0 = bx * BM, c0 = bz * BN;
   if (row0 >= rows) return;  // the whole block
   const int wave = threadIdx.x / kWave, wr = wave / WC, wc = wave % WC;
   const _Float16* xb[RN];
@@ -1020,22 +1032,21 @@ __global__ __launch_bounds__(256) void gemm_swiglu_kernel(const uint8_t* __restr
                     : CPR % 2 == 0 && (BM * CPR * SP / 2) % 256 == 0 ? 2 : 1;
   constexpr int RUNS = (BM * CPR * SP / NR) / 256;
   constexpr int R_SLAB = BM * CPR / NR;
+  constexpr bool kDbl = !osmos_cuda && (2 * 2 * SP * BM * RL * (int) sizeof(_Float16)) <= 32768 && (RM * RN <= 2);
   static_assert((SL == 128 || SL == 64 || SL == 32) && (BM * CPR * SP) % (256 * NR) == 0, "swizzled/padded slabs");
-  __shared__ __attribute__((aligned(32))) _Float16 lds2[2][SP * BM * RL];
-  // 2D L2 tile swizzle on CUDA: sweep token-blocks across groups of 8 row-blocks so wg/wu stay hot in L2 (0-ULP).
+  __shared__ __attribute__((aligned(32))) _Float16 lds2[kDbl ? 2 : 1][2][SP * BM * RL];
+  // 2D L2/MALL tile swizzle: sweep token-blocks across groups of 8 row-blocks so wg/wu stay hot in cache (0-ULP).
   uint32_t bx = blockIdx.x, by = blockIdx.y;
-  if constexpr (osmos_cuda) {
-    if (gridDim.y > 1u && gridDim.x > 8u) {
-      constexpr uint32_t kGM = 8u;
-      const uint32_t lin = by * gridDim.x + bx;
-      const uint32_t group_sz = kGM * gridDim.y;
-      const uint32_t grp = lin / group_sz;
-      const uint32_t r0 = grp * kGM;
-      const uint32_t gm = gridDim.x - r0 < kGM ? gridDim.x - r0 : kGM;
-      const uint32_t rem = lin - grp * group_sz;
-      bx = r0 + rem % gm;
-      by = rem / gm;
-    }
+  if (gridDim.y > 1u && gridDim.x > 8u) {
+    constexpr uint32_t kGM = 8u;
+    const uint32_t lin = by * gridDim.x + bx;
+    const uint32_t group_sz = kGM * gridDim.y;
+    const uint32_t grp = lin / group_sz;
+    const uint32_t r0 = grp * kGM;
+    const uint32_t gm = gridDim.x - r0 < kGM ? gridDim.x - r0 : kGM;
+    const uint32_t rem = lin - grp * group_sz;
+    bx = r0 + rem % gm;
+    by = rem / gm;
   }
   const uint32_t row0 = bx * BM, c0 = by * BN;
   if (row0 >= rows || c0 >= n) return;
@@ -1098,30 +1109,52 @@ __global__ __launch_bounds__(256) void gemm_swiglu_kernel(const uint8_t* __restr
   for (int i = 0; i < RM; i++)
 #pragma unroll
     for (int j = 0; j < RN; j++) acc_g[i][j] = f8{}, acc_u[i][j] = f8{};
-  int p = 0;
+  int p = 0, cur = 0;
   uint32_t sl = 0;
+  if constexpr (kDbl) {
+    const int step0 = stage_len(0);
+    h8 vg[RUNS][NR], vu[RUNS][NR];
+    decode_w(wg, 0, step0, vg);
+    decode_w(wu, 0, step0, vu);
+    put_w(lds2[0][0], step0, vg);
+    put_w(lds2[0][1], step0, vu);
+    __syncthreads();
+  }
   for (;;) {
     const int step = stage_len(sl);
-    if constexpr (osmos_cuda) {
+    const uint32_t next_in_p = sl + (uint32_t) step * W;
+    const bool more_p = next_in_p < slabs;
+    const int np = more_p ? p : p + 1;
+    const uint32_t nsl = more_p ? next_in_p : (uint32_t) np;
+    const bool next = np < nparts;
+    const int nstep = next ? stage_len(nsl) : 0;
+    h8 vg_p[kDbl ? RUNS : 1][kDbl ? NR : 1], vu_p[kDbl ? RUNS : 1][kDbl ? NR : 1];
+    if constexpr (kDbl) {
+      if (next) {
+        decode_w(wg, nsl, nstep, vg_p);
+        decode_w(wu, nsl, nstep, vu_p);
+      }
+    } else if constexpr (osmos_cuda || (RM * RN >= 4)) {
       h8 v[RUNS][NR];
       decode_w(wg, sl, step, v);
-      put_w(lds2[0], step, v);
+      put_w(lds2[0][0], step, v);
       decode_w(wu, sl, step, v);
-      put_w(lds2[1], step, v);
+      put_w(lds2[0][1], step, v);
+      __syncthreads();
     } else {
       h8 vg[RUNS][NR], vu[RUNS][NR];
       decode_w(wg, sl, step, vg);
       decode_w(wu, sl, step, vu);
-      put_w(lds2[0], step, vg);
-      put_w(lds2[1], step, vu);
+      put_w(lds2[0][0], step, vg);
+      put_w(lds2[0][1], step, vu);
+      __syncthreads();
     }
-    __syncthreads();
 #pragma unroll
     for (int sp = 0; sp < SP; sp++) {
       if (sp >= step) break;
       const uint32_t k0 = (sl + (uint32_t) sp * W) * SL;
-      const _Float16* lg = lds2[0] + sp * BM * RL;
-      const _Float16* lu = lds2[1] + sp * BM * RL;
+      const _Float16* lg = lds2[kDbl ? cur : 0][0] + sp * BM * RL;
+      const _Float16* lu = lds2[kDbl ? cur : 0][1] + sp * BM * RL;
       const uint64_t g_base = (uint64_t) (k0 / kTile) * kFrag;
       osmos_fb bc[RN];
 #pragma unroll
@@ -1178,10 +1211,6 @@ __global__ __launch_bounds__(256) void gemm_swiglu_kernel(const uint8_t* __restr
           for (int j = 0; j < RN; j++) bc[j] = bn[j];
       }
     }
-    const uint32_t next_in_p = sl + (uint32_t) step * W;
-    const bool more_p = next_in_p < slabs;
-    const int np = more_p ? p : p + 1;
-    const uint32_t nsl = more_p ? next_in_p : (uint32_t) np;
     if (!more_p) {
 #pragma unroll
       for (int i = 0; i < RM; i++)
@@ -1194,8 +1223,15 @@ __global__ __launch_bounds__(256) void gemm_swiglu_kernel(const uint8_t* __restr
           acc_g[i][j] = f8{}, acc_u[i][j] = f8{};
         }
     }
-    if (np >= nparts) break;
-    __syncthreads();
+    if (!next) break;
+    if constexpr (kDbl) {
+      put_w(lds2[cur ^ 1][0], nstep, vg_p);
+      put_w(lds2[cur ^ 1][1], nstep, vu_p);
+      __syncthreads();
+      cur ^= 1;
+    } else {
+      __syncthreads();
+    }
     p = np, sl = nsl;
   }
   const uint32_t n16 = (n + kTile - 1) / kTile * kTile;

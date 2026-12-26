@@ -79,7 +79,8 @@ bool hy4_engram_layer(Hy4Forward *f, int e, uint32_t n)
     const uint8_t *src = f->eg_preloaded + at * root->eg_row_bytes;
     return hipMemcpyAsync(f->eg_raw, src, count * root->eg_row_bytes, hipMemcpyHostToDevice, (hipStream_t)f->st) ==
                hipSuccess &&
-           quant_dequant(t->type, f->eg_raw, count * (uint64_t)g->engram_dim, f->eg_rows, f->st);
+           (t->type == QTYPE_BF16 ||
+            quant_dequant(t->type, f->eg_raw, count * (uint64_t)g->engram_dim, f->eg_rows, f->st));
   }
   const uint64_t at = (uint64_t)e * count;
   const double t0 = root->pf.on ? osmos_now_s() : 0;
@@ -89,7 +90,8 @@ bool hy4_engram_layer(Hy4Forward *f, int e, uint32_t n)
   const double t1 = root->pf.on ? osmos_now_s() : 0;
   ok = ok && hipMemcpyAsync(f->eg_raw, rowstream_rows(&root->eg_rs, at), count * root->eg_row_bytes,
                             hipMemcpyHostToDevice, (hipStream_t)f->st) == hipSuccess &&
-       quant_dequant(t->type, f->eg_raw, count * (uint64_t)g->engram_dim, f->eg_rows, f->st);
+       (t->type == QTYPE_BF16 ||
+        quant_dequant(t->type, f->eg_raw, count * (uint64_t)g->engram_dim, f->eg_rows, f->st));
   if (root->pf.on)
     root->pf.rowread_s += t1 - t0, root->pf.copy_s += osmos_now_s() - t1, root->pf.rows += count,
         root->pf.bytes += count * root->eg_row_bytes;

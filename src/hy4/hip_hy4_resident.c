@@ -1,4 +1,5 @@
 /* Hy4's forward, its weights made resident (hy4_impl.h): dense tensors, routed experts, joints, rope tables, Engram */
+#include <fcntl.h>
 #include <hip/hip_runtime_api.h>
 #include <math.h>
 #include <stdlib.h>
@@ -584,5 +585,9 @@ bool hy4_engram_reader(Hy4Forward *f, const int *fds, char *err)
   f->eg_rs = (RowStream){f->eg_read, fd, f->eg_off, f->eg_stage, f->eg_row_bytes, 0, 0, false};
   if (!ok)
     return gpu_fail_alloc(f->ledger, err, "out of memory (the Engram rows' buffers)");
+#if defined(__linux__)
+  if (f->whole)
+    (void)posix_fadvise(fd, (off_t)t->offset, (off_t)t->bytes, POSIX_FADV_RANDOM);
+#endif
   return true;
 }

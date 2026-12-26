@@ -259,7 +259,7 @@ static bool routed(Hy4Forward *f, int l, uint32_t n, bool read, bool pre_staged,
   {
     Q4xExpertBounds bd;
     q4x_expert_bounds(nk, E, &bd);
-    Q4xExpertTiles et = {.where = f->sidx, .fault = f->fault, .picks = picks_slot};
+    Q4xExpertTiles et = {.where = f->sidx, .wtok = f->wtok, .wsel = f->wsel, .fault = f->fault, .picks = picks_slot};
     for (int j = 0; j < Q4X_GROUP_TENSORS; j++)
       et.tab[j] = f->exp_tab + ((uint64_t)ml * 3 + (uint64_t)j) * E;
     MoeStage st = {NULL, f->moe_dev, 0, f->moe_dev_cap};
@@ -275,7 +275,6 @@ static bool routed(Hy4Forward *f, int l, uint32_t n, bool read, bool pre_staged,
         const uint32_t nb = f->ram_batch_cnt[ml];
         const Hy4RamBatch *bs = f->ram_batches + f->ram_batch_off[ml];
         if (!q4x_expert_tiles(f->idx, nk, K, E, lat, ffe, &et, f->st) ||
-            !hy4_scatter_f32(f->wsel, f->wtok, f->sidx, nk, f->st) ||
             !mm_x16_whole(rin, lat, n, lat, f->x16, f->overflow, f->st) || !hy4_part_done(f, 17, &t))
           return false;
         /* Run compacted Tier-0 VRAM experts first while copy_st DMAs RAM batches into disjoint staging slots */
@@ -368,8 +367,7 @@ static bool routed(Hy4Forward *f, int l, uint32_t n, bool read, bool pre_staged,
         return true;
       }
       const bool vram_exp = f->ram_batch_cnt[ml] == 0u && f->ram_vram_cnt[ml] == E;
-      return q4x_expert_tiles(f->idx, nk, K, E, lat, ffe, &et, f->st) &&
-             hy4_scatter_f32(f->wsel, f->wtok, f->sidx, nk, f->st) && hy4_part_done(f, 17, &t) &&
+      return q4x_expert_tiles(f->idx, nk, K, E, lat, ffe, &et, f->st) && hy4_part_done(f, 17, &t) &&
              mm_x16_whole(rin, lat, n, lat, f->x16, f->overflow, f->st) &&
              (vram_exp
                   ? mm_group_tile_runs_swiglu_vram(L->exp_gate->type, et.ptr[0], et.ptr[1], et.cnt, bd.first, bd.count,
@@ -387,8 +385,7 @@ static bool routed(Hy4Forward *f, int l, uint32_t n, bool read, bool pre_staged,
              hy4_part_done(f, 20, &t);
     }
     const bool pair_gu = L->exp_gate->type == L->exp_up->type;
-    return q4x_expert_tiles(f->idx, nk, K, E, lat, ffe, &et, f->st) &&
-           hy4_scatter_f32(f->wsel, f->wtok, f->sidx, nk, f->st) && hy4_part_done(f, 17, &t) &&
+    return q4x_expert_tiles(f->idx, nk, K, E, lat, ffe, &et, f->st) && hy4_part_done(f, 17, &t) &&
            mm_x16_rows(rin, lat, et.gidx, bd.slots, lat, f->xe16, f->overflow, f->st) &&
            (pair_gu ? mm_group_tile_runs_pair(L->exp_gate->type, et.ptr[0], et.ptr[1], et.cnt, bd.first, bd.count,
                                               Q4X_TILE_RUNS, nk, ffe, lat, f->xe16, et.xg, f->eg_g, f->eg_u, et.yg,

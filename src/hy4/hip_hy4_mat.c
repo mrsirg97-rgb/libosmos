@@ -73,14 +73,24 @@ bool hy4_joint_n(Hy4Forward *f, const GpuJoint *j, uint32_t cols, const float *x
   return gpu_joint_run(j, &act, cols, x, n, dsts, f->st);
 }
 
-/* the per-head groups' counts and x16 offsets for c tokens at stride values a head (the last call's kept) */
-static bool heads_meta(Hy4Forward *f, uint32_t heads, uint32_t c, uint32_t stride)
+/* the per-head groups' counts and x16 offsets for c tokens at stride values a head (4-slot cache: sw/sp x kb/vb) */
+static bool heads_meta(Hy4Forward *f, uint32_t heads, uint32_t c, uint32_t stride, int32_t **hcnt_out,
+                       uint32_t **xo_out)
 {
-  if (f->hm_heads == heads && f->hm_c == c && f->hm_stride == stride)
-    return true;
-  if (!hy4_head_meta(f->hcnt, f->head_xo, heads, (int32_t)c, stride, f->st))
+  for (uint32_t i = 0; i < 4u; i++)
+    if (f->hm_heads[i] == heads && f->hm_c[i] == c && f->hm_stride[i] == stride)
+    {
+      *hcnt_out = f->hcnt + (size_t)i * HY4_MAX_HEADS;
+      *xo_out = f->head_xo + (size_t)i * HY4_MAX_HEADS;
+      return true;
+    }
+  const uint32_t slot = f->hm_next++ & 3u;
+  int32_t *hc = f->hcnt + (size_t)slot * HY4_MAX_HEADS;
+  uint32_t *xo = f->head_xo + (size_t)slot * HY4_MAX_HEADS;
+  if (!hy4_head_meta(hc, xo, heads, (int32_t)c, stride, f->st))
     return false;
-  f->hm_heads = heads, f->hm_c = c, f->hm_stride = stride;
+  f->hm_heads[slot] = heads, f->hm_c[slot] = c, f->hm_stride[slot] = stride;
+  *hcnt_out = hc, *xo_out = xo;
   return true;
 }
 
@@ -89,16 +99,20 @@ static uint32_t head_stride(uint32_t n, uint32_t cols) { return (n + MM_TILE - 1
 bool hy4_heads_q16(Hy4Forward *f, const void *const *tab, uint32_t heads, uint32_t rows, uint32_t cols, const void *x,
                    uint32_t n, void *y, uint32_t ys, const uint32_t *yo)
 {
-  return heads_meta(f, heads, n, n * cols) &&
-         mm_group_rows_f16(QTYPE_Q8_0, tab, f->hcnt, heads, n, rows, cols, x, f->head_xo, cols, y, yo, ys, f->st);
+  int32_t *hc;
+  uint32_t *xo;
+  return heads_meta(f, heads, n, n * cols, &hc, &xo) &&
+         mm_group_rows_f16(QTYPE_Q8_0, tab, hc, heads, n, rows, cols, x, xo, cols, y, yo, ys, f->st);
 }
 
 bool hy4_heads_gate(Hy4Forward *f, const void *const *tab, uint32_t heads, uint32_t rows, uint32_t cols, const void *x,
                     uint32_t n, const float *gate, uint32_t ys, const uint32_t *yo)
 {
-  return heads_meta(f, heads, n, n * cols) &&
-         mm_group_rows_gate_x16(QTYPE_Q8_0, tab, f->hcnt, heads, n, rows, cols, x, f->head_xo, cols, gate, yo,
-                                ys, f->x16, f->overflow, f->st);
+  int32_t *hc;
+  uint32_t *xo;
+  return heads_meta(f, heads, n, n * cols, &hc, &xo) &&
+         mm_group_rows_gate_x16(QTYPE_Q8_0, tab, hc, heads, n, rows, cols, x, xo, cols, gate, yo, ys, f->x16,
+                                f->overflow, f->st);
 }
 
 bool hy4_heads_mm(Hy4Forward *f, const void *const *tab, uint32_t heads, uint32_t rows, uint32_t cols, const float *x,
@@ -108,10 +122,11 @@ bool hy4_heads_mm(Hy4Forward *f, const void *const *tab, uint32_t heads, uint32_
   for (uint32_t a = 0; ok && a < n; a += MM_MAX_TOKENS)
   {
     const uint32_t c = n - a < MM_MAX_TOKENS ? n - a : MM_MAX_TOKENS;
+    int32_t *hc;
+    uint32_t *xo;
     ok = mm_x16_heads(x + (uint64_t)a * xs, xs, c, heads, xh, cols, f->x16, f->overflow, f->st) &&
-         heads_meta(f, heads, c, head_stride(c, cols)) &&
-         mm_group(QTYPE_Q8_0, tab, f->hcnt, heads, c, rows, cols, f->x16, f->head_xo, cols, y + (uint64_t)a * ys, yo,
-                  ys, f->st);
+         heads_meta(f, heads, c, head_stride(c, cols), &hc, &xo) &&
+         mm_group(QTYPE_Q8_0, tab, hc, heads, c, rows, cols, f->x16, xo, cols, y + (uint64_t)a * ys, yo, ys, f->st);
   }
   return ok;
 }

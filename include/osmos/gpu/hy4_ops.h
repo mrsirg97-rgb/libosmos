@@ -96,6 +96,8 @@ bool hy4_moe_stage_remap(const void *const *in0, const void *const *in1, const v
                          void *stream);
 bool hy4_engram_rows(const float *rows, const float *norm_w, uint32_t cols, uint32_t row_dim, uint32_t n_tok,
                      float *emb, void *stream);
+bool hy4_engram_rows_bf16(const void *rows_bf16, const float *norm_w, uint32_t cols, uint32_t row_dim, uint32_t n_tok,
+                          float *emb, void *stream);
 bool hy4_engram_update(float *h, const float *kv, const float *kv_b, const float *gate, const float *hc_scale,
                        const float *pre_gamma, uint32_t hc, uint32_t dim, uint32_t n_tok, void *stream);
 uint64_t hy4_mla_row_bytes(uint32_t latent, uint32_t rope_dim, bool q8); /* a cache row's bytes */

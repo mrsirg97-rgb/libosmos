@@ -453,14 +453,21 @@ __global__ __launch_bounds__(kThreads) void moe_stage_remap_kernel(
   for (uint32_t i = live + threadIdx.x; i < lim; i += kThreads) out_cnt[base + i] = 0;
 }
 
-// a row a block: the fp8 round trip (its amax a fixed tree), then its head's RMSNorm
-__global__ __launch_bounds__(kRowThreads) void engram_rows_kernel(const float* rows, const float* norm_w,
+// a row a block: optional fused BF16 decode, then fp8 round trip (its amax a fixed tree), then its head's RMSNorm
+template <bool IsBf16>
+__global__ __launch_bounds__(kRowThreads) void engram_rows_kernel(const void* rows, const float* norm_w,
                                                                   uint32_t cols, uint32_t row_dim, float* emb) {
   __shared__ float lds[kRowThreads];
   const uint64_t r = blockIdx.x;
   const uint32_t c = r % cols, d = threadIdx.x;
   const bool live = d < row_dim;
-  const float x = live ? rows[r * row_dim + d] : 0.0f;
+  float x = 0.0f;
+  if (live) {
+    if constexpr (IsBf16)
+      x = __uint_as_float((uint32_t) ((const uint16_t*) rows)[r * row_dim + d] << 16);
+    else
+      x = ((const float*) rows)[r * row_dim + d];
+  }
   const float amax = block_max<kRowThreads>(fabsf(x), lds);
   const float s = fmaxf(amax, kAmaxFloor) / kFp8Max;
   const float q = rnd::e4m3(fminf(fmaxf(x / s, -kFp8Max), kFp8Max)) * s;
@@ -1332,38 +1339,33 @@ __global__ __launch_bounds__(128) void ix_score_mm_kernel(const float* q, const 
 }
 
 #if !defined(__CUDACC__)
-// a prompt's scores, a wave a token: its 16 heads the 16 rows of a WMMA tile (its queries f16 in registers once, 8
-// fragments over the 128 dims), over a block's 128 groups in LDS (f16, 8 tiles of 16) - 64 WMMAs a token, not a
-// head's 8 between two syncs; w_h relu(.) over the heads a column sum in the tile (a lane's 8 rows, then its half's
-// partner). f16 in, F32 sums: the read's math (ix_score_mm_kernel's inputs; its heads' order another)
-constexpr uint32_t kM2Tok = 16, kM2Groups = 128, kM2Row = kIxDim + 8;
-__global__ __launch_bounds__(128) void ix_score_mm2_kernel(const float* q, const float* w, const float* groups,
-                                                           uint32_t pool, uint32_t top, const int32_t* pos,
-                                                           uint32_t n_tok, uint32_t max_groups,
-                                                           const int32_t* block_table, uint32_t gpp_shift,
-                                                           float* scores) {
+// a prompt's scores, a wave a token (8 waves = 8 tokens): its 16 heads the 16 rows of a WMMA tile (its queries f16 in
+// registers ONCE across span consecutive 64-group tiles, 8 fragments over 128 dims), over a block's 64 groups in 17.4 KB
+// LDS (f16, 4 tiles of 16) - lifts WGP occupancy ~3x and cuts q DRAM reloads up to 16x; exact same instruction order
+// per (token, group) -> 0-ULP identical.
+constexpr uint32_t kM2Tok = 8, kM2Groups = 64, kM2Row = kIxDim + 8, kM2Threads = 256;
+__global__ __launch_bounds__(kM2Threads) void ix_score_mm2_kernel(const float* q, const float* w, const float* groups,
+                                                                  uint32_t pool, uint32_t top, const int32_t* pos,
+                                                                  uint32_t n_tok, uint32_t max_groups, uint32_t span,
+                                                                  const int32_t* block_table, uint32_t gpp_shift,
+                                                                  float* scores) {
   __shared__ __attribute__((aligned(32))) _Float16 gk[kM2Groups * kM2Row];
-  const uint32_t t0 = blockIdx.y * kM2Tok, g0 = blockIdx.x * kM2Groups;
+  const uint32_t t0 = blockIdx.y * kM2Tok;
   const uint32_t nt = n_tok - t0 < kM2Tok ? n_tok - t0 : kM2Tok, wave = threadIdx.x / 32, lane = threadIdx.x % 32;
   uint32_t most = 0;
   for (uint32_t t = 0; t < nt; t++) {
     const uint32_t own = clamped_own(pos[t0 + t], pool, max_groups);
     if (own >= top && own > most) most = own;
   }
-  if (g0 >= most) return;
-  const uint32_t ng = most - g0 < kM2Groups ? most - g0 : kM2Groups;
-  for (uint32_t i = threadIdx.x; i < kM2Groups * kIxDim / 4; i += 128) {
-    const uint32_t r = i / (kIxDim / 4), c = 4 * (i % (kIxDim / 4));
-    const float4 v = r < ng ? *(const float4*) (groups + phys_row(g0 + r, block_table, gpp_shift) * kIxDim + c)
-                            : make_float4(0, 0, 0, 0);
-    _Float16* o = gk + r * kM2Row + c;
-    o[0] = (_Float16) v.x, o[1] = (_Float16) v.y, o[2] = (_Float16) v.z, o[3] = (_Float16) v.w;
-  }
-  __syncthreads();
-  for (uint32_t tt = wave; tt < nt; tt += 4) {
-    const uint32_t t = t0 + tt, own = clamped_own(pos[t], pool, max_groups);
-    if (own < top || g0 >= own) continue;  // (wave-uniform)
-    osmos_fa a[kIxDim / 16];
+  const uint32_t g_start = blockIdx.x * span * kM2Groups;
+  if (g_start >= most) return;
+  const uint32_t g_end = g_start + span * kM2Groups < most ? g_start + span * kM2Groups : most;
+  const uint32_t t = t0 + wave;
+  const uint32_t own = wave < nt ? clamped_own(pos[t], pool, max_groups) : 0u;
+  const bool active = wave < nt && own >= top && g_start < own;
+  osmos_fa a[kIxDim / 16];
+  float wr[8];
+  if (active) {
     const float* qr = q + ((uint64_t) t * 16 + lane % 16) * kIxDim;
 #pragma unroll
     for (uint32_t kc = 0; kc < kIxDim / 16; kc++) {
@@ -1375,22 +1377,36 @@ __global__ __launch_bounds__(128) void ix_score_mm2_kernel(const float* q, const
       }
       a[kc] = v;
     }
-    float wr[8];
 #pragma unroll
     for (int j = 0; j < 8; j++) wr[j] = w[(uint64_t) t * 16 + osmos_acc_row(j)];
-    const uint32_t mine = own - g0 < kM2Groups ? own - g0 : kM2Groups;
-    for (uint32_t gt = 0; gt * 16 < mine; gt++) {
-      osmos_f8 acc = {};
+  }
+  for (uint32_t g0 = g_start; g0 < g_end; g0 += kM2Groups) {
+    const uint32_t ng = g_end - g0 < kM2Groups ? g_end - g0 : kM2Groups;
 #pragma unroll
-      for (uint32_t kc = 0; kc < kIxDim / 16; kc++)
-        acc = osmos_mma(a[kc], osmos_load_b_s(gk + gt * 16 * kM2Row + kc * 16, kM2Row), acc);
-      float sc = 0;
-#pragma unroll
-      for (int j = 0; j < 8; j++) sc = fmaf(wr[j], fmaxf(acc[j], 0.0f), sc);
-      sc += __shfl_xor(sc, 16, 32);
-      const uint32_t g = gt * 16 + (uint32_t) osmos_acc_col(0);
-      if (lane < 16 && g < mine) scores[(uint64_t) t * max_groups + g0 + g] = sc;
+    for (uint32_t i = threadIdx.x; i < kM2Groups * kIxDim / 4; i += kM2Threads) {
+      const uint32_t r = i / (kIxDim / 4), c = 4 * (i % (kIxDim / 4));
+      const float4 v = r < ng ? *(const float4*) (groups + phys_row(g0 + r, block_table, gpp_shift) * kIxDim + c)
+                              : make_float4(0, 0, 0, 0);
+      _Float16* o = gk + r * kM2Row + c;
+      o[0] = (_Float16) v.x, o[1] = (_Float16) v.y, o[2] = (_Float16) v.z, o[3] = (_Float16) v.w;
     }
+    __syncthreads();
+    if (active && g0 < own) {
+      const uint32_t mine = own - g0 < kM2Groups ? own - g0 : kM2Groups;
+      for (uint32_t gt = 0; gt * 16 < mine; gt++) {
+        osmos_f8 acc = {};
+#pragma unroll
+        for (uint32_t kc = 0; kc < kIxDim / 16; kc++)
+          acc = osmos_mma(a[kc], osmos_load_b_s(gk + gt * 16 * kM2Row + kc * 16, kM2Row), acc);
+        float sc = 0;
+#pragma unroll
+        for (int j = 0; j < 8; j++) sc = fmaf(wr[j], fmaxf(acc[j], 0.0f), sc);
+        sc += __shfl_xor(sc, 16, 32);
+        const uint32_t g = gt * 16 + (uint32_t) osmos_acc_col(0);
+        if (lane < 16 && g < mine) scores[(uint64_t) t * max_groups + g0 + g] = sc;
+      }
+    }
+    if (g0 + kM2Groups < g_end) __syncthreads();
   }
 }
 #endif
@@ -1872,7 +1888,17 @@ extern "C" bool hy4_engram_rows(const float* rows, const float* norm_w, uint32_t
   if (!rows || !norm_w || !emb || !cols || !row_dim || row_dim > (uint32_t) kRowThreads || !n_tok ||
       blocks > (uint64_t) INT32_MAX)
     return false;
-  engram_rows_kernel<<<(uint32_t) blocks, kRowThreads, 0, st(stream)>>>(rows, norm_w, cols, row_dim, emb);
+  engram_rows_kernel<false><<<(uint32_t) blocks, kRowThreads, 0, st(stream)>>>(rows, norm_w, cols, row_dim, emb);
+  return ok();
+}
+
+extern "C" bool hy4_engram_rows_bf16(const void* rows_bf16, const float* norm_w, uint32_t cols, uint32_t row_dim,
+                                     uint32_t n_tok, float* emb, void* stream) {
+  const uint64_t blocks = (uint64_t) n_tok * cols;
+  if (!rows_bf16 || !norm_w || !emb || !cols || !row_dim || row_dim > (uint32_t) kRowThreads || !n_tok ||
+      blocks > (uint64_t) INT32_MAX)
+    return false;
+  engram_rows_kernel<true><<<(uint32_t) blocks, kRowThreads, 0, st(stream)>>>(rows_bf16, norm_w, cols, row_dim, emb);
   return ok();
 }
 
@@ -2286,10 +2312,15 @@ extern "C" bool hy4_ix_select_paged(const float* q, const float* w, const float*
 #if !defined(__CUDACC__)
   if (read && dim == kIxDim && heads == 16 && aligned16) {
     const uint32_t chunk_tok = launches::kMaxGridY * kM2Tok;
+    const uint32_t n_gtiles = (max_groups + kM2Groups - 1u) / kM2Groups;
     for (uint32_t t0 = 0; t0 < n_tok; t0 += chunk_tok) {
       const uint32_t nt = n_tok - t0 < chunk_tok ? n_tok - t0 : chunk_tok;
-      ix_score_mm2_kernel<<<dim3((max_groups + kM2Groups - 1) / kM2Groups, (nt + kM2Tok - 1) / kM2Tok), 128, 0, s>>>(
-          q + (uint64_t) t0 * heads * dim, w + (uint64_t) t0 * heads, groups, pool, top, pos + t0, nt, max_groups,
+      const uint32_t gy = (nt + kM2Tok - 1u) / kM2Tok;
+      uint32_t span = 16u;
+      while (span > 1u && ((n_gtiles + span - 1u) / span) * gy < 320u) span >>= 1;
+      const uint32_t gx = (n_gtiles + span - 1u) / span;
+      ix_score_mm2_kernel<<<dim3(gx, gy), kM2Threads, 0, s>>>(
+          q + (uint64_t) t0 * heads * dim, w + (uint64_t) t0 * heads, groups, pool, top, pos + t0, nt, max_groups, span,
           block_table, gpp_shift, scores + (uint64_t) t0 * max_groups);
       if (!ok()) return false;
     }
