@@ -307,6 +307,12 @@ static bool e_calib_register(const void *p, struct OsmosCalibTap *tap, char err[
 }
 
 static void e_tap(void *p, OsmosTapFn fn, void *ctx) { hy4_forward_tap(((Eng *)p)->f, fn, ctx); }
+static bool e_can_mark_back(const void *p) { return (void)p, true; }
+static uint64_t s_mark_bytes_back(const void *s, uint32_t back) { return hy4_seq_mark_bytes_back(s, back); }
+static bool s_mark_save_back(const void *s, uint32_t back, void *out, uint64_t bytes, char err[OSMOS_ERR])
+{
+  return hy4_seq_mark_save_back(s, back, out, bytes, err);
+}
 
 const OsmosFamily osmos_hy4 = {
     "hy_v4_flash",
@@ -328,6 +334,7 @@ const OsmosFamily osmos_hy4 = {
     NULL,
     e_calib_register,
     e_tap,
-    NULL,
-    NULL,
+    e_can_mark_back,
+    s_mark_save_back,
+    s_mark_bytes_back,
 };

@@ -1541,6 +1541,34 @@ static void test_0352_api_hardening(void)
       CHECK(strstr(err, "conflict") != NULL);
       json_free(jh);
     }
+    /* 0.38.1: Hy4 aliases standard OpenAI efforts (minimal/low/medium/xhigh/max) onto template efforts */
+    {
+      DialectStore hy41_store;
+      const char *hy41_tmpl =
+          "{%- set HYTK = ':opensource' -%}{%- if reasoning_effort not in ['no_think', 'high'] -%}{%- endif -%}";
+      const Dialect *dhy41 = dialect_resolve("hy_v4_flash", NULL, hy41_tmpl, &hy41_store);
+      CHECK(dhy41 != NULL);
+      const char *const std_effs[] = {"minimal", "low", "medium", "high", "xhigh", "max"};
+      for (size_t k = 0; k < sizeof std_effs / sizeof *std_effs; k++)
+      {
+        char jb[160];
+        snprintf(jb, sizeof jb, "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"reasoning_effort\":\"%s\"}",
+                 std_effs[k]);
+        Json *j = json_parse(jb, strlen(jb), err);
+        Request r41, r40;
+        CHECK(j && request_read(j, dhy41, false, false, 0.0, 1.0, 0, NULL, &r41, err));
+        CHECK(r41.mode == CHAT_THINKING && !strcmp(r41.level, "high"));
+        CHECK(request_read(j, dhy, false, false, 0.0, 1.0, 0, NULL, &r40, err));
+        const char *want40 = (!strcmp(std_effs[k], "xhigh") || !strcmp(std_effs[k], "max")) ? "max" : "high";
+        CHECK(r40.mode == CHAT_THINKING && !strcmp(r40.level, want40));
+        request_free(&r41), request_free(&r40), json_free(j);
+      }
+      const char *hy_bad = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"reasoning_effort\":\"bogus\"}";
+      Json *jbad = json_parse(hy_bad, strlen(hy_bad), err);
+      Request rbad;
+      CHECK(jbad && !request_read(jbad, dhy41, false, false, 0.0, 1.0, 0, NULL, &rbad, err));
+      json_free(jbad);
+    }
     /* Inkling2 numeric 0 conflicts with thinking enabled */
     osmos_clear(err);
     const char *ink_c = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"reasoning_effort\":0,"

@@ -18,7 +18,9 @@ static bool engram(Hy4Forward *f, uint32_t n, int l)
   const uint32_t D = (uint32_t)g->n_embd, hc = (uint32_t)g->hc, dim = (uint32_t)g->engram_dim;
   const uint32_t cols = (uint32_t)((g->engram_ngram - 1) * g->engram_heads);
   return hy4_engram_layer(f, e, n) &&
-         hy4_engram_rows(f->eg_rows, hy4_fv(f, L->eg_lookup_norm), cols, dim, n, f->emb, f->st) &&
+         (f->w->engram_table->type == QTYPE_BF16
+              ? hy4_engram_rows_bf16(f->eg_raw, hy4_fv(f, L->eg_lookup_norm), cols, dim, n, f->emb, f->st)
+              : hy4_engram_rows(f->eg_rows, hy4_fv(f, L->eg_lookup_norm), cols, dim, n, f->emb, f->st)) &&
          hy4_seen(f, "eg_x", l, f->emb, (uint64_t)n * cols * dim, false) &&
          hy4_mat(f, L->eg_kv, (hc + 1) * D, cols * dim, f->emb, n, f->ekv, false) &&
          osmos_adapter_gpu_apply(&f->ad, OSMOS_SITE_ENGRAM, l, f->ekv + (size_t)hc * D, n, (hc + 1) * D, f->st) &&
@@ -106,7 +108,7 @@ static bool dfly_snap_all(Hy4Forward *f, const Hy4Run *run, uint32_t runs, const
 }
 
 static bool attention_slice(Hy4Forward *f, const Hy4Run *run, uint32_t runs, const bool *snap_run, uint32_t tok0,
-                            uint32_t n, int l, bool read, bool on_xn)
+                            uint32_t n, int l, bool read, bool on_xn, void *x16_in)
 {
   double t = f->pf.on > 1 ? osmos_now_s() : 0;
   const Hy4Geometry *g = &f->w->geo;
@@ -133,7 +135,7 @@ static bool attention_slice(Hy4Forward *f, const Hy4Run *run, uint32_t runs, con
   float *const qr_buf = sw ? f->qr_sw : f->qr_sp;
   float *const qres_buf = sw ? f->qres_sw : f->qres_sp;
   float *const kva_buf = sw ? f->kva_sw : f->kva_sp;
-  f->x16 = sw ? f->x16_sw1 : f->x16_sp1;
+  f->x16 = x16_in ? (void *)((uint16_t *)x16_in + (uint64_t)tok0 * D) : (sw ? f->x16_sw1 : f->x16_sp1);
 
   const bool joint1 = n == 1 && !read, joint_n = n > 1 && !read;
   const GpuJoint *J = &f->j_attn[l];
@@ -146,10 +148,10 @@ static bool attention_slice(Hy4Forward *f, const Hy4Run *run, uint32_t runs, con
             (joint1    ? hy4_joint(f, J, D, xn, jo_attn)
              : joint_n ? hy4_joint_n(f, J, D, xn, n, dsts)
                        : hy4_mat_pair(f, L->q_a, ql, qr, L->kv_a, row, kva, xn, D, n, read, &on_xn) &&
-                             hy4_mat_pair(f, L->gate, H * vd, gt, sw ? NULL : L->ix_k, ID, ixk, xn, D, n, read,
-                                          &on_xn) &&
-                             (sw || hy4_mat_on(f, L->ix_proj, IH, ixw, xn, D, n, read, &on_xn)));
+                             hy4_mat_on(f, L->gate, H * vd, gt, xn, D, n, read, &on_xn) &&
+                             (sw || hy4_mat_pair(f, L->ix_k, ID, ixk, L->ix_proj, IH, ixw, xn, D, n, read, &on_xn)));
   ok = ok && hy4_part_done(f, 8, &t);
+  f->x16 = sw ? f->x16_sw1 : f->x16_sp1;
   float *qb_dsts[2] = {q_buf, f->ixq};
   /* a prompt's attention on f16 sides where the kernels take them: its queries split as they come (the keys part f16,
      the rotary part F32: q_rope, past it in q's room), its queries and output f16 rows in qa's and olat's room, its
@@ -246,10 +248,41 @@ static bool attention_slice(Hy4Forward *f, const Hy4Run *run, uint32_t runs, con
          hy4_part_done(f, 14, &t);
 }
 
-static bool attention(Hy4Forward *f, const Hy4Run *run, uint32_t runs, uint32_t n, int l, bool read, bool on_xn)
+static bool attn_chunks_aligned(const Hy4Forward *f, const Hy4Run *run, uint32_t runs, uint32_t n)
 {
   if (n <= HY4_ATTN_CHUNK)
-    return attention_slice(f, run, runs, NULL, 0u, n, l, read, on_xn);
+    return true;
+  for (uint32_t cur = 0; cur < n;)
+  {
+    if (cur % MM_TILE)
+      return false;
+    const uint32_t rem = n - cur;
+    uint32_t m = rem < HY4_ATTN_CHUNK ? rem : HY4_ATTN_CHUNK;
+    if (f->dfly && cur + m < n)
+    {
+      const uint32_t cut = cur + m;
+      for (uint32_t r = 0; r < runs; r++)
+      {
+        const uint32_t r_end = run[r].off + run[r].len;
+        if (run[r].off < cut && cut < r_end)
+        {
+          const uint32_t keep = run[r].len < HY4_DFLY_KEEP ? run[r].len : HY4_DFLY_KEEP;
+          if (r_end - cut < keep && r_end - keep > cur)
+            m = (r_end - keep) - cur;
+          break;
+        }
+      }
+    }
+    cur += m;
+  }
+  return true;
+}
+
+static bool attention(Hy4Forward *f, const Hy4Run *run, uint32_t runs, uint32_t n, int l, bool read, bool on_xn,
+                      void *x16_in)
+{
+  if (n <= HY4_ATTN_CHUNK)
+    return attention_slice(f, run, runs, NULL, 0u, n, l, read, on_xn, NULL);
   for (uint32_t cur = 0; cur < n;)
   {
     const uint32_t rem = n - cur;
@@ -282,7 +315,7 @@ static bool attention(Hy4Forward *f, const Hy4Run *run, uint32_t runs, uint32_t 
       snap[aruns] = (e == run[r].off + run[r].len);
       aruns++;
     }
-    if (!attention_slice(f, arun, aruns, snap, cur, m, l, read, false))
+    if (!attention_slice(f, arun, aruns, snap, cur, m, l, read, x16_in != NULL, x16_in))
       return false;
     cur += m;
   }
@@ -352,12 +385,14 @@ bool hy4_layer(Hy4Forward *f, const Hy4Run *run, uint32_t runs, uint32_t n, int 
   const bool sw = g->sliding[l];
   /* F32 weights (router, ix_proj, ix_k) read F32 f->xn via mv_strided without clearing *ready, so keep fused x16 on
      for all mm-eligible projections and write f->xn alongside x16 only when an F32 projection or probe needs it */
-  const bool attn_x16 = read && n <= HY4_ATTN_CHUNK && n <= f->x16_tokens && !(D % MM_TILE) &&
-                        hy4_mm_ok(f, L->q_a, (uint32_t)g->q_lora, D) &&
-                        hy4_mm_ok(f, L->kv_a, (uint32_t)(g->kv_lora + g->rope_dim), D) &&
-                        hy4_mm_ok(f, L->gate, (uint32_t)g->n_heads[l] * (uint32_t)g->v_dim, D);
+  const bool attn_mm_base = read && !(D % MM_TILE) && hy4_mm_ok(f, L->q_a, (uint32_t)g->q_lora, D) &&
+                            hy4_mm_ok(f, L->kv_a, (uint32_t)(g->kv_lora + g->rope_dim), D) &&
+                            hy4_mm_ok(f, L->gate, (uint32_t)g->n_heads[l] * (uint32_t)g->v_dim, D);
   const bool attn_xn = f->probe || (!sw && (!hy4_mm_ok(f, L->ix_k, (uint32_t)g->ix_dim, D) ||
                                             !hy4_mm_ok(f, L->ix_proj, (uint32_t)g->ix_heads, D)));
+  const bool attn_x16_in_xn = attn_mm_base && n > HY4_ATTN_CHUNK && n <= f->chunk_tokens && n <= f->x16_tokens &&
+                              n >= MM_TILE && !attn_xn && attn_chunks_aligned(f, run, runs, n);
+  const bool attn_x16 = (attn_mm_base && n <= HY4_ATTN_CHUNK && n <= f->x16_tokens) || attn_x16_in_xn;
   const bool ffn_x16 =
       read && n <= f->x16_tokens && !(D % MM_TILE) &&
       (l < g->n_dense
@@ -366,7 +401,7 @@ bool hy4_layer(Hy4Forward *f, const Hy4Run *run, uint32_t runs, uint32_t n, int 
                  hy4_mm_ok(f, L->sh_gate, (uint32_t)g->ff_exp * (uint32_t)g->n_shexp, D) &&
                  hy4_mm_ok(f, L->sh_up, (uint32_t)g->ff_exp * (uint32_t)g->n_shexp, D));
   const bool ffn_xn = f->probe || (l >= g->n_dense && !hy4_mm_ok(f, L->router, (uint32_t)g->n_experts, D));
-  void *attn_x16_buf = sw ? f->x16_sw1 : f->x16_sp1;
+  void *attn_x16_buf = attn_x16_in_xn ? (void *)f->xn : (sw ? f->x16_sw1 : f->x16_sp1);
   void *ffn_x16_buf = l < g->n_dense ? f->x16_dense : f->x16_moe;
   double t = f->pf.on > 1 ? osmos_now_s() : 0;
   return (!g->engram[l] || engram(f, n, l)) && hy4_part_done(f, 0, &t) &&
@@ -385,7 +420,8 @@ bool hy4_layer(Hy4Forward *f, const Hy4Run *run, uint32_t runs, uint32_t n, int 
                                              hy4_fv(f, L->hc_attn_base), 2 * hc, hc, D, g->rms_eps, g->hc_eps,
                                              g->hc_magnitude, hy4_fv(f, L->attn_norm), n, f->xn, f->post, f->hcs,
                                              f->st))) &&
-         hy4_part_done(f, 1, &t) && attention(f, run, runs, n, l, read, attn_x16) && hy4_part_done(f, 2, &t) &&
+         hy4_part_done(f, 1, &t) && attention(f, run, runs, n, l, read, attn_x16, attn_x16_in_xn ? f->xn : NULL) &&
+         hy4_part_done(f, 2, &t) &&
          (ffn_x16 ? hy4_hc_pre_from_dot_x16(f->h, hy4_fv(f, L->hc_ffn_scale), hy4_fv(f, L->hc_ffn_base), 2 * hc, hc, D,
                                             g->rms_eps, g->hc_eps, g->hc_magnitude, hy4_fv(f, L->ffn_norm), n,
                                             ffn_xn ? f->xn : NULL, f->post, f->hcs, ffn_x16_buf, f->overflow, f->st)

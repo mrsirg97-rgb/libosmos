@@ -218,7 +218,7 @@ struct Hy4Forward
   uint64_t kv_bytes;
   void *cache_pool[HY4_MAX_LAYERS];
   float *groups_pool[HY4_MAX_LAYERS];
-  uint32_t hm_heads, hm_c, hm_stride; /* cached hy4_head_meta params for f->hcnt / f->head_xo */
+  uint32_t hm_heads[4], hm_c[4], hm_stride[4], hm_next; /* 4-slot hy4_head_meta cache (sw/sp x kb/vb) */
   GpuBufs bufs;
   OsmosAdapterGpu ad;
 };
@@ -324,6 +324,7 @@ static inline uint32_t hy4_mm_type(const Hy4Forward *f, const GgufTensor *t)
 uint64_t hy4_seq_vram_bytes(const Hy4Forward *f);
 bool hy4_as_f32(Hy4Forward *f, const GgufTensor *t, float **out, bool *needs_sync);
 bool hy4_engram_reader(Hy4Forward *f, const int *fds, char *err);
+void hy4_engram_advise_random(const Hy4Forward *f);
 bool hy4_experts(Hy4Forward *f, uint64_t budget, char *err);
 bool hy4_freqs(Hy4Forward *f, float base, uint32_t dim, float **out);
 bool hy4_joints_make(Hy4Forward *f, uint32_t *most);

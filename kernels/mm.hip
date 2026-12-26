@@ -391,13 +391,33 @@ bool group_launch_shape(const void* const* w, const int32_t* cnt, uint32_t n_mat
       }
     }
 #endif
-    if (gemm && max_cnt > 4 * mm::kTile)
+    if (gemm && max_cnt > 4 * mm::kTile) {
+#if !defined(__CUDACC__)
+      if constexpr (T == quant::kQ4_128)
+        if (rows % (mm::kTile * 8) == 0)
+          return group_gemm<T, S, 4, 2, 2, 4, true>(w, cnt, n_mat, max_cnt, rows, cols, x16, xoff, xts, y, yoff, ys, s);
+#endif
       return group_gemm<T, S, 2, 2, 2, 4>(w, cnt, n_mat, max_cnt, rows, cols, x16, xoff, xts, y, yoff, ys, s);
+    }
     if constexpr (GroupPlan<T>::kGemmMid) {
-      if (gemm && max_cnt > 2 * mm::kTile)
+      if (gemm && max_cnt > 2 * mm::kTile) {
+#if !defined(__CUDACC__)
+        if constexpr (T == quant::kQ4_128)
+          if (rows % (mm::kTile * 8) == 0)
+            return group_gemm<T, S, 4, 1, 2, 4, true>(w, cnt, n_mat, max_cnt, rows, cols, x16, xoff, xts, y, yoff, ys,
+                                                      s);
+#endif
         return group_gemm<T, S, 2, 1, 2, 4>(w, cnt, n_mat, max_cnt, rows, cols, x16, xoff, xts, y, yoff, ys, s);
-      if (gemm && max_cnt > mm::kTile)
+      }
+      if (gemm && max_cnt > mm::kTile) {
+#if !defined(__CUDACC__)
+        if constexpr (T == quant::kQ4_128)
+          if (rows % (mm::kTile * 8) == 0)
+            return group_gemm<T, S, 2, 1, 4, 2, true>(w, cnt, n_mat, max_cnt, rows, cols, x16, xoff, xts, y, yoff, ys,
+                                                      s);
+#endif
         return group_gemm<T, S, 1, 1, 4, 2>(w, cnt, n_mat, max_cnt, rows, cols, x16, xoff, xts, y, yoff, ys, s);
+      }
       if (gemm && !mm::kOneTile<T> && n_mat >= 16u) {
 #if !defined(__CUDACC__)
         if (rows % (mm::kTile * 8) == 0)
@@ -686,9 +706,8 @@ bool launch(const Mats& m, uint32_t cols, const void* x16, uint32_t n, hipStream
 #endif
         return launch_gemm<T, S>(m, cols, x16, n, s);
       }
-#if defined(__CUDACC__)
-      // Tall Q4_0 matrices (e.g. DFly2.1 lm_head 120832x3072) at multi-stream N=17..64: 2-CTA/SM gemm_kernel beats
-      // tile<CT=2/4> (+18% at N=32, +34% at N=64, STACK:0, 0-ULP identical).
+      // Tall Q4_0 matrices (e.g. DFly2.1 lm_head 120832x3072) at multi-stream N=17..64: gemm_kernel beats
+      // tile<CT=2/4> (+18% at N=32, +34% at N=64, 0 spills, 0-ULP identical).
       if constexpr (T == quant::kQ4_0) {
         const uint32_t rows = m.rows[0] > m.rows[1] ? m.rows[0] : m.rows[1];
         if (rows >= 8192u && n > mm::kTile) {
@@ -700,7 +719,6 @@ bool launch(const Mats& m, uint32_t cols, const void* x16, uint32_t n, hipStream
           return hipGetLastError() == hipSuccess;
         }
       }
-#endif
     }
     switch (col_tiles<T>(n)) {
       case 1: return launch_shape<T, 1, S>(m, cols, x16, n, s);
@@ -1238,6 +1256,19 @@ static bool group_put(uint32_t type, const void* const* w, const int32_t* cnt, u
     auto run = [&](auto tag) {
       using S = typename decltype(tag)::S;
       if (cols % S::kSlab) return false;
+#if !defined(__CUDACC__)
+      // On HIP, per-head MLA q/v absorb is activation-read-bound (q_buf/olat 15-60x larger than Q8_0 weights):
+      // BM=128, BN=64 (ONE_BUF=true, 32 KiB LDS) halves activation reads (2x->1x on v absorb, 8x->4x on q absorb).
+      if constexpr (S::kSlab == 128) {
+        if ((rows % (mm::kTile * 2 * 4)) == 0u) {
+          constexpr uint32_t BM = mm::kTile * 2 * 4, BN = mm::kTile * 2 * 2;
+          mm::group_gemm_put_kernel<T, S, 2, 2, 4, 2, Put, true>
+              <<<dim3(rows / BM, n_mat, (max_cnt + BN - 1) / BN), 256, 0, (hipStream_t) stream>>>(
+                  (const uint8_t* const*) w, cnt, rows, cols, (const _Float16*) x16, xoff, xts, yoff, put);
+          return hipGetLastError() == hipSuccess;
+        }
+      }
+#endif
       constexpr uint32_t BN = mm::kTile * kGroupGemmRn * kGroupGemmWc;
       mm::group_gemm_put_kernel<T, S, kGroupGemmRm, kGroupGemmRn, kGroupGemmWr, kGroupGemmWc, Put>
           <<<dim3(rows / kPutRows, n_mat, (max_cnt + BN - 1) / BN), 256, 0, (hipStream_t) stream>>>(
@@ -1411,8 +1442,7 @@ bool group_swiglu_launch_shape(const void* const* wg, const void* const* wu, con
 #endif
   if (max_cnt > 2 * mm::kTile) {
 #if defined(__CUDACC__)
-    // Q4_128 on sm_120: <1,1,2,4> (BM=32, BN=64) fits 2 CTAs/SM (128 regs, STACK:0) with double-buffered kSplitGU
-    // + RawRun pipelining (+16% to +29% vs single-buffered 157-reg <2,1,2,4>).
+    // Q4_128: <1,1,2,4> (BM=32, BN=64) unlocks double-buffered kSplitGU + RawRun pipelining in 32 KiB LDS (0-ULP).
     if constexpr (T == quant::kQ4_128) {
       constexpr uint32_t BM = mm::kTile * 1 * 2, BN = mm::kTile * 1 * 4;
       mm::group_gemm_swiglu_kernel<T, S, 1, 1, 2, 4, INK2>
@@ -1585,6 +1615,16 @@ bool dense_swiglu_launch(const void* wg, const void* wu, uint32_t rows, uint32_t
                                                               (const _Float16*) x16, n, lim, (_Float16*) xe16, overflow);
       return hipGetLastError() == hipSuccess;
     }
+#else
+    // On HIP, BF16/BF16R <2,2,2,4> spills 12 B at 256 VGPRs (6 w/SIMD); <1,2,2,4> (BM=32, BN=128) keeps 1x weight
+    // reads while halving acc VGPRs and LDS (16 KB, 0 spills, 10 w/SIMD -> 4 CTAs/WGP).
+    if constexpr (T == quant::kBF16 || T == quant::kBF16R) {
+      constexpr uint32_t BM = mm::kTile * 1 * 2, BN = mm::kTile * 2 * 4;
+      mm::gemm_swiglu_kernel<T, S, 1, 2, 2, 4>
+          <<<dim3(rows / BM, (n + BN - 1) / BN), 256, 0, s>>>((const uint8_t*) wg, (const uint8_t*) wu, rows, cols,
+                                                              (const _Float16*) x16, n, lim, (_Float16*) xe16, overflow);
+      return hipGetLastError() == hipSuccess;
+    }
 #endif
     constexpr uint32_t BM = mm::kTile * kSwiRm * kSwiWr, BN = mm::kTile * kSwiRn * kSwiWc;
     mm::gemm_swiglu_kernel<T, S, kSwiRm, kSwiRn, kSwiWr, kSwiWc>
@@ -1614,21 +1654,13 @@ extern "C" bool mm_tokens_swiglu_x16(uint32_t type, const void* wg, const void* 
     calib_tap_observe_x16(g_osmos_calib_tap, wu, x16, n, cols, stream);
   }
   const hipStream_t s = (hipStream_t) stream;
-  for (uint32_t t0 = 0; t0 < n; t0 += MM_MAX_TOKENS) {
-    const uint32_t m = n - t0 < MM_MAX_TOKENS ? n - t0 : MM_MAX_TOKENS;
-    const _Float16* xi = (const _Float16*) x16 + (uint64_t) t0 * cols;
-    _Float16* xo = (_Float16*) xe16 + (uint64_t) t0 * rows;
-    bool ok = false;
-    switch (type) {
+  switch (type) {
 #define DSWRUN(t)                                                                                                      \
-  case quant::t: ok = dense_swiglu_launch<quant::t>(wg, wu, rows, cols, xi, m, lim, xo, overflow, s); break;
-      MM_DENSE_SWIGLU_TYPES(DSWRUN)
+  case quant::t: return dense_swiglu_launch<quant::t>(wg, wu, rows, cols, x16, n, lim, xe16, overflow, s);
+    MM_DENSE_SWIGLU_TYPES(DSWRUN)
 #undef DSWRUN
-      default: return false;
-    }
-    if (!ok) return false;
+    default: return false;
   }
-  return true;
 }
 
 extern "C" bool mm_group_swiglu_ok(uint32_t type, uint32_t rows, uint32_t cols) {

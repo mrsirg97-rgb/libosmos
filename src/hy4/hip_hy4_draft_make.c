@@ -11,6 +11,7 @@
 #include "osmos/gpu/bufs.h"
 #include "osmos/gpu/hy4_ops.h"
 #include "osmos/gpu/mm.h"
+#include "osmos/gpu/q4x_ops.h"
 #include "osmos/gpu/upload.h"
 #include "osmos/model/qtype.h"
 #include "osmos/model/safetensors.h"
@@ -430,7 +431,10 @@ bool hy4_dfly_load(Hy4Forward *f, const char *path, bool q8, char err[OSMOS_ERR]
       {(void **)&d->lc_delta, d->lc ? N * V * F : 0},
       {(void **)&d->prob_soft, d->conf_w ? N * F : 0},
       {(void **)&d->x16, X16 * wide * 2},
-      {(void **)&d->pick_scr, hy4_dfly_pick_scratch((uint32_t)N)},
+      {(void **)&d->pick_scr,
+       d->lc && d->conf_w && q4x_df_markov_scratch((uint32_t)N) > hy4_dfly_pick_scratch((uint32_t)N)
+           ? q4x_df_markov_scratch((uint32_t)N)
+           : hy4_dfly_pick_scratch((uint32_t)N)},
   };
   if (ok)
   {

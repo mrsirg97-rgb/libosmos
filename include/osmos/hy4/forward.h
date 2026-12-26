@@ -179,7 +179,9 @@ bool hy4_seq_load_from(Hy4Seq *s, uint64_t bytes, StateSource src, void *ctx, ch
    layers' paged MLA cache and pooled groups, which only grow past pos). hy4_seq_mark_load rewinds to h.pos <= s->pos
    and trims any physical KV pages past h.pos back to the shared pool */
 uint64_t hy4_seq_mark_bytes(const Hy4Seq *s);
+uint64_t hy4_seq_mark_bytes_back(const Hy4Seq *s, uint32_t back);
 bool hy4_seq_mark_save(const Hy4Seq *s, void *out, uint64_t bytes, char err[OSMOS_ERR]);
+bool hy4_seq_mark_save_back(const Hy4Seq *s, uint32_t back, void *out, uint64_t bytes, char err[OSMOS_ERR]);
 bool hy4_seq_mark_load(Hy4Seq *s, const void *in, uint64_t bytes, char err[OSMOS_ERR]);
 
 #endif

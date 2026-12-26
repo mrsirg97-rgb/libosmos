@@ -251,6 +251,7 @@ int32_t oseq_position(const OsmosSeq *s) { return s ? s->pos : -1; }
 uint32_t oseq_pages(const OsmosSeq *s) { return s ? s->pages : 0; }
 uint64_t oseq_state_bytes(const OsmosSeq *s) { return (void)s, sizeof(int32_t); }
 uint64_t oseq_mark_bytes(const OsmosSeq *s) { return (void)s, sizeof(int32_t); }
+uint64_t oseq_mark_bytes_back(const OsmosSeq *s, uint32_t back) { return (void)back, oseq_mark_bytes(s); }
 
 bool oseq_mark_save(const OsmosSeq *s, void *out, uint64_t bytes, char err[OSMOS_ERR])
 {

@@ -87,25 +87,100 @@ __device__ inline Keys keys_of(uint32_t t, const int32_t* pos, uint32_t window, 
 // a decode's and a verify's steps (not a read) stay on mla_split_kernel (their bits the reference-checked); a read's
 // at any size on this one (its bits a prompt's however it is split)
 constexpr uint32_t kMlaRow = 576;  // a row at most (Hy4-flash's 512 + 64: the LDS a 2-group block fits)
-constexpr uint32_t kMlaQc = (kMlaRow / 16 + 3) / 4, kMlaKeys = 16, kMlaKRow = kMlaRow + 8, kMlaVRow = kMlaKeys + 8;
+constexpr uint32_t kMlaQc = (kMlaRow / 16 + 3) / 4, kMlaKeys = 16;
 template <uint32_t G>
 struct MlaSmem {
-  static constexpr bool kAliased = osmos_cuda || (G > 2);
-  alignas(32) _Float16 ks[kMlaKeys * kMlaKRow];
-  alignas(32) _Float16 vt[HY4_MLA_MAX_LATENT * kMlaVRow];
-  // sp (score partial sum) and ps (softmax probabilities) have disjoint lifetimes: on HIP G <= 2 (64 KB LDS) keeping
-  // them separate (57.7 KB total) eliminates 1 __syncthreads() per 16-key tile; G == 4 (59.9 KB) & CUDA alias them.
+  // On HIP:
+  // - G == 2 (sparse 32H, random paged KV): drop 24.6 KB vt via 0-conflict 8-ds_read_b32 + DPP transpose from ks
+  //   (kMlaKRow=592, kMlaVRow=16) + wave-coalesced Q8_0 loader -> 30.6 KB LDS (4 WGs/WGP), kPrefetchQ8=true, +17% faster!
+  // - G == 4 (sliding 64H, sequential ring): keep 0-VALU vt (2 ds_read_b128/tile) and union ps into dead ks after the
+  //   sp __syncthreads() barrier (kAliased=false, removes 1 barrier/16 keys) + kStreamQ16 -> 183 VGPRs (2 WGs/WGP)!
+  static constexpr bool kNoVt = !osmos_cuda && (G == 2);
+  static constexpr bool kPsInKs = !osmos_cuda && !kNoVt;
+  static constexpr bool kAliased = osmos_cuda;
+  static constexpr uint32_t kKRow = kNoVt ? (kMlaRow + 16) : (kMlaRow + 8);
+  static constexpr uint32_t kVRow = kNoVt ? kMlaKeys : (kMlaKeys + 8);
+  union KsOrPs {
+    alignas(32) _Float16 ks[kMlaKeys * kKRow];
+    alignas(32) _Float16 ps[kPsInKs ? 4 * G : 1][kPsInKs ? 16 * kVRow : 1];
+  } kp;
+  alignas(32) _Float16 vt[kNoVt ? 1 : HY4_MLA_MAX_LATENT * kVRow];
   struct Separate {
-    alignas(32) _Float16 ps[4 * G][16 * kMlaVRow];
+    alignas(32) _Float16 ps[kPsInKs ? 1 : 4 * G][kPsInKs ? 1 : 16 * kVRow];
     alignas(32) float sp[G][4][8][32];
   };
   union Aliased {
-    alignas(32) _Float16 ps[4 * G][16 * kMlaVRow];
+    alignas(32) _Float16 ps[4 * G][16 * kVRow];
     alignas(32) float sp[G][4][8][32];
   };
   std::conditional_t<kAliased, Aliased, Separate> sh;
   int64_t rows[kMlaKeys];
 };
+constexpr uint32_t kMlaKRow = kMlaRow + 8, kMlaVRow = kMlaKeys + 8;  // CUDA kernels' strides
+#if !defined(__CUDACC__)
+// Wave-uniform coalesced Q8_0 loader for latent=512 (16 blocks x 34B) + rope=64 (16 float4s):
+// all 32 lanes of a wave read one contiguous 800B key row (5 cache lines vs 80 scattered requests, 0-ULP exact).
+struct MlaQ8Wave {
+  uint32_t cq[4];
+  uint16_t d;
+  float4 rp;
+};
+__device__ __forceinline__ void mla_load_q8_wave(const uint8_t* base, uint32_t lane, MlaQ8Wave& out) {
+  out.cq[0] = out.cq[1] = out.cq[2] = out.cq[3] = 0u;
+  out.d = 0u;
+  out.rp = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  if (!base) return;
+  const uint32_t b = lane >> 1, half = lane & 1u;
+  const uint8_t* blk = base + b * 34u;
+  out.d = *(const uint16_t*) blk;
+  const uintptr_t addr = (uintptr_t) (blk + 2u + half * 16u);
+  const uint32_t* p = (const uint32_t*) (addr & ~(uintptr_t) 3u);
+  if (addr & 2u) {
+    const uint32_t w0 = p[0], w1 = p[1], w2 = p[2], w3 = p[3], w4 = p[4];
+    out.cq[0] = (w0 >> 16) | (w1 << 16);
+    out.cq[1] = (w1 >> 16) | (w2 << 16);
+    out.cq[2] = (w2 >> 16) | (w3 << 16);
+    out.cq[3] = (w3 >> 16) | (w4 << 16);
+  } else {
+    out.cq[0] = p[0];
+    out.cq[1] = p[1];
+    out.cq[2] = p[2];
+    out.cq[3] = p[3];
+  }
+  if (lane < 16u) out.rp = *(const float4*) (base + 544u + lane * 16u);
+}
+template <uint32_t KRow>
+__device__ __forceinline__ void mla_store_q8_wave_ks(const MlaQ8Wave& in, uint32_t k, uint32_t lane, _Float16* ks) {
+  const uint32_t b = lane >> 1, half = lane & 1u, d0 = b * 32u + half * 16u;
+  const uint32_t d2 = osmos_f16_splat(in.d);
+  uint32_t out_u32[8];
+#pragma unroll
+  for (int c = 0; c < 4; c++) osmos_q8_dequant4_u32(in.cq[c], d2, out_u32[2 * c], out_u32[2 * c + 1]);
+  *(uint4*) (ks + k * KRow + d0) = make_uint4(out_u32[0], out_u32[1], out_u32[2], out_u32[3]);
+  *(uint4*) (ks + k * KRow + d0 + 8u) = make_uint4(out_u32[4], out_u32[5], out_u32[6], out_u32[7]);
+  if (lane < 16u) {
+    _Float16* kp = ks + k * KRow + 512u + 4u * lane;
+    kp[0] = (_Float16) in.rp.x, kp[1] = (_Float16) in.rp.y;
+    kp[2] = (_Float16) in.rp.z, kp[3] = (_Float16) in.rp.w;
+  }
+}
+// Zero-bank-conflict 16x16 V fragment load directly from ks[16][KRow=592] using 8 ds_read_b32 + DPP row_xmask:1:
+// even lane 2c reads (k=2j, cols 2c..2c+1), odd lane 2c+1 reads (k=2j+1, cols 2c..2c+1), swaps halves via DPP.
+template <uint32_t KRow>
+__device__ __forceinline__ osmos_fb mla_load_v_from_ks(const _Float16* ks, uint32_t d_base, uint32_t lane) {
+  const uint32_t c2 = (lane & 14u), odd = lane & 1u;
+  const uint32_t sel = odd ? 0x07060302u : 0x05040100u;
+  const _Float16* col_p = ks + odd * KRow + d_base + c2;
+  uint32_t u[8];
+#pragma unroll
+  for (uint32_t j = 0; j < 8u; j++) {
+    const uint32_t v = *(const uint32_t*) (col_p + (2u * j) * KRow);
+    const uint32_t peer = osmos_xor1_u32(v);
+    u[j] = osmos_perm(odd ? v : peer, odd ? peer : v, sel);
+  }
+  return __builtin_bit_cast(osmos_fb, u);
+}
+#endif
 // a prompt read's f16 sides (RDNA's; on CUDA unset): its queries already f16 (q: qa's rows), its output f16 (o: in
 // o_lat's place, a head's rows together - [heads][rows][latent], this read's tokens from row0; past f16's range the
 // overflow flag set)
@@ -129,7 +204,8 @@ __global__ __launch_bounds__(128 * G) void mla_mm_kernel(const float* qa, const 
 #else
   __shared__ MlaSmem<G> smem;
 #endif
-  _Float16* ks = smem.ks;
+  constexpr uint32_t kKRow = MlaSmem<G>::kKRow, kVRow = MlaSmem<G>::kVRow;
+  _Float16* ks = smem.kp.ks;
   _Float16* vt = smem.vt;
   auto& sh = smem.sh;
   int64_t* rows = smem.rows;
@@ -139,23 +215,27 @@ __global__ __launch_bounds__(128 * G) void mla_mm_kernel(const float* qa, const 
   const uint32_t h0 = (blockIdx.x * G + grp) * 16;
   const Keys keys = keys_of(t, pos, window, sel, n_sel, sel_cap, pool, slots, pages, page_shift);
   const uint64_t rb = mla_row_bytes(latent, rope_dim, q8);
-  osmos_fa qf[kMlaQc];
+  // On HIP Q16=true, f16.q is only 18.4 KB/group (100% L0/L1 cache hit); streaming Q saves 72 VGPRs -> VGPRs <= 192
+  // (2x occupancy: 2 WGs/WGP on G=4, 3 WGs/WGP + kPrefetchQ8=true on G=2!).
+  constexpr bool kStreamQ16 = !osmos_cuda && Q16;
+#if !defined(__CUDACC__)
+  const _Float16* qp16 = kStreamQ16 ? (f16.q + ((uint64_t) t * heads + h0 + lane % 16) * row + wave * 16) : nullptr;
+#endif
+  osmos_fa qf[kStreamQ16 ? 1 : kMlaQc];
 #if defined(__HIP__)
+  if constexpr (!kStreamQ16) {
 #pragma unroll
-  for (uint32_t i = 0; i < kMlaQc; i++) {
-    const uint32_t c = wave + 4 * i;
-    osmos_h16 a = {};
-    if (c < nch) {
-      const uint64_t at = ((uint64_t) t * heads + h0 + lane % 16) * row + c * 16;
-      if constexpr (Q16) {
-        a = *(const osmos_h16*) (f16.q + at);
-      } else {
+    for (uint32_t i = 0; i < kMlaQc; i++) {
+      const uint32_t c = wave + 4 * i;
+      osmos_h16 a = {};
+      if (c < nch) {
+        const uint64_t at = ((uint64_t) t * heads + h0 + lane % 16) * row + c * 16;
         const float* qp = qa + at;
 #pragma unroll
         for (int e = 0; e < 16; e++) a[e] = (_Float16) qp[e];
       }
+      qf[i] = a;
     }
-    qf[i] = a;
   }
 #else
   {
@@ -187,15 +267,32 @@ __global__ __launch_bounds__(128 * G) void mla_mm_kernel(const float* qa, const 
   // the Q8_0 cache's next tile in registers while this one's computed: a thread its key's (threadIdx.x % 16: the
   // items key-fastest - V^T's writes consecutive halves, K's rows on distinct banks) 4 codes and their block's d an
   // item, and its rope part's float4s
-  // On HIP (256-VGPR ceiling), G=2 already sits at 248 VGPRs so prefetch spills 68 B; CUDA G=2 (218 regs) & HIP G>=4 stay 0.
-  constexpr bool kPrefetchQ8 = osmos_cuda ? (G >= 2) : (G >= 4);
+  // On HIP (256-VGPR ceiling), kStreamQ16 frees 72 VGPRs so G=2 also fits kPrefetchQ8=true with 0 spill;
+  // for Q16=false, G=2 keeps kPrefetchQ8=false (G=4 stays true).
+  constexpr bool kPrefetchQ8 = osmos_cuda ? (G >= 2) : (G >= 4 || (G == 2 && kStreamQ16));
+  constexpr bool kWaveQ8 = MlaSmem<G>::kNoVt;
   constexpr uint32_t kQ8Items = kMlaKeys * (HY4_MLA_MAX_LATENT / 32) * 8 / kT, kRopeItems = (kMlaKeys * 16 + kT - 1) / kT;
   const uint32_t lb = latent / 32, r4 = rope_dim / 4, kk = threadIdx.x % kMlaKeys;
-  uint32_t cq[kPrefetchQ8 ? kQ8Items : 1];
-  _Float16 dq[kPrefetchQ8 ? kQ8Items : 1];
-  float4 rp[kPrefetchQ8 ? kRopeItems : 1];
+  const bool use_wave_q8 = kWaveQ8 && q8 && latent == 512u && rope_dim == 64u;
+#if !defined(__CUDACC__)
+  constexpr uint32_t kWaveKeys = (G == 4) ? 1u : 2u;
+  MlaQ8Wave wq[(kWaveQ8 && kPrefetchQ8) ? kWaveKeys : 1];
+  auto fetch_wave = [&](uint32_t kb) {
+    if constexpr (kWaveQ8 && kPrefetchQ8) {
+#pragma unroll
+      for (uint32_t pass = 0; pass < kWaveKeys; pass++) {
+        const uint32_t k = wid * kWaveKeys + pass;
+        const uint8_t* base = (kb + k < keys.n) ? cache + (uint64_t) keys.row(kb + k) * rb : nullptr;
+        mla_load_q8_wave(base, lane, wq[pass]);
+      }
+    }
+  };
+#endif
+  uint32_t cq[(kPrefetchQ8 && !kWaveQ8) ? kQ8Items : 1];
+  _Float16 dq[(kPrefetchQ8 && !kWaveQ8) ? kQ8Items : 1];
+  float4 rp[(kPrefetchQ8 && !kWaveQ8) ? kRopeItems : 1];
   auto fetch = [&](uint32_t kb) {
-    if constexpr (kPrefetchQ8) {
+    if constexpr (kPrefetchQ8 && !kWaveQ8) {
       const uint8_t* base = kb + kk < keys.n ? cache + (uint64_t) keys.row(kb + kk) * rb : nullptr;
 #pragma unroll
       for (uint32_t j = 0; j < kQ8Items; j++) {
@@ -214,20 +311,47 @@ __global__ __launch_bounds__(128 * G) void mla_mm_kernel(const float* qa, const 
       }
     }
   };
-  if constexpr (kPrefetchQ8)
-    if (q8) fetch(0);
+  if constexpr (kPrefetchQ8) {
+    if (use_wave_q8) {
+#if !defined(__CUDACC__)
+      fetch_wave(0);
+#endif
+    } else if (q8) {
+      fetch(0);
+    }
+  }
   for (uint32_t kb = 0; kb < keys.n; kb += kMlaKeys) {
     const uint32_t nt = keys.n - kb < kMlaKeys ? keys.n - kb : kMlaKeys;
     __syncthreads();
-    if (q8) {  // the fetched tile to LDS: a code times its d (exact in F32) to f16
-      const uint8_t* base = (!kPrefetchQ8 && kb + kk < keys.n) ? cache + (uint64_t) keys.row(kb + kk) * rb : nullptr;
+    if (use_wave_q8) {
+#if !defined(__CUDACC__)
+      if constexpr (kWaveQ8) {
+#pragma unroll
+        for (uint32_t pass = 0; pass < kWaveKeys; pass++) {
+          const uint32_t k = wid * kWaveKeys + pass;
+          if constexpr (kPrefetchQ8) {
+            mla_store_q8_wave_ks<kKRow>(wq[pass], k, lane, ks);
+          } else {
+            MlaQ8Wave tmp;
+            const uint8_t* base = (kb + k < keys.n) ? cache + (uint64_t) keys.row(kb + k) * rb : nullptr;
+            mla_load_q8_wave(base, lane, tmp);
+            mla_store_q8_wave_ks<kKRow>(tmp, k, lane, ks);
+          }
+        }
+        __syncthreads();
+        if constexpr (kPrefetchQ8)
+          if (kb + kMlaKeys < keys.n) fetch_wave(kb + kMlaKeys);
+      }
+#endif
+    } else if (q8) {  // the fetched tile to LDS: a code times its d (exact in F32) to f16
+      const uint8_t* base = (!(kPrefetchQ8 && !kWaveQ8) && kb + kk < keys.n) ? cache + (uint64_t) keys.row(kb + kk) * rb : nullptr;
 #pragma unroll
       for (uint32_t j = 0; j < kQ8Items; j++) {
         const uint32_t i = threadIdx.x + kT * j, b = i / kMlaKeys / 8, c = i / kMlaKeys % 8, d0 = b * 32 + 4 * c;
         if (b >= lb) continue;
         uint32_t cqv = 0;
         _Float16 dqv = (_Float16) 0.0f;
-        if constexpr (kPrefetchQ8) {
+        if constexpr (kPrefetchQ8 && !kWaveQ8) {
           cqv = cq[j], dqv = dq[j];
         } else if (base) {
           const uint8_t* blk = base + (uint64_t) b * 34;
@@ -236,30 +360,32 @@ __global__ __launch_bounds__(128 * G) void mla_mm_kernel(const float* qa, const 
         }
         uint32_t lo, hi;
         osmos_q8_dequant4_u32(cqv, osmos_f16_splat(__builtin_bit_cast(uint16_t, dqv)), lo, hi);
-        typedef _Float16 h2 __attribute__((ext_vector_type(2)));
-        const h2 v01 = __builtin_bit_cast(h2, lo), v23 = __builtin_bit_cast(h2, hi);
-        *(uint32_t*) (ks + kk * kMlaKRow + d0) = lo;
-        *(uint32_t*) (ks + kk * kMlaKRow + d0 + 2) = hi;
-        vt[(d0 + 0) * kMlaVRow + kk] = v01[0];
-        vt[(d0 + 1) * kMlaVRow + kk] = v01[1];
-        vt[(d0 + 2) * kMlaVRow + kk] = v23[0];
-        vt[(d0 + 3) * kMlaVRow + kk] = v23[1];
+        *(uint32_t*) (ks + kk * kKRow + d0) = lo;
+        *(uint32_t*) (ks + kk * kKRow + d0 + 2) = hi;
+        if constexpr (!MlaSmem<G>::kNoVt) {
+          typedef _Float16 h2 __attribute__((ext_vector_type(2)));
+          const h2 v01 = __builtin_bit_cast(h2, lo), v23 = __builtin_bit_cast(h2, hi);
+          vt[(d0 + 0) * kVRow + kk] = v01[0];
+          vt[(d0 + 1) * kVRow + kk] = v01[1];
+          vt[(d0 + 2) * kVRow + kk] = v23[0];
+          vt[(d0 + 3) * kVRow + kk] = v23[1];
+        }
       }
 #pragma unroll
       for (uint32_t j = 0; j < kRopeItems; j++) {
         const uint32_t d = (threadIdx.x + kT * j) / kMlaKeys;
         if (d >= r4) continue;
         float4 rv;
-        if constexpr (kPrefetchQ8) {
+        if constexpr (kPrefetchQ8 && !kWaveQ8) {
           rv = rp[j];
         } else {
           rv = base ? *(const float4*) (base + (uint64_t) lb * 34 + 16 * d) : make_float4(0, 0, 0, 0);
         }
-        _Float16* kp = ks + kk * kMlaKRow + latent + 4 * d;
+        _Float16* kp = ks + kk * kKRow + latent + 4 * d;
         kp[0] = (_Float16) rv.x, kp[1] = (_Float16) rv.y, kp[2] = (_Float16) rv.z, kp[3] = (_Float16) rv.w;
       }
       __syncthreads();
-      if constexpr (kPrefetchQ8)
+      if constexpr (kPrefetchQ8 && !kWaveQ8)
         if (kb + kMlaKeys < keys.n) fetch(kb + kMlaKeys);  // the next tile's loads in flight under this one's math
     } else {
       if (threadIdx.x < kMlaKeys) rows[threadIdx.x] = threadIdx.x < nt ? keys.row(kb + threadIdx.x) : -1;
@@ -272,8 +398,9 @@ __global__ __launch_bounds__(128 * G) void mla_mm_kernel(const float* qa, const 
         const _Float16 v[4] = {(_Float16) x.x, (_Float16) x.y, (_Float16) x.z, (_Float16) x.w};
 #pragma unroll
         for (int e = 0; e < 4; e++) {
-          ks[k2 * kMlaKRow + d + e] = v[e];
-          if (d + e < latent) vt[(d + e) * kMlaVRow + k2] = v[e];
+          ks[k2 * kKRow + d + e] = v[e];
+          if constexpr (!MlaSmem<G>::kNoVt)
+            if (d + e < latent) vt[(d + e) * kVRow + k2] = v[e];
         }
       }
       __syncthreads();
@@ -282,7 +409,16 @@ __global__ __launch_bounds__(128 * G) void mla_mm_kernel(const float* qa, const 
 #pragma unroll
     for (uint32_t i = 0; i < kMlaQc; i++) {
       const uint32_t c = wave + 4 * i;
-      if (c < nch) sacc = osmos_mma(qf[i], osmos_load_b_s_lds(ks + c * 16, kMlaKRow), sacc);
+      if (c < nch) {
+        osmos_fa qa_i;
+#if !defined(__CUDACC__)
+        if constexpr (kStreamQ16)
+          qa_i = *(const osmos_h16*) (qp16 + i * 64u);
+        else
+#endif
+          qa_i = qf[i];
+        sacc = osmos_mma(qa_i, osmos_load_b_s_lds(ks + c * 16, kKRow), sacc);
+      }
     }
 #pragma unroll
     for (int j = 0; j < 8; j++) sh.sp[grp][wave][j][lane] = sacc[j];
@@ -296,6 +432,11 @@ __global__ __launch_bounds__(128 * G) void mla_mm_kernel(const float* qa, const 
     }
     if constexpr (MlaSmem<G>::kAliased)
       __syncthreads();  // all waves in grp done reading sh.sp before writing aliased sh.ps
+    _Float16* ps_w;
+    if constexpr (MlaSmem<G>::kPsInKs)
+      ps_w = smem.kp.ps[wid];
+    else
+      ps_w = sh.ps[wid];
 #pragma unroll
     for (int r = 0; r < osmos_slots; r++) {
       float mx = -INFINITY;
@@ -309,26 +450,31 @@ __global__ __launch_bounds__(128 * G) void mla_mm_kernel(const float* qa, const 
         if (osmos_slot(j) == r) {
           const float pv = mn == -INFINITY ? 0.0f : expf(sv[j] - mn);
           sum += pv;
-          sh.ps[wid][osmos_acc_row(j) * kMlaVRow + osmos_acc_col(j)] = (_Float16) pv;
+          ps_w[osmos_acc_row(j) * kVRow + osmos_acc_col(j)] = (_Float16) pv;
         }
       alpha[r] = mn == -INFINITY ? 1.0f : expf(m[r] - mn);
       l[r] = l[r] * alpha[r] + osmos_row_sum(sum), m[r] = mn;
     }
     osmos_wave_barrier();
-    const osmos_fa pa = osmos_load_a_lds(sh.ps[wid], kMlaVRow);
+    const osmos_fa pa = osmos_load_a_lds(ps_w, kVRow);
 #pragma unroll
     for (uint32_t n = 0; n < HY4_MLA_MAX_LATENT / 64; n++) {
       if (n >= ot) break;
 #pragma unroll
       for (int j = 0; j < 8; j++) o[n][j] *= alpha[osmos_slot(j)];
-      o[n] = osmos_mma(pa, osmos_load_b_s_lds(vt + (wave * ot + n) * 16 * kMlaVRow, kMlaVRow), o[n]);
+#if !defined(__CUDACC__)
+      if constexpr (MlaSmem<G>::kNoVt)
+        o[n] = osmos_mma(pa, mla_load_v_from_ks<kKRow>(ks, (wave * ot + n) * 16u, lane), o[n]);
+      else
+#endif
+        o[n] = osmos_mma(pa, osmos_load_b_s_lds(vt + (wave * ot + n) * 16 * kVRow, kVRow), o[n]);
     }
     osmos_wave_barrier();
   }
   if constexpr (O16) {  // o_lat's values f16: two tiles at a time through the LDS (K's, read out), a head's 32 values a
     // 64-byte line in one store's lanes (2-byte stores do not combine, and part lines cost the memory a masked write)
     __syncthreads();
-    static_assert(4 * G * kMlaKeys * 32 <= kMlaKeys * kMlaKRow, "K's LDS holds every wave's two tiles");
+    static_assert(4 * G * kMlaKeys * 32 <= kMlaKeys * kKRow, "K's LDS holds every wave's two tiles");
     _Float16* e = ks + wid * (kMlaKeys * 32);
     float f[8], inv[8];
 #pragma unroll
