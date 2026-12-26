@@ -7,7 +7,7 @@ Pushes **AMD Strix Halo (`gfx1151`)** lossless `Hy4.1-flash-INT4` prefill past `
 ### Hy4 API & Chat Parser (`tools/api/request_family.c`, `src/text/chat_hy4_parse.c`, `tests/{test_chat_hy4.c,test_api_safety.c}`)
 
 - **Standard OpenAI `reasoning_effort` aliasing on Hy4 (`tools/api/request_family.c`):**
-  - Maps standard OpenAI effort values `"low"` and `"medium"` cleanly onto Hy4's native thinking-on mode (`"high"`) and `"minimal"` onto `"none"` (matching `m5`/`q4x` client ergonomics without breaking native `"none"`/`"high"`).
+  - Maps standard OpenAI effort values `"minimal"`, `"low"`, and `"medium"` cleanly onto Hy4's native thinking-on mode (`"high"`), and `"xhigh"`/`"max"` onto `"max"` (Hy4.0) or `"high"` (Hy4.1), matching `m5`/`q4x` client ergonomics without breaking native `"none"`/`"no_think"`/`"high"`.
 - **Trailing whitespace after `<tool_call>` blocks (`src/text/chat_hy4_parse.c`):**
   - Allows trailing whitespace after closing `</tool_call>` tags instead of dropping parsed tool calls into raw content text; covered by unit tests in `tests/test_chat_hy4.c` and `tests/test_api_safety.c`.
 

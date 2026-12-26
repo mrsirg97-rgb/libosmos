@@ -214,7 +214,10 @@ __device__ __attribute__((always_inline)) inline void group_gemm_body(
   const _Float16* x16 = x16a + (xoff ? xoff[m] : 0u);
   const uint32_t row0 = blockIdx.x * BM, c0 = bz * BN;
   if (row0 >= rows || c0 >= n) return;  // the whole block: past the matrix's rows or its tokens
-  const int wave = threadIdx.x / kWave, lane_r = threadIdx.x & 15;
+  const int wave = threadIdx.x / kWave;
+#if !defined(__CUDACC__)
+  const int lane_r = threadIdx.x & 15;
+#endif
   const int wr = wave / WC, wc = wave % WC;
   const _Float16* xb[RN];
   bool live[RN];

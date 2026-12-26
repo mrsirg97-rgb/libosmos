@@ -585,9 +585,20 @@ bool hy4_engram_reader(Hy4Forward *f, const int *fds, char *err)
   f->eg_rs = (RowStream){f->eg_read, fd, f->eg_off, f->eg_stage, f->eg_row_bytes, 0, 0, false};
   if (!ok)
     return gpu_fail_alloc(f->ledger, err, "out of memory (the Engram rows' buffers)");
-#if defined(__linux__)
-  if (f->whole)
-    (void)posix_fadvise(fd, (off_t)t->offset, (off_t)t->bytes, POSIX_FADV_RANDOM);
-#endif
   return true;
+}
+
+void hy4_engram_advise_random(const Hy4Forward *f)
+{
+#if defined(__linux__)
+  if (!f || !f->eg_read || f->eg_rs.fd < 0 || !f->w || !f->w->engram_table)
+    return;
+  for (uint32_t d = 0; d < f->n_stages; d++)
+    if (!f->stages[d] || !f->stages[d]->whole)
+      return;
+  const GgufTensor *t = f->w->engram_table;
+  (void)posix_fadvise(f->eg_rs.fd, (off_t)t->offset, (off_t)t->bytes, POSIX_FADV_RANDOM);
+#else
+  (void)f;
+#endif
 }

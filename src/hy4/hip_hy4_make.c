@@ -457,7 +457,10 @@ Hy4Forward *hy4_forward_create(const Hy4Weights *w, const int *fds, const Hy4Opt
       (void)hipSetDevice(f->device_id);
   }
   if (ok)
+  {
+    hy4_engram_advise_random(f);
     f->identity = compute_identity(f);
+  }
   if (!ok)
     return hy4_forward_destroy(f), (err && !*err ? osmos_fail(err, "the forward not made") : false), NULL;
   return f;

@@ -1372,7 +1372,7 @@ extern "C" bool ops_gather_sum(float* y, const float* src, const int32_t* idx, u
 extern "C" bool ops_gather_sum_x16(float* y, const float* src, const int32_t* idx, uint32_t m, uint32_t n, uint32_t dim,
                                    void* x16, int32_t* overflow, void* stream) {
   if (!src || !idx || !m || !n || n > MM_X16_ROWS_MAX || !dim || dim % mm::kTile || !x16 || !overflow ||
-      (uintptr_t) src % 16 || (y && (uintptr_t) y % 16))
+      (uintptr_t) src % 16 || (uintptr_t) x16 % 8 || (y && (uintptr_t) y % 16))
     return false;
   const uint32_t d4 = dim >> 2, rows = tiles(n);
   const uint32_t bs = (d4 >= 128u && (d4 % 128u == 0u) && (d4 % 256u != 0u)) ? 128u : gather_block(d4);

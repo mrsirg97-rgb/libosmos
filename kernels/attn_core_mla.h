@@ -218,7 +218,9 @@ __global__ __launch_bounds__(128 * G) void mla_mm_kernel(const float* qa, const 
   // On HIP Q16=true, f16.q is only 18.4 KB/group (100% L0/L1 cache hit); streaming Q saves 72 VGPRs -> VGPRs <= 192
   // (2x occupancy: 2 WGs/WGP on G=4, 3 WGs/WGP + kPrefetchQ8=true on G=2!).
   constexpr bool kStreamQ16 = !osmos_cuda && Q16;
+#if !defined(__CUDACC__)
   const _Float16* qp16 = kStreamQ16 ? (f16.q + ((uint64_t) t * heads + h0 + lane % 16) * row + wave * 16) : nullptr;
+#endif
   osmos_fa qf[kStreamQ16 ? 1 : kMlaQc];
 #if defined(__HIP__)
   if constexpr (!kStreamQ16) {
@@ -269,11 +271,11 @@ __global__ __launch_bounds__(128 * G) void mla_mm_kernel(const float* qa, const 
   // for Q16=false, G=2 keeps kPrefetchQ8=false (G=4 stays true).
   constexpr bool kPrefetchQ8 = osmos_cuda ? (G >= 2) : (G >= 4 || (G == 2 && kStreamQ16));
   constexpr bool kWaveQ8 = MlaSmem<G>::kNoVt;
-  constexpr uint32_t kWaveKeys = (G == 4) ? 1u : 2u;
   constexpr uint32_t kQ8Items = kMlaKeys * (HY4_MLA_MAX_LATENT / 32) * 8 / kT, kRopeItems = (kMlaKeys * 16 + kT - 1) / kT;
   const uint32_t lb = latent / 32, r4 = rope_dim / 4, kk = threadIdx.x % kMlaKeys;
   const bool use_wave_q8 = kWaveQ8 && q8 && latent == 512u && rope_dim == 64u;
 #if !defined(__CUDACC__)
+  constexpr uint32_t kWaveKeys = (G == 4) ? 1u : 2u;
   MlaQ8Wave wq[(kWaveQ8 && kPrefetchQ8) ? kWaveKeys : 1];
   auto fetch_wave = [&](uint32_t kb) {
     if constexpr (kWaveQ8 && kPrefetchQ8) {

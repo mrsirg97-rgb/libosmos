@@ -390,8 +390,8 @@ bool hy4_layer(Hy4Forward *f, const Hy4Run *run, uint32_t runs, uint32_t n, int 
                             hy4_mm_ok(f, L->gate, (uint32_t)g->n_heads[l] * (uint32_t)g->v_dim, D);
   const bool attn_xn = f->probe || (!sw && (!hy4_mm_ok(f, L->ix_k, (uint32_t)g->ix_dim, D) ||
                                             !hy4_mm_ok(f, L->ix_proj, (uint32_t)g->ix_heads, D)));
-  const bool attn_x16_in_xn = attn_mm_base && n > HY4_ATTN_CHUNK && n <= f->chunk_tokens && n >= MM_TILE && !attn_xn &&
-                              attn_chunks_aligned(f, run, runs, n);
+  const bool attn_x16_in_xn = attn_mm_base && n > HY4_ATTN_CHUNK && n <= f->chunk_tokens && n <= f->x16_tokens &&
+                              n >= MM_TILE && !attn_xn && attn_chunks_aligned(f, run, runs, n);
   const bool attn_x16 = (attn_mm_base && n <= HY4_ATTN_CHUNK && n <= f->x16_tokens) || attn_x16_in_xn;
   const bool ffn_x16 =
       read && n <= f->x16_tokens && !(D % MM_TILE) &&

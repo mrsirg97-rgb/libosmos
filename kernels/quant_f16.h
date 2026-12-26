@@ -316,7 +316,9 @@ __device__ inline h8 fp8_128_chunk_h(const uint8_t* b, int k, uint32_t du, uint3
 #else
   const uint32_t nan = (((q0 & 0x7F7F7F7Fu) + 0x01010101u) | ((q1 & 0x7F7F7F7Fu) + 0x01010101u)) & 0x80808080u;
   if (nan || exp_d < 16u || exp_d > 238u) return fp8_128_chunk_slow_raw(du, q0, q1);
+#if !defined(__CUDACC__)
   if (__builtin_expect(fp8_128_pk_ok(du, exp_d), 1)) return fp8_128_words_pk_h(q0, q1, (_Float16) d256);
+#endif
   return fp8_128_words_h(q0, q1, d256);
 #endif
 }
@@ -1269,11 +1271,14 @@ __device__ __attribute__((always_inline)) inline void decode_hn(const uint8_t* b
 #else
     const uint32_t exp_d = (du >> 23) & 0xFFu;
     const float d256 = __uint_as_float(du + (8u << 23));
+#if !defined(__CUDACC__)
     if (__builtin_expect((nan & 0x80808080u) == 0u && fp8_128_pk_ok(du, exp_d), 1)) {
       const _Float16 d256_h = (_Float16) d256;
 #pragma unroll
       for (int i = 0; i < N; i++) out[i] = fp8_128_words_pk_h(q[2 * i], q[2 * i + 1], d256_h);
-    } else if ((nan & 0x80808080u) || exp_d < 16u || exp_d > 238u) {
+    } else
+#endif
+    if ((nan & 0x80808080u) || exp_d < 16u || exp_d > 238u) {
 #pragma unroll
       for (int i = 0; i < N; i++) out[i] = fp8_128_chunk_slow_raw(du, q[2 * i], q[2 * i + 1]);
     } else {
@@ -1652,11 +1657,14 @@ struct RawRun<kFP8_128, 4> {
     for (int i = 0; i < 8; i++) nan |= ((q[i] & 0x7F7F7F7Fu) + 0x01010101u);
     const uint32_t exp_d = (du >> 23) & 0xFFu;
     const float d256 = __uint_as_float(du + (8u << 23));
+#if !defined(__CUDACC__)
     if (__builtin_expect((nan & 0x80808080u) == 0u && fp8_128_pk_ok(du, exp_d), 1)) {
       const _Float16 d256_h = (_Float16) d256;
 #pragma unroll
       for (int i = 0; i < 4; i++) out[i] = fp8_128_words_pk_h(q[2 * i], q[2 * i + 1], d256_h);
-    } else if (__builtin_expect((nan & 0x80808080u) || exp_d < 16u || exp_d > 238u, 0)) {
+    } else
+#endif
+    if (__builtin_expect((nan & 0x80808080u) || exp_d < 16u || exp_d > 238u, 0)) {
 #pragma unroll
       for (int i = 0; i < 4; i++) out[i] = fp8_128_chunk_slow_raw(du, q[2 * i], q[2 * i + 1]);
     } else {
