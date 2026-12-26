@@ -636,6 +636,9 @@ bool anthropic_request_read_with(const Json *body, const Dialect *d, bool fill_o
   {
     if (oc->type != JSON_OBJECT)
       return osmos_fail(err, "output_config: must be an object");
+    const Json *fmt = json_get(oc, "format");
+    if (fmt && fmt->type != JSON_NULL)
+      return osmos_fail(err, "output_config.format: structured outputs are not supported on /v1/messages");
     const Json *ef = json_get(oc, "effort");
     if (ef && ef->type != JSON_NULL)
     {

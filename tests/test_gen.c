@@ -190,6 +190,7 @@ int main(void)
         "GEN 32 think_budget=8 think_force=99 1",
         "GEN 32 think_close=99 think_force=99 1",
         "GEN 32 think_budget=8 think_close=99 think_force=99 think_multi=1 1",
+        "GEN 32 think_budget=8 think_close=99 think_force=99 think_multi=1 think_force2=99 1",
         "GEN 32 think_budget=8 think_close=99 think_force=99 think_force2=99 1",
         "GEN 32 think_budget=8 think_close=99 think_force=99 think_multi=2 1",
         "GEN 32 think_budget=8 think_close=99 think_force= 1",

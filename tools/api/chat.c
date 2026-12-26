@@ -128,6 +128,8 @@ static int32_t *with_images(Api *a, int client_fd, int32_t *ids, size_t *n, unsi
     const LimitStatus ls = check_prompt_limit(&a->engine, total, lim_out, NULL, NULL, err);
     if (ls != LIM_OK)
     {
+      if (ls == LIM_OVER)
+        *n = total;
       *err_kind = ls == LIM_LOADING ? IMG_LOADING : ls == LIM_OVER ? IMG_OVER : IMG_SERVER_ERR;
       return free(ids), NULL;
     }
@@ -330,6 +332,8 @@ ChatPrepErr chat_prepare(Api *a, int client_fd, Request *rq, bool count_only, Ru
     else if ((rq->max_tokens && n + rq->max_tokens > lim) || (!rq->max_tokens && kvt && kvt < ctx))
       rq->max_tokens = (unsigned)(lim - n);
   }
+  if (ids && think.budget && !think.n_open && !dialect_prompt_opened_think(a->d, a->tok, ids, n))
+    memset(&think, 0, sizeof think), think.close = -1, think.ban = -1;
   const Sampling samp = {rq->temperature, rq->top_p, rq->min_p, rq->seed, rq->top_k};
   const GenThink *tp = think.budget ? &think : NULL;
   Run *r = !ids ? NULL

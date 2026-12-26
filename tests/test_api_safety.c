@@ -2781,6 +2781,7 @@ static void test_anthropic_api(void)
       "{\"model\":\"m\",\"max_tokens\":64,\"tool_choice\":{\"type\":\"any\"},\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
       "{\"model\":\"m\",\"max_tokens\":64,\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"url\",\"url\":\"https://x/y.png\"}}]}]}",
       "{\"model\":\"m\",\"max_tokens\":64,\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"bad type\",\"data\":\"AA\"}}]}]}",
+      "{\"model\":\"m\",\"max_tokens\":64,\"output_config\":{\"format\":{\"type\":\"json_schema\"}},\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
   };
   for (size_t i = 0; i < sizeof bad_cases / sizeof *bad_cases; i++)
   {
@@ -2809,11 +2810,12 @@ static void test_anthropic_api(void)
     json_free(b);
   }
 
-  /* 6) Route-level Anthropic error envelopes on 401/403/405 */
+  /* 6) Route-level Anthropic error envelopes on 401/403/404/405/413 */
   {
     Api a;
     memset(&a, 0, sizeof a);
     a.loopback = true;
+    a.body_max = 1024;
     snprintf(a.api_key, sizeof a.api_key, "anth-secret");
     char resp[4096];
     run_route_probe_eof(&a, "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nx-api-key: wrong\r\nContent-Length: 2\r\n\r\n{}",
@@ -2825,8 +2827,30 @@ static void test_anthropic_api(void)
     run_route_probe_eof(&a, "GET /v1/messages HTTP/1.1\r\nHost: localhost\r\nx-api-key: anth-secret\r\n\r\n",
                         resp, sizeof resp);
     assert(strstr(resp, "405 ") && strstr(resp, "Allow: POST") && strstr(resp, "\"type\": \"error\""));
+    run_route_probe_eof(&a, "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nx-api-key: anth-secret\r\nContent-Length: 999999999\r\n\r\n",
+                        resp, sizeof resp);
+    assert(strstr(resp, "413 ") && strstr(resp, "\"type\": \"error\"") && strstr(resp, "\"request_too_large\""));
+    run_route_probe_eof(&a, "POST /v1/messages/unknown HTTP/1.1\r\nHost: localhost\r\nx-api-key: anth-secret\r\nContent-Length: 2\r\n\r\n{}",
+                        resp, sizeof resp);
+    assert(strstr(resp, "404 ") && strstr(resp, "\"type\": \"error\"") && strstr(resp, "\"not_found_error\""));
   }
-  printf("  Anthropic /v1/messages translation, budget-oom safety & error envelopes ok\n");
+  /* 7) Prompt-opened thinking detection prevents stray </think> on pre-closed assistant continuations */
+  {
+    Tokenizer *tok = make_synth_ds_tokenizer();
+    const int32_t id_open = tokenizer_find(tok, "<think>");
+    const int32_t id_close = tokenizer_find(tok, "</think>");
+    assert(id_open >= 0 && id_close >= 0);
+    const int32_t opened_ids[] = {10, 11, id_open};
+    const int32_t opened_nl_ids[] = {10, 11, id_open, 12};
+    const int32_t prefill_ids[] = {10, id_open, 20, id_close, 30, 31};
+    const int32_t sys_only_ids[] = {10, 11, 12};
+    assert(dialect_prompt_opened_think(ds, tok, opened_ids, 3));
+    assert(dialect_prompt_opened_think(ds, tok, opened_nl_ids, 4));
+    assert(!dialect_prompt_opened_think(ds, tok, prefill_ids, 6));
+    assert(!dialect_prompt_opened_think(ds, tok, sys_only_ids, 3));
+    tokenizer_destroy(tok);
+  }
+  printf("  Anthropic /v1/messages translation, budget-oom safety, prompt-open & error envelopes ok\n");
 }
 
 int main(void)

@@ -344,9 +344,9 @@ bool gen_parse(char *line, Gen *g, char *why, size_t wn)
     if (!(seen & KEY_THINK_BUDGET) || !(seen & KEY_THINK_CLOSE) || !(seen & KEY_THINK_FORCE))
       return scan_rid_rest(save, g), gen_free(g),
              snprintf(why, wn, "think_budget= requires think_close= and think_force= (and vice versa)"), false;
-    if (g->think_multi && !(seen & KEY_THINK_FORCE2))
+    if (g->think_multi && (!(seen & KEY_THINK_FORCE2) || !(seen & KEY_THINK_OPEN)))
       return scan_rid_rest(save, g), gen_free(g),
-             snprintf(why, wn, "think_multi=1 requires think_force2="), false;
+             snprintf(why, wn, "think_multi=1 requires think_force2= and think_open="), false;
     if ((seen & KEY_THINK_FORCE2) && !g->think_multi)
       return scan_rid_rest(save, g), gen_free(g),
              snprintf(why, wn, "think_force2= requires think_multi=1"), false;

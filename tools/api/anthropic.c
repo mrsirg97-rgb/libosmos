@@ -33,6 +33,7 @@ typedef struct AnthropicStream
   size_t prompt_n;
   unsigned cached;
   bool msg_started;
+  bool err_sent;
   int next_index;
   AnthBlockKind open_kind;
   int open_index;
@@ -49,10 +50,23 @@ static const char *anth_stop_reason(const Run *r, const Json *m)
   return "end_turn";
 }
 
+static void anth_emit_oom_once(Answer *s, AnthropicStream *as)
+{
+  if (s->opened && !as->err_sent)
+  {
+    as->err_sent = true;
+    (void)http_stream_named_event(s->fd, "error", ANTH_OOM_SSE, sizeof ANTH_OOM_SSE - 1);
+  }
+}
+
 static bool anth_send_event(Answer *s, AnthropicStream *as, const char *ev_name)
 {
   if (as->buf.oom)
-    return s->gone = s->oom = true, false;
+  {
+    s->gone = s->oom = true;
+    anth_emit_oom_once(s, as);
+    return false;
+  }
   if (http_stream_named_event(s->fd, ev_name, as->buf.p, as->buf.n))
     s->wrote_any = true;
   else
@@ -149,7 +163,7 @@ static void anth_on_delta(Answer *s, Phase phase, const char *p, size_t n)
     char t[160];
     snprintf(t, sizeof t,
              want == ANTH_BLK_THINKING
-                 ? "{\"type\": \"content_block_start\", \"index\": %d, \"content_block\": {\"type\": \"thinking\", \"thinking\": \"\"}}"
+                 ? "{\"type\": \"content_block_start\", \"index\": %d, \"content_block\": {\"type\": \"thinking\", \"thinking\": \"\", \"signature\": \"\"}}"
                  : "{\"type\": \"content_block_start\", \"index\": %d, \"content_block\": {\"type\": \"text\", \"text\": \"\"}}",
              as->open_index);
     json_puts(&as->buf, t);
@@ -174,11 +188,21 @@ static bool anth_on_ping(Answer *s)
   AnthropicStream *as = s->proto_ctx;
   if (!as || s->gone)
     return false;
-  if (s->has_pp && !as->msg_started)
+  if (!as->msg_started && !s->has_pp)
+  {
+    if (!anth_ensure_http_open(s, as))
+      return false;
+    if (http_stream_comment(s->fd))
+    {
+      s->wrote_any = true;
+      return true;
+    }
+    s->gone = true;
+    return false;
+  }
+  if (!as->msg_started)
     if (!anth_ensure_msg_start(s, as, s->reused))
       return false;
-  if (!anth_ensure_http_open(s, as))
-    return false;
   static const char kPing[] = "{\"type\": \"ping\"}";
   if (http_stream_named_event(s->fd, "ping", kPing, sizeof kPing - 1))
   {
@@ -212,6 +236,8 @@ static void anth_dump_tool_input(JsonBuf *b, const Json *args, size_t budget)
     Json *parsed = json_parse_within(args->s, args->len, budget, NULL, jerr);
     if (parsed && parsed->type == JSON_OBJECT)
       json_dump(b, parsed);
+    else if (!parsed && (strstr(jerr, "out of memory") || strstr(jerr, "memory budget")))
+      b->oom = true;
     else
       json_puts(b, "{}");
     json_free(parsed);
@@ -224,8 +250,8 @@ static void anth_stream_end(Answer *s, AnthropicStream *as, const Run *r, const 
 {
   if (s->gone)
   {
-    if (s->oom && s->opened)
-      http_stream_named_event(s->fd, "error", ANTH_OOM_SSE, sizeof ANTH_OOM_SSE - 1);
+    if (s->oom)
+      anth_emit_oom_once(s, as);
     return;
   }
   if (!anth_ensure_msg_start(s, as, r->reused) || !anth_close_block(s, as))
@@ -259,7 +285,7 @@ static void anth_stream_end(Answer *s, AnthropicStream *as, const Run *r, const 
     {
       free(ab.p);
       s->gone = s->oom = true;
-      http_stream_named_event(s->fd, "error", ANTH_OOM_SSE, sizeof ANTH_OOM_SSE - 1);
+      anth_emit_oom_once(s, as);
       return;
     }
     as->buf.n = 0, as->buf.oom = false;
@@ -495,7 +521,7 @@ void api_anthropic_messages(Api *a, Http *h)
     {
       engine_mark_error(&a->engine, r);
       if (rq.stream && s.opened)
-        http_stream_named_event(h->fd, "error", ANTH_OOM_SSE, sizeof ANTH_OOM_SSE - 1);
+        anth_emit_oom_once(&s, &as);
       else
         http_error(h, 500, "out of memory");
     }

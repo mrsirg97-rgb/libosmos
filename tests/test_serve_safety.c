@@ -2240,7 +2240,7 @@ static void test_thinking_budget(void)
     free(o);
   }
 
-  /* 7) Vocab upper-bound validation rejects out-of-range think_* IDs */
+  /* 7) Vocab upper-bound validation rejects out-of-range think_* IDs and EOS inside think_force */
   {
     Osmos eng = {.kv_pages = 8, .kv_page_tokens = 512, .vocab = 100, .next_tok = 1};
     const char *in = "GEN 8 rid=1 think_budget=2 think_close=50 think_force=150 5,6,7\n";
@@ -2248,8 +2248,56 @@ static void test_thinking_budget(void)
     char *o = run_session(&eng, 1, true, in, strlen(in), 0, 1, &rc);
     assert(rc == 0 && strstr(o, "ERR 1 think_* token id past the vocabulary") != NULL);
     free(o);
+    const char *in_eos = "GEN 8 rid=1 think_budget=2 think_close=50 think_force=50,1 5,6,7\n";
+    o = run_session(&eng, 1, true, in_eos, strlen(in_eos), 0, 1, &rc);
+    assert(rc == 0 && strstr(o, "ERR 1 ") != NULL);
+    free(o);
   }
-  printf("  thinking budget (prompt-open, budget=1, exact-close, spec cut+rollback, ban+multi+force2, kv-strip, limit, vocab) ok\n");
+
+  /* 8) Large think_budget > INT_MAX+1 in round_lane_cap must not wrap negative or bypass draft cap */
+  {
+    const int32_t psc[] = {10, 11, 12, 13, 14, 1};
+    Osmos eng = {.kv_pages = 8,
+                 .kv_page_tokens = 512,
+                 .block = 4,
+                 .draft_cnt = 4,
+                 .draft_toks = {11, 12, 13, 14},
+                 .pos_script = psc,
+                 .pos_script_n = 6,
+                 .pos_script_base = 3};
+    const char *in = "GEN 16 rid=1 spec=1 think_budget=2147483649 think_close=50 think_force=50 5,6,7\n";
+    int rc = -1;
+    char *o = run_session(&eng, 1, true, in, strlen(in), 1, 0, &rc);
+    int32_t got[16];
+    int ng = 0;
+    extract_toks(o, 1, got, &ng, 16);
+    const int32_t want[] = {10, 11, 12, 13, 14, 1};
+    assert(rc == 0 && ng == 6 && memcmp(got, want, sizeof want) == 0);
+    free(o);
+  }
+
+  /* 9) think_multi=1 keeps enforcing budget on a 3rd thinking block via think_force2 */
+  {
+    const int32_t sc[] = {10, 20, 10, 10, 1};
+    const int32_t ex[] = {60, 70, 80};
+    Osmos eng = {.kv_pages = 8,
+                 .kv_page_tokens = 512,
+                 .script = sc,
+                 .script_n = 5,
+                 .except_script = ex,
+                 .except_script_n = 3};
+    const char *in = "GEN 32 rid=1 think_budget=1 think_close=50 think_open=10 "
+                     "think_force=50,51 think_multi=1 think_force2=50,52 5,6,7\n";
+    int rc = -1;
+    char *o = run_session(&eng, 1, true, in, strlen(in), 1, 0, &rc);
+    int32_t got[32];
+    int ng = 0;
+    extract_toks(o, 1, got, &ng, 32);
+    const int32_t want[] = {10, 20, 50, 51, 60, 10, 50, 52, 70, 10, 50, 52, 80, 1};
+    assert(rc == 0 && ng == 14 && memcmp(got, want, sizeof want) == 0 && eng.except_calls == 3);
+    free(o);
+  }
+  printf("  thinking budget (prompt-open, budget=1, exact-close, spec cut+rollback, ban+multi+force2+3rd, kv-strip, limit, large-budget, vocab+eos) ok\n");
 }
 
 int main(void)

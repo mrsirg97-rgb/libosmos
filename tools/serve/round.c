@@ -246,7 +246,7 @@ static void settle_forced(Multi *m, const Entry *e, const int32_t *toks, const i
     emit_tok_q(m, ln, toks[e->off + i]), ln->produced++, ln->think_force_pos++, *emitted = true;
   if (e->k == (int)e->rem_force)
   {
-    if (ln->g.think_multi && !ln->think_forced_once)
+    if (ln->g.think_multi)
       ln->think_forced_once = true, ln->think_st = THINK_WAIT, ln->think_match = 0;
     else
       ln->think_st = THINK_OFF;
@@ -303,9 +303,9 @@ void round_all(Multi *m)
     if (f > left)
       f = left > 0 ? (int)left : 0;
     const uint32_t pos = (uint32_t)oseq_position(ln->c->s);
-    const int ctx_left = pos + 2 < sv->max_ctx ? (int)(sv->max_ctx - pos - 2) : 0;
-    if (f > ctx_left)
-      f = ctx_left;
+    const uint32_t ctx_left = pos + 2 < sv->max_ctx ? sv->max_ctx - pos - 2 : 0;
+    if ((uint32_t)f > ctx_left)
+      f = (int)ctx_left;
     if ((uint32_t)f > slack)
       f = (int)slack;
     if (f > 0 && m->kv_pages)

@@ -70,6 +70,7 @@ typedef struct Dialect
   const char *off_effort; /* dialect-specific off effort alias besides "none" ("off", "no_think", or NULL) */
   const HchatTokens *hy4; /* per-instance Hy4 template tokens (owned by DialectStore; NULL for static dialects) */
   ThinkForceKind think_kind; /* dialect's thinking-budget open/close/force token strategy */
+  const char *think_start;   /* prompt-opened reasoning start token (for pre-closed continuation detection), or NULL */
 } Dialect;
 
 /* caller-owned storage for template-derived dialects (Hy4-flash): eliminates process-global mutable dialect state */
@@ -87,6 +88,8 @@ const Dialect *dialect_resolve(const char *arch, const char *pre, const char *tm
 const Dialect *dialect_of(const char *arch, const char *pre, const char *tmpl);
 /* resolve per-request thinking budget token IDs for osmos-serve's GEN line (no-op with budget=0 when unset) */
 bool dialect_think_budget(const Dialect *d, const Tokenizer *tok, const Request *r, GenThink *out, char err[OSMOS_ERR]);
+/* for prompt-opened dialects (n_open == 0): true iff rendered prompt ids end inside an unclosed think_start block */
+bool dialect_prompt_opened_think(const Dialect *d, const Tokenizer *tok, const int32_t *ids, size_t n);
 
 /* family request readers (request_ds.c, request_family.c) */
 bool request_ds(const Dialect *d, const Json *body, Request *r, char err[OSMOS_ERR]);

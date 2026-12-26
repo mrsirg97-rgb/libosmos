@@ -456,10 +456,10 @@ static bool think_ids_valid(const Server *sv, const Gen *g)
     if (g->think_open[i] < 0 || (uint32_t)g->think_open[i] >= sv->vocab)
       return false;
   for (uint8_t i = 0; i < g->n_think_force; i++)
-    if (g->think_force[i] < 0 || (uint32_t)g->think_force[i] >= sv->vocab)
+    if (g->think_force[i] < 0 || (uint32_t)g->think_force[i] >= sv->vocab || server_eos(sv, g->think_force[i]))
       return false;
   for (uint8_t i = 0; i < g->n_think_force2; i++)
-    if (g->think_force2[i] < 0 || (uint32_t)g->think_force2[i] >= sv->vocab)
+    if (g->think_force2[i] < 0 || (uint32_t)g->think_force2[i] >= sv->vocab || server_eos(sv, g->think_force2[i]))
       return false;
   return true;
 }

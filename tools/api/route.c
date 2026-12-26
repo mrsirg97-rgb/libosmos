@@ -248,6 +248,16 @@ static void refuse_early(const Http *h, HttpHead *rd, int status, const char *ms
   http_head_free(rd);
 }
 
+static bool is_anthropic_path(const char *raw_path)
+{
+  static const char kPfx[] = "/v1/messages";
+  const size_t n = sizeof kPfx - 1;
+  if (!raw_path || strncmp(raw_path, kPfx, n))
+    return false;
+  const char c = raw_path[n];
+  return c == 0 || c == '/' || c == '?';
+}
+
 void server_handle_conn(Api *a, Http *h)
 {
   char err[OSMOS_ERR] = "";
@@ -263,6 +273,8 @@ void server_handle_conn(Api *a, Http *h)
     const uint64_t seq = atomic_fetch_add_explicit(&a->next_req_id, 1, memory_order_relaxed) + 1;
     snprintf(h->req_id, sizeof h->req_id, "req-%s%" PRIu64, a->boot_tag, seq);
   }
+  if (h->path[0])
+    h->anthropic = is_anthropic_path(h->path);
   if (status)
   {
     http_error(h, status, err);
@@ -277,7 +289,7 @@ void server_handle_conn(Api *a, Http *h)
   if (q)
     *q = 0;
   const RouteKind route = classify_route(path);
-  h->anthropic = route == ROUTE_MESSAGES || route == ROUTE_COUNT_TOKENS;
+  h->anthropic = is_anthropic_path(path);
   if (!h->host[0])
     return refuse_early(h, &rd, 400, "no Host header (HTTP/1.1 requires one)", NULL, NULL, NULL);
   if ((a->loopback || a->n_allow_hosts > 0) && !host_ours(a, h->host))

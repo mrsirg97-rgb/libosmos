@@ -294,6 +294,7 @@ static const Dialect *hy4_of(const char *tmpl, DialectStore *store)
       .off_effort = "no_think",
       .hy4 = &store->hy4_t,
       .think_kind = THINK_FORCE_TIGHT,
+      .think_start = store->hy4_t.think,
   };
   return refused_within_cap(&store->custom) ? &store->custom : NULL;
 }
@@ -301,27 +302,28 @@ static const Dialect *hy4_of(const char *tmpl, DialectStore *store)
 static const Dialect kDialects[] = {
     {"deepseek41", CHAT_EOS, NULL, CHAT_THINK_END, CHAT_CALLS_START, false, chat_refused, request_ds, ds_render,
      ds_parse, ds_drops, CHAT_THINK_END, NULL, NULL, ds_loose, NULL, false, false, true, NULL, NULL, NULL,
-     THINK_FORCE_TIGHT},
+     THINK_FORCE_TIGHT, CHAT_THINK},
     {"qwen4exp", QCHAT_EOS, NULL, QCHAT_THINK_END, QCHAT_CALL_OPEN, true, qchat_refused, request_qwen, qwen_render,
      qwen_parse, qwen_drops, QCHAT_THINK_END, NULL, NULL, qwen_loose, NULL, true, true, false, QCHAT_IMAGE_PAD, NULL,
-     NULL, THINK_FORCE_NL2},
+     NULL, THINK_FORCE_NL2, CHAT_THINK},
     {"lfm3", LCHAT_EOS, NULL, QCHAT_THINK_END, QCHAT_CALL_OPEN, true, lchat_refused, request_lfm3, lfm3_render,
      lfm3_parse, qwen_drops, QCHAT_THINK_END, NULL, NULL, lfm3_loose, NULL, false, true, false, NULL, NULL, NULL,
-     THINK_FORCE_TIGHT},
+     THINK_FORCE_TIGHT, CHAT_THINK},
     {"minicpm5_moe", MCHAT_EOS, MCHAT_EOS2, QCHAT_THINK_END, MCHAT_CALL_OPEN, true, mchat_refused, request_mc5,
      mc5_render, mc5_parse, NULL, QCHAT_THINK_END, NULL, NULL, mc5_loose, NULL, false, false, false, NULL, NULL, NULL,
-     THINK_FORCE_NL2},
+     THINK_FORCE_NL2, CHAT_THINK},
     {"inkling2", ICHAT_EOS, NULL, ICHAT_END, ICHAT_CALL, false, ichat_refused, request_ink2, ink2_render, ink2_parse,
-     NULL, NULL, ink2_header, ICHAT_END, ink2_loose, NULL, false, false, false, NULL, NULL, NULL, THINK_FORCE_INK2},
+     NULL, NULL, ink2_header, ICHAT_END, ink2_loose, NULL, false, false, false, NULL, NULL, NULL, THINK_FORCE_INK2,
+     NULL},
     {"inkling2_loop", ICHAT_EOS, NULL, ICHAT_END, ICHAT_CALL, false, ichat_refused, request_ink2, ink2_render,
      ink2_parse, NULL, NULL, ink2_header, ICHAT_END, ink2_loose, NULL, false, false, false, NULL, NULL, NULL,
-     THINK_FORCE_INK2},
+     THINK_FORCE_INK2, NULL},
     {"mistral5", M5CHAT_EOS, NULL, M5CHAT_THINK_END, M5CHAT_CALLS, false, m5chat_refused, request_m5, m5_render,
      m5_parse, NULL, M5CHAT_THINK_END, m5_header, NULL, m5_loose, m5chat_message_order, true, false, false,
-     M5CHAT_IMAGE_PAD, NULL, NULL, THINK_FORCE_M5},
+     M5CHAT_IMAGE_PAD, NULL, NULL, THINK_FORCE_M5, NULL},
     {"muse-glimmer", MUSECHAT_EOT, MUSECHAT_EOS, MUSECHAT_EOM, MUSECHAT_CALLS_OPEN, false, musechat_refused,
      request_muse, muse_render, muse_parse, NULL, NULL, muse_header, MUSECHAT_EOM, muse_loose, NULL, false, false,
-     true, MUSECHAT_IMAGE_PAD, NULL, NULL, THINK_FORCE_MUSE},
+     true, MUSECHAT_IMAGE_PAD, NULL, NULL, THINK_FORCE_MUSE, NULL},
 };
 
 static const Dialect kQwen4Dialect = {"qwen4exp",     QCHAT_EOS,        Q4CHAT_EOS2,
@@ -331,7 +333,7 @@ static const Dialect kQwen4Dialect = {"qwen4exp",     QCHAT_EOS,        Q4CHAT_E
                                       NULL,           NULL,             qwen4_loose,
                                       q4chat_message_order, true,       true,
                                       false,          QCHAT_IMAGE_PAD,  "off",
-                                      NULL,           THINK_FORCE_TIGHT};
+                                      NULL,           THINK_FORCE_TIGHT, CHAT_THINK};
 
 static bool encode_think_seq(const Tokenizer *tok, const char *text, int32_t *out, uint8_t *n_out, char err[OSMOS_ERR])
 {
@@ -363,7 +365,16 @@ bool dialect_think_budget(const Dialect *d, const Tokenizer *tok, const Request 
     out->force[0] = close_id, out->n_force = 1;
     return true;
   case THINK_FORCE_NL2:
-    return encode_think_seq(tok, QCHAT_THINK_END "\n\n", out->force, &out->n_force, err);
+  {
+    int32_t nl[API_THINK_SEQ_MAX];
+    uint8_t n_nl = 0;
+    if (!encode_think_seq(tok, "\n\n", nl, &n_nl, err) || (uint32_t)n_nl + 1u > API_THINK_SEQ_MAX)
+      return osmos_fail(err, "thinking budget: dialect sequence could not be tokenized");
+    out->force[0] = close_id;
+    memcpy(out->force + 1, nl, (size_t)n_nl * sizeof *out->force);
+    out->n_force = (uint8_t)(1u + n_nl);
+    return true;
+  }
   case THINK_FORCE_M5:
   {
     const int32_t open_id = tokenizer_find(tok, M5CHAT_THINK);
@@ -429,6 +440,27 @@ bool dialect_think_budget(const Dialect *d, const Tokenizer *tok, const Request 
   }
   }
   return osmos_fail(err, "thinking budget: unsupported dialect");
+}
+
+bool dialect_prompt_opened_think(const Dialect *d, const Tokenizer *tok, const int32_t *ids, size_t n)
+{
+  if (!d || !tok || !ids || !n || !d->think_start || !d->think_end)
+    return true;
+  const int32_t open_id = tokenizer_find(tok, d->think_start);
+  const int32_t close_id = tokenizer_find(tok, d->think_end);
+  if (open_id < 0 || close_id < 0)
+    return true;
+  const int32_t eos_id = d->eos ? tokenizer_find(tok, d->eos) : -1;
+  const int32_t eos2_id = d->eos2 ? tokenizer_find(tok, d->eos2) : -1;
+  for (size_t i = n; i > 0; i--)
+  {
+    const int32_t id = ids[i - 1];
+    if (id == open_id)
+      return true;
+    if (id == close_id || (eos_id >= 0 && id == eos_id) || (eos2_id >= 0 && id == eos2_id))
+      return false;
+  }
+  return false;
 }
 
 const Dialect *dialect_resolve(const char *arch, const char *pre, const char *tmpl, DialectStore *store)
