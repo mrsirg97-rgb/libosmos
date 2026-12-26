@@ -4,7 +4,7 @@
 
 libosmos is a local LLM engine written from scratch in C, HIP, and CUDA for **AMD Strix Halo (128 GB)** and **NVIDIA Blackwell / CUDA GPUs**. It's for curious people with one good machine who want to see how far it can go: from a 1.7B helper that fits almost anywhere to a 768B model streamed off your SSD, with up to 1M tokens of context.
 
-It speaks the OpenAI API, so the chat apps and coding agents you already use can point at it, several at a time if you like. There is no Python, rocBLAS, or cuBLAS in the serving path.
+It speaks the OpenAI and Anthropic Messages APIs, so the chat apps and coding agents you already use (including Claude Code) can point at it, several at a time if you like. There is no Python, rocBLAS, or cuBLAS in the serving path.
 
 **Speed never changes the answer.** On the same machine with the same settings, you get exactly the same tokens whether you run one chat or sixteen agents, with speculative drafting on or off. We call that **0-ULP bit-exact**: not "close enough", but identical down to the last bit. You'll see the term a lot below.
 
