@@ -99,7 +99,9 @@ curl http://127.0.0.1:8091/v1/chat/completions \
   -d '{"model":"osmos-nemochonk-nano","messages":[{"role":"user","content":"Write a Python fibonacci function."}]}'
 ```
 
-Restart or validate an installed pack anytime with `./bin/osmos-api --config ~/Models/osmos/<pack> [--check]`. For browser UIs or remote LAN access, pass `--allow-origin <origin>` and `--host 0.0.0.0 --api-key <secret>` (or `OSMOS_API_KEY`).
+Restart or validate an installed pack anytime with `./bin/osmos-api --config ~/Models/osmos/<pack> [--check]`. For browser UIs, reverse proxies, or remote LAN access, pass `--allow-origin <origin>`, `--allow-host <host[:port]>`, and `--host 0.0.0.0 --api-key <secret>` (or `OSMOS_API_KEY`).
+
+`osmos-api` also serves Anthropic-compatible **`POST /v1/messages`** (streaming SSE + non-streaming JSON, tool use, extended thinking, base64 vision) and **`POST /v1/messages/count_tokens`** (accepting `x-api-key` or `Authorization: Bearer`), so Claude Code and Anthropic SDK clients can point `ANTHROPIC_BASE_URL=http://127.0.0.1:8091` directly at `osmos-api`. Per-request hard thinking caps are supported via `reasoning_budget_tokens` (OpenAI) or `thinking.budget_tokens` (OpenAI & Anthropic).
 
 <details>
 <summary><code>osmos-api</code> CLI flags &amp; <code>osmos.json</code> reference</summary>
@@ -112,8 +114,9 @@ Restart or validate an installed pack anytime with `./bin/osmos-api --config ~/M
 | `--ctx <N\|Nk\|Nm>` | Override `max_context` (`4096`..`1048576`, e.g. `64k`, `512k`, `1m`) |
 | `--kv-tokens <N\|Nk\|Nm\|auto>` / `--kv-gb <GiB>` | Override shared GPU KV cache pool size |
 | `--max-body-mb <1..128>` | Max HTTP body size in MiB (default `32`) |
-| `--api-key <key>` | Require `Authorization: Bearer <key>` (also reads `OSMOS_API_KEY`) |
+| `--api-key <key>` | Require `Authorization: Bearer <key>` or `x-api-key: <key>` (also reads `OSMOS_API_KEY`) |
 | `--allow-origin <origin>` | Allow CORS origin (repeatable up to 16) |
+| `--allow-host <host[:port]>` | Allow additional `Host` header values while preserving DNS-rebinding protection (repeatable up to 16, e.g. behind a reverse proxy) |
 | `--keepalive-ms <100..600000>` | SSE keep-alive interval in ms (default `15000`) |
 | `--no-cache-prompt` | Disable in-lane and slot prompt prefix reuse (also `"cache_prompt": false` in `osmos.json` or per request) |
 | `--check` | Validate config, GGUF, tokenizer, vision, and engine binary without loading weights |

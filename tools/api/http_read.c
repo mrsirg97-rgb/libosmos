@@ -107,6 +107,8 @@ static bool hdr_is(const char *name, size_t nlen, const char *lit)
 
 void http_head_free(HttpHead *rd)
 {
+  if (rd->buf)
+    api_scrub(rd->buf, rd->len);
   free(rd->buf);
   rd->buf = NULL;
 }
@@ -170,8 +172,8 @@ int http_read_head(Http *h, HttpHead *rd, char err[OSMOS_ERR])
   memcpy(h->path, sp1 + 1, plen), h->path[plen] = 0;
   rd->http10 = (sp2[8] == '0');
   size_t length = 0;
-  bool has_length = false, has_te = false, has_origin = false, has_host = false, has_auth = false, has_req_id = false,
-       cont = false;
+  bool has_length = false, has_te = false, has_origin = false, has_host = false, has_auth = false,
+       has_x_api_key = false, has_req_id = false, cont = false;
   for (char *l = (char *)rl_end + 2; l < end;)
   {
     char *le = memmem(l, (size_t)(end + 2 - l), "\r\n", 2);
@@ -224,11 +226,19 @@ int http_read_head(Http *h, HttpHead *rd, char err[OSMOS_ERR])
     }
     else if (hdr_is(l, nlen, "Authorization"))
     {
-      if (has_auth || vn >= sizeof h->auth)
-        h->auth[0] = '\x01', h->auth[1] = 0; /* unmatchable invalid auth marker */
+      if (has_auth || !vn || vn >= sizeof h->auth)
+        h->auth_invalid = true, h->auth[0] = 0;
       else
         memcpy(h->auth, v, vn), h->auth[vn] = 0;
       has_auth = true;
+    }
+    else if (hdr_is(l, nlen, "x-api-key"))
+    {
+      if (has_x_api_key || !vn || vn >= sizeof h->x_api_key)
+        h->x_api_key_invalid = true, h->x_api_key[0] = 0;
+      else
+        memcpy(h->x_api_key, v, vn), h->x_api_key[vn] = 0;
+      has_x_api_key = true;
     }
     else if (hdr_is(l, nlen, "Access-Control-Request-Headers"))
     {
