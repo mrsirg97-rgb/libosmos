@@ -220,7 +220,7 @@ Measured on one **Ryzen AI MAX+ 395 / Radeon 8060S** (`gfx1151`, 128 GB LPDDR5X,
 | `ud-q2_k_xl-1214` *(768B)* | 11.8 / 18.3 / 27.8 / **32.6 tok/s** | 16.0 / 23.5 / 30.9 / **31.2 tok/s** |
 | `nemochonk-flash --q5k-dense` *(422B)* | 8.6 / 11.3 / **12.7 tok/s** *(S=1/2/4)* | 9.6 / 11.0 / **11.6 tok/s** *(S=1/2/4)* |
 
-*\*`hy4.1-flash` measured on Hy4-tokenized 2K/128 prompts (`S=8` steady on `stride=768`; `63.6` clean on `stride=512`). Chat decode is 21–31 tok/s; coding session is 43.6 tok/s.*
+*\*`hy4.1-flash` measured on Hy4-tokenized 2K/128 prompts (`S=8` steady on `stride=768`; `63.6` clean on `stride=512`). Chat decode is 21–31 tok/s; coding session is 43.6 tok/s (up to 59.7 tok/s on structured output).*
 
 </details>
 
@@ -260,13 +260,14 @@ Measured on one **Ryzen AI MAX+ 395 / Radeon 8060S** (`gfx1151`, 128 GB LPDDR5X,
 | `nemochonk-nano --q8-dense` *(v0.38.0)* | **74.7** / 38.5 tok/s | 2,007 / 1,722 / 721 @ 1M | 95.1% · 98.0% | 10/10 @ 512K |
 | `nemochonk-nano --int4` | **63.8** / 36.8 tok/s | 2,067 / 1,794 / 800 @ 1M | 95.1% · 99.0% | 10/10 · 1/1 @ 1M |
 | `nemochonk-nano` *(lossless, v0.38.0)* | **62.3** / 30.6 tok/s | 1,921 / 1,664 / 710 @ 1M | 96.3% · 97.0% | 10/10 · 1/1 @ 1M |
-| `hy4.1-flash` *(180B lossless INT4, v0.38.0)* | **43.6** / 17.4 tok/s | 790–807 @ 4K | — | — |
+| `hy4.1-flash` *(180B lossless INT4, v0.38.0)* | **43.6** / 17.4 tok/s | 512\* / 719 / 511 @ 1M | 84.1%† · 96.0%† | 10/10 · 1/1 @ 1M |
 | `osmos-evo-1214-s --q5k-dense` | **39.2** / 19.7 tok/s | 183\* / 637 / 571 @ 256K | 95.1% · 98.0% | — |
 | `ud-iq1_m-1214` | **39.1** / 17.5 tok/s | 172\* / 636 / 557 @ 256K | 97.0% · 97.0% | — |
 | `ud-q2_k_xl-1214` | **26.9** / 13.6 tok/s *(32.1 Q5)* | 164\* / 454 / 425 @ 256K | — | — |
 | `nemochonk-flash --q5k-dense` | **11.7** / 10.0 tok/s | — | — | — |
 
-*\*4K includes cold SSD expert/Engram warmup.*
+*\*4K includes cold SSD expert/Engram warmup (`hy4.1-flash` warm 4K is 790–807 tok/s).*
+*†`hy4.1-flash` (`P=8`, `effort=high`, `max_tokens=4096`): 138/140 (98.6%) HumanEval and 96/97 (99.0%) GSM8K on finished answers (24 and 3 items hit the 4,096-token thinking cap).*
 
 </details>
 
