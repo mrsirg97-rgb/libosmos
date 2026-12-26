@@ -265,6 +265,7 @@ bool hy4_seq_draft_all(Hy4Forward *f, Hy4Seq *const *s, const int32_t *y, uint32
                   : !head_w4 ? mat(df, head_type, head_w, V, D, d->z, n, d->logits)
                              : hy4_mat(df, df->w->output, V, D, d->z, n, d->logits, false)) &&
          hy4_draft_part(df, 27, &pt);
+    const bool fuse_lc = d->conf_w && q4x_df_markov_takes(d->wtype, d->lc_rank, lanes);
     for (uint32_t step = 0; ok && step < most; step++)
     {
       const int32_t *prev = step == 0 ? d->y_ids : d->pick + (uint64_t)(step - 1) * lanes;
@@ -282,12 +283,19 @@ bool hy4_seq_draft_all(Hy4Forward *f, Hy4Seq *const *s, const int32_t *y, uint32
            hy4_dfly_lc_scale_conf(d->lc_low, d->lc_rank, d->slot_scale ? d->slot_scale + step : NULL, z_row, R * D, D,
                                   d->conf_w, d->conf_b, d->conf_with_lc, lanes,
                                   d->conf_w ? d->prob + (uint64_t)step * lanes : NULL, df->st) &&
-           mat(df, d->wtype, d->lc_out, V, d->lc_rank, d->lc_low, lanes, d->lc_delta) && hy4_draft_part(df, 26, &pt) &&
-           (d->conf_w ? hy4_dfly_add_argmax_fast(d->logits + (uint64_t)slot * V, R * V, d->lc_delta, V, lanes,
-                                                 d->pick + (uint64_t)step * lanes, d->pick_scr, df->st)
-                      : hy4_dfly_add_pick_fast(d->logits + (uint64_t)slot * V, R * V, d->lc_delta, V, lanes,
-                                               d->pick + (uint64_t)step * lanes, d->prob + (uint64_t)step * lanes,
-                                               d->pick_scr, df->st)) &&
+           (fuse_lc
+                ? hy4_draft_part(df, 26, &pt) &&
+                      q4x_df_markov_pick_finite(d->wtype, d->lc_out, d->lc_low, d->logits + (uint64_t)slot * V, R * V,
+                                                V, d->lc_rank, lanes, d->pick + (uint64_t)step * lanes, d->pick_scr,
+                                                df->st)
+                : mat(df, d->wtype, d->lc_out, V, d->lc_rank, d->lc_low, lanes, d->lc_delta) &&
+                      hy4_draft_part(df, 26, &pt) &&
+                      (d->conf_w ? hy4_dfly_add_argmax_fast(d->logits + (uint64_t)slot * V, R * V, d->lc_delta, V,
+                                                            lanes, d->pick + (uint64_t)step * lanes, d->pick_scr,
+                                                            df->st)
+                                 : hy4_dfly_add_pick_fast(d->logits + (uint64_t)slot * V, R * V, d->lc_delta, V, lanes,
+                                                          d->pick + (uint64_t)step * lanes,
+                                                          d->prob + (uint64_t)step * lanes, d->pick_scr, df->st))) &&
            hy4_draft_part(df, 27, &pt);
     }
   }
