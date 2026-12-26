@@ -1561,7 +1561,7 @@ static void test_0352_api_hardening(void)
         CHECK(request_read(j, dhy, false, false, 0.0, 1.0, 0, NULL, &r40, err));
         const char *want40 = (!strcmp(std_effs[k], "xhigh") || !strcmp(std_effs[k], "max")) ? "max" : "high";
         CHECK(r40.mode == CHAT_THINKING && !strcmp(r40.level, want40));
-        json_free(j);
+        request_free(&r41), request_free(&r40), json_free(j);
       }
       const char *hy_bad = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"reasoning_effort\":\"bogus\"}";
       Json *jbad = json_parse(hy_bad, strlen(hy_bad), err);
