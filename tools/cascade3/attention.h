@@ -13,6 +13,12 @@ __global__ void store_keys(const float *rows, float *keys, int pos)
   const int p = pos + blockIdx.y, d = blockIdx.x * blockDim.x + threadIdx.x;
   keys[(size_t(p / 32) * kv + d) * 32 + p % 32] = rows[size_t(blockIdx.y) * kv + d];
 }
+#if !defined(__HIP_PLATFORM_AMD__)
+#error "Cascade 3 attention requires AMD HIP (__HIP_PLATFORM_AMD__)"
+#endif
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE != 32
+#error "Cascade 3 attention requires Wave32 (gfx1151 / RDNA)"
+#endif
 __device__ float lane_of(float v, int lane) { return __int_as_float(__builtin_amdgcn_readlane(__float_as_int(v), lane)); }
 __device__ float max32(float a)
 {
@@ -89,9 +95,12 @@ __device__ void share_of(const float (&query)[Q][kDimRegs], const int (&last)[Q]
       for (int i = 0; i < Q; ++i)
       {
         const float c = lane_of(s[i][b], l);
+        if (c != 0.0f)
+        {
 #pragma unroll
-        for (int j = 0; j < kDimRegs; ++j)
-          out.a[i][j] = fmaf(c, value[j], out.a[i][j]);
+          for (int j = 0; j < kDimRegs; ++j)
+            out.a[i][j] = fmaf(c, value[j], out.a[i][j]);
+        }
       }
     }
 }

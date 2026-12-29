@@ -78,14 +78,20 @@ static void write_model_obj(Api *a, JsonBuf *b)
   if (kvt)
     snprintf(t, sizeof t, ", \"kv_tokens\": %" PRIu64, kvt), json_puts(b, t);
   const bool has_reason = a->d && a->d->think_end != NULL;
+  const bool is_cascade = a->d && !strcmp(a->d->arch, "nemotron_h_moe");
+  const bool has_cfg = !is_cascade;
+  const bool has_budget = has_reason && !is_cascade;
   snprintf(t, sizeof t,
            ", \"parallel\": %u, \"temperature\": %.9g, \"top_p\": %.9g, \"top_k\": %u, \"min_p\": %.9g, "
-           "\"capabilities\": {\"structured_outputs\": true, \"json_object\": true, \"json_schema\": true, "
-           "\"tool_calling\": true, \"tool_choice\": [\"none\", \"auto\", \"required\", \"function\"], "
-           "\"parallel_tool_calls\": true, \"strict_tools\": true, \"reasoning\": %s, \"reasoning_budget\": %s, "
+           "\"capabilities\": {\"structured_outputs\": %s, \"json_object\": %s, \"json_schema\": %s, "
+           "\"tool_calling\": true, \"tool_choice\": %s, "
+           "\"parallel_tool_calls\": %s, \"strict_tools\": %s, \"reasoning\": %s, \"reasoning_budget\": %s, "
            "\"vision\": %s, \"anthropic_messages\": true}}}",
            a->parallel ? a->parallel : 1u, a->temperature, a->top_p, a->top_k, a->min_p,
-           has_reason ? "true" : "false", has_reason ? "true" : "false", a->vision.on ? "true" : "false");
+           has_cfg ? "true" : "false", has_cfg ? "true" : "false", has_cfg ? "true" : "false",
+           has_cfg ? "[\"none\", \"auto\", \"required\", \"function\"]" : "[\"auto\"]",
+           has_cfg ? "true" : "false", has_cfg ? "true" : "false",
+           has_reason ? "true" : "false", has_budget ? "true" : "false", a->vision.on ? "true" : "false");
   json_puts(b, t);
 }
 

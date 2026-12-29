@@ -23,6 +23,7 @@
 #include "cli.h"
 #include "config.h"
 #include "dialect.h"
+#include "dialect_grammar.h"
 #include "image.h"
 #include "loop.h"
 #include "osmos/model/gguf.h"
@@ -3204,6 +3205,89 @@ static void test_0387_prefill_step_and_draft_metrics(void)
   printf("  0.38.7 prefill_step config alias & spec-decode /metrics counters ok\n");
 }
 
+static void test_cascade3_api_integration(void)
+{
+  char err[OSMOS_ERR] = "";
+  const Dialect *dc = dialect_of("nemotron_h_moe", "tekken", NULL);
+  CHECK(dc != NULL && !strcmp(dc->arch, "nemotron_h_moe"));
+  CHECK(dc->answer_after == NULL);
+  CHECK(!strcmp(dc->eos, "<|im_end|>"));
+
+  /* 1. Thinking budget must fail closed on Cascade 3 */
+  const char *tb_body =
+      "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":128}}";
+  Json *jb = json_parse(tb_body, strlen(tb_body), err);
+  CHECK(jb != NULL);
+  Request rq;
+  CHECK(request_read_with(jb, dc, false, false, false, 0.0, 1.0, 0, 0.0, API_TREE_MAX, NULL, NULL, &rq, err));
+  CHECK(rq.reasoning_budget_tokens == 128u);
+  GenThink tb;
+  CHECK(!dialect_think_budget(dc, NULL, &rq, &tb, err));
+  CHECK(strstr(err, "Cascade 3") != NULL);
+  request_free(&rq), json_free(jb);
+
+  /* 2. Anthropic Messages API adaptive thinking effort maps cleanly to Cascade 3 */
+  const char *anth_body = "{\"model\":\"osmos-cascade3\",\"max_tokens\":64,\"thinking\":{\"type\":\"adaptive\"},"
+                          "\"output_config\":{\"effort\":\"medium\"},"
+                          "\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+  jb = json_parse(anth_body, strlen(anth_body), err);
+  CHECK(jb != NULL);
+  osmos_clear(err);
+  CHECK(anthropic_request_read_with(jb, dc, false, false, false, 0.0, 1.0, 0, 0.0, API_TREE_MAX, false, &rq, err));
+  CHECK(rq.mode == CHAT_THINKING);
+  request_free(&rq), json_free(jb);
+
+  /* 3. Structured output / dialect_tools_have_name fail closed on nemotron_h_moe */
+  const char *tools_json = "[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"parameters\":{\"type\":\"object\"}}}]";
+  Json *tj = json_parse(tools_json, strlen(tools_json), err);
+  CHECK(tj != NULL);
+  CHECK(!dialect_tools_have_name(dc, tj, "get_weather", strlen("get_weather")));
+  DialectConstraint dc_con = {.tools = tj, .tool_choice = TC_REQUIRED, .rf_kind = RF_NONE};
+  CHECK(dialect_grammar_build(dc, NULL, &dc_con, err) == NULL && strstr(err, "unsupported dialect") != NULL);
+  json_free(tj);
+
+  /* 4. /v1/models honestly reports Cascade 3 capabilities (no CFG, no reasoning_budget, tool_choice auto only) */
+  Api a;
+  memset(&a, 0, sizeof a);
+  a.d = dc;
+  a.parallel = 1;
+  a.started = 1700000000;
+  snprintf(a.model, sizeof a.model, "osmos-cascade3");
+  snprintf(a.pack, sizeof a.pack, "cascade3");
+  pthread_mutex_init(&a.engine.mu, NULL);
+  pthread_mutex_init(&a.engine.wmu, NULL);
+  a.engine.in_fd = a.engine.out_fd = -1;
+  a.engine.ready = true, a.engine.max_ctx = 16384;
+
+  int sv[2];
+  CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+  Http h = {0};
+  h.fd = sv[0];
+  api_models(&a, &h, false);
+  shutdown(sv[0], SHUT_WR);
+  char body[8192];
+  size_t got = 0;
+  for (;;)
+  {
+    const ssize_t n = recv(sv[1], body + got, sizeof body - 1 - got, 0);
+    if (n <= 0)
+      break;
+    got += (size_t)n;
+  }
+  body[got] = '\0';
+  close(sv[0]), close(sv[1]);
+  CHECK(strstr(body, "\"structured_outputs\": false") != NULL);
+  CHECK(strstr(body, "\"json_object\": false") != NULL);
+  CHECK(strstr(body, "\"json_schema\": false") != NULL);
+  CHECK(strstr(body, "\"tool_choice\": [\"auto\"]") != NULL);
+  CHECK(strstr(body, "\"parallel_tool_calls\": false") != NULL);
+  CHECK(strstr(body, "\"strict_tools\": false") != NULL);
+  CHECK(strstr(body, "\"reasoning\": true") != NULL);
+  CHECK(strstr(body, "\"reasoning_budget\": false") != NULL);
+  engine_destroy(&a.engine);
+  printf("  Cascade 3 API integration (Anthropic effort, think_budget refusal, CFG fail-closed, /v1/models) ok\n");
+}
+
 int main(void)
 {
   printf("[test_api_safety] start\n");
@@ -3232,6 +3316,7 @@ int main(void)
   test_thinking_budget_request();
   test_anthropic_api();
   test_0387_prefill_step_and_draft_metrics();
+  test_cascade3_api_integration();
   printf("[test_api_safety] ok\n");
   return 0;
 }

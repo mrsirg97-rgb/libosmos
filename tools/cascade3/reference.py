@@ -26,7 +26,13 @@ def norm(x):
 
 
 def silu(x):
-    return x / (1 + np.exp(-x))
+    x = np.asarray(x, dtype=np.float32)
+    out = np.empty_like(x)
+    pos = x >= 0
+    out[pos] = x[pos] / (1.0 + np.exp(-x[pos]))
+    ex = np.exp(x[~pos])
+    out[~pos] = x[~pos] * ex / (1.0 + ex)
+    return out
 
 
 def mamba(x):
@@ -49,9 +55,9 @@ def mamba(x):
 
 def moe(x):
     p = 1 / (1 + np.exp(-(x @ w("ffn_gate_inp.weight").T)))
-    chosen = np.argsort(-(p + w("exp_probs_b.bias")))[:, :6]
+    chosen = np.argsort(-(p + w("exp_probs_b.bias")), kind="stable")[:, :6]
     coeff = np.take_along_axis(p, chosen, axis=1)
-    coeff *= 2.5 / coeff.sum(axis=1, keepdims=True)
+    coeff *= 2.5 / (coeff.sum(axis=1, keepdims=True) + 1e-20)
     out = np.maximum(x @ w("ffn_up_shexp.weight").T, 0)**2 @ w("ffn_down_shexp.weight").T
     for e in np.unique(chosen):
         i, j = np.where(chosen == e)

@@ -24,7 +24,7 @@ top_p, top_k, min_p and seed work as they do for the other families.
 
 ## What it does not do
 
-- One conversation at a time (`parallel` 1), no drafter, no images.
+- One conversation at a time (`parallel` 1), no drafter, no images, no structured outputs (`response_format` / `strict` / forced `tool_choice`), and no thinking budgets.
 - Only this file: Q4_0 experts, Q8_0 for the other matrices. Any other shape or type is refused at load.
 - Two prompts are kept in memory, none on disk. A prompt goes on from a kept one only when it starts with all of it:
   Mamba's state cannot be rolled back.

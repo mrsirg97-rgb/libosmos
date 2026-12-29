@@ -58,6 +58,60 @@ int main(void)
   JsonBuf none = {0};
   assert(!cchat_render(NULL, NULL, CHAT_THINKING, &none, err) && !render("[]", "[]", &none));
   free(none.p);
+
+  /* Hardening regressions: input_text part, NULL/empty reasoning_content (zero NULL+0 UB), non-string reasoning_content
+     refusal, py_str control-char refusal, branch length mismatch, and osmos_clear(err) on success. */
+  {
+    JsonBuf out = {0};
+    snprintf(err, sizeof err, "stale error");
+    const char *in_text = "[{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"hello\"}]}]";
+    Json *m = json_parse(in_text, strlen(in_text), err);
+    assert(m);
+    snprintf(err, sizeof err, "stale error");
+    assert(cchat_render(m, NULL, CHAT_PLAIN, &out, err) && err[0] == '\0');
+    assert(strstr(out.p, "<|im_start|>user\nhello<|im_end|>\n") != NULL);
+    free(out.p), out = (JsonBuf){0}, json_free(m);
+
+    /* Assistant with empty/null content + null reasoning_content exercises empty Span in trimmed() */
+    const char *empty_asst =
+        "[{\"role\":\"user\",\"content\":\"q\"},{\"role\":\"assistant\",\"content\":null,\"reasoning_content\":null}]";
+    assert(render(empty_asst, empty_asst, &out));
+    assert(strstr(out.p, "<|im_start|>assistant\n<think></think><|im_end|>\n") != NULL);
+    free(out.p), out = (JsonBuf){0};
+
+    /* Non-string reasoning_content on message or branch must fail closed */
+    const char *bad_r1 = "[{\"role\":\"user\",\"content\":\"q\"},{\"role\":\"assistant\",\"content\":\"a\",\"reasoning_content\":123}]";
+    const char *good_r = "[{\"role\":\"user\",\"content\":\"q\"},{\"role\":\"assistant\",\"content\":\"a\",\"reasoning_content\":\"xyz\"}]";
+    assert(!render(bad_r1, bad_r1, &out));
+    free(out.p), out = (JsonBuf){0};
+    assert(!render(good_r, bad_r1, &out));
+    free(out.p), out = (JsonBuf){0};
+
+    /* Branch mismatch when only branch has reasoning_content must fail closed */
+    const char *no_r = "[{\"role\":\"user\",\"content\":\"q\"},{\"role\":\"assistant\",\"content\":\"a\"}]";
+    assert(!render(no_r, good_r, &out));
+    free(out.p), out = (JsonBuf){0};
+
+    /* Tool schema array type with control characters / quotes / backslash must be refused */
+    const char *u1 = "[{\"role\":\"user\",\"content\":\"hi\"}]";
+    const char *bad_tools[] = {
+        "[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"parameters\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":[\"string\",\"a\\nb\"]}}}}}]",
+        "[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"parameters\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":[\"string\",\"a'b\"]}}}}}]",
+        "[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"parameters\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":[\"string\",\"a\\\\b\"]}}}}}]",
+        "[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"parameters\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":[\"string\",\"a\\u0007b\"]}}}}}]",
+    };
+    Json *um = json_parse(u1, strlen(u1), err);
+    assert(um);
+    for (size_t i = 0; i < sizeof bad_tools / sizeof *bad_tools; i++)
+    {
+      Json *bt = json_parse(bad_tools[i], strlen(bad_tools[i]), err);
+      assert(bt);
+      err[0] = 0;
+      assert(!cchat_render(um, bt, CHAT_PLAIN, &out, err) && err[0] != '\0');
+      free(out.p), out = (JsonBuf){0}, json_free(bt);
+    }
+    json_free(um);
+  }
   printf("  %d chats rendered as the template does (%d with text parts joined), %d refused\n[test_chat_cascade] ok\n", rendered,
          joined, refused);
   return 0;

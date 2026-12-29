@@ -287,11 +287,40 @@ int main(int argc, char **argv)
                : NULL;
   if (api.d && !strcmp(api.d->arch, "nemotron_h_moe") && !cli.engine_arg)
   {
-    snprintf(engine, sizeof engine, "%.*s/osmos-serve-cascade3", slash ? (int)(slash - self) : 1, slash ? self : ".");
-    if (c.parallel != 1 || c.max_context > CASCADE_MAX_CONTEXT || c.drafter[0])
+    const int ew =
+        snprintf(engine, sizeof engine, "%.*s/osmos-serve-cascade3", slash ? (int)(slash - self) : 1, slash ? self : ".");
+    if (ew < 0 || (size_t)ew >= sizeof engine)
     {
       gguf_destroy(g);
-      rc = cli_die("Cascade 3 needs parallel=1, max_context<=1048576 and no drafter");
+      rc = cli_die("Cascade 3 engine path too long");
+      goto cleanup;
+    }
+    const char *unsupported = NULL;
+    if (c.parallel != 1 || c.max_context > CASCADE_MAX_CONTEXT || c.drafter[0])
+      snprintf(err, sizeof err, "Cascade 3 needs parallel=1, max_context<=%u and no drafter", CASCADE_MAX_CONTEXT),
+          unsupported = err;
+    else if (c.max_tokens > CASCADE_MAX_CHUNK)
+      snprintf(err, sizeof err, "Cascade 3 prefill_step/max_tokens must be at most %u", CASCADE_MAX_CHUNK),
+          unsupported = err;
+    else if (c.budget_gib > 0 || c.drafted_budget_gib > 0)
+      unsupported = "Cascade 3 does not support fixed budget_gib (use budget auto)";
+    else if (c.engram[0] || c.picks[0] || c.overlay[0] || c.adapter[0] || c.lsa[0] || c.keep[0])
+      unsupported = "Cascade 3 does not support engram, picks, overlay, adapter, lsa, or keep";
+    else if (c.kv_q8 || c.kv_q4 || c.kv_tokens || c.kv_gb > 0 || c.devices[0] || c.cpu_threads || c.no_int8 ||
+             c.int4 || c.dense_quant != OSMOS_DQ_NONE || c.calib[0] || c.stream_ngram_set)
+      unsupported = "Cascade 3 does not support kv_q8/q4/tokens/gb, devices, cpu_threads, int4/int8, dense_quant, or stream_ngram";
+    else if (c.no_draft_depth || c.draft_widths || c.drafter_feature[0] || c.rope_stages[0] || c.npu[0] || c.recur[0])
+      unsupported = "Cascade 3 does not support drafting options, rope_stages, npu, or recur";
+    else if (c.vision_rows[0] || c.vision_mmproj[0] || c.vision_tokens)
+      unsupported = "Cascade 3 reads text only (vision is not supported)";
+    else if (c.slots_off || c.slot_shared || c.slot_dir[0] || c.slot_cap > 0 || c.slot_gb > 0 || c.slot_ram_gb_set ||
+             c.slot_ram_gb > 0 || c.slot_min > 0 || c.slot_days_set || c.slot_days > 0 || c.fill_set || c.profile ||
+             c.stats)
+      unsupported = "Cascade 3 does not support disk slots, fill_gib, profile, or stats flags";
+    if (unsupported)
+    {
+      gguf_destroy(g);
+      rc = cli_die(unsupported);
       goto cleanup;
     }
   }

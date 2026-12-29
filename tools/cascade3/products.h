@@ -43,7 +43,7 @@ __device__ void products(const byte_t *w, const float *const (&x)[T], int n, flo
     for (int t = 0; t < T; ++t)
       sum[r][t] = sum32(acc[r][t]);
 }
-__device__ float relu2(float a) { return fmaxf(a, 0) * fmaxf(a, 0); }
+__device__ float relu2(float a) { return a <= 0.0f ? 0.0f : a * a; }
 
 template <int T>
 __global__ __launch_bounds__(kBlock) void dense_rows(const byte_t *w, const float *x, float *y, int n, int m, int count,

@@ -49,16 +49,16 @@ __global__ void rms(const float *x, const float *w, float *y, int n, int ng = 1)
   }
   float f = rsqrtf(s[0] / n + 1e-5f);
   for (int i = j; i < n; i += 256)
-    y[i] = x[i] * w[i] * f;
+    y[i] = (x[i] * f) * w[i];
 }
-// Lower index wins on ties, as in the scalar traversal.
+// Lower index wins on ties, as in the scalar traversal. Exhausted lanes (id < 0) always lose.
 __device__ void best32(float &value, int &id)
 {
   for (int delta = 16; delta; delta /= 2)
   {
     float other = __shfl_down(value, delta, 32);
     int index = __shfl_down(id, delta, 32);
-    if (other > value || (other == value && index < id))
+    if (index >= 0 && (id < 0 || other > value || (other == value && index < id)))
       value = other, id = index;
   }
 }
@@ -78,19 +78,29 @@ __global__ void select_routes(const float *p, const float *bias, int *ids, float
     original[j] = 1 / (1 + expf(-p[i]));
     corrected[j] = original[j] + bias[i];
   }
+  unsigned picked_mask = 0;
   float total = 0;
   for (int k = 0; k < active; ++k)
   {
-    int winner = lane;
-    float score = corrected[0];
-    for (int j = 1; j < 4; ++j)
-      if (corrected[j] > score)
-        score = corrected[j], winner = j * 32 + lane;
+    int winner = -1;
+    float score = -INFINITY;
+    for (int j = 0; j < 4; ++j)
+    {
+      if (picked_mask & (1u << j))
+        continue;
+      const int cand = j * 32 + lane;
+      const float s = corrected[j];
+      if (winner < 0 || s > score || (s == score && cand < winner))
+        score = s, winner = cand;
+    }
     best32(score, winner);
     winner = __shfl(winner, 0, 32);
     float value = __shfl(original[winner / 32], winner % 32, 32);
     if (lane == winner % 32)
+    {
+      picked_mask |= (1u << (winner / 32));
       corrected[winner / 32] = -INFINITY;
+    }
     if (!lane)
     {
       ids[k] = winner;

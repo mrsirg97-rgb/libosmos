@@ -200,7 +200,8 @@ bool dialect_tools_have_name(const Dialect *d, const Json *tools, const char *na
   if (!tools || tools->type != JSON_ARRAY || !name || !nlen)
     return false;
   FamilyKind fam = FAM_HY4;
-  (void)family_of(d, &fam);
+  if (!family_of(d, &fam))
+    return false;
   ToolList tl = {0};
   char err[OSMOS_ERR] = "";
   if (!extract_tools(tools, fam, &tl, err))

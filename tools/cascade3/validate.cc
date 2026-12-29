@@ -1,4 +1,5 @@
 #include "cascade.h"
+#include "osmos/model/qtype.h"
 #include <cstring>
 #include <stdexcept>
 
@@ -6,10 +7,11 @@ void validate(const Gguf *g)
 {
   if (!gguf_arch(g) || strcmp(gguf_arch(g), "nemotron_h_moe") || g->n_files != 1)
     throw std::runtime_error("expected single-file nemotron_h_moe");
-  auto check = [&](std::string key, int expected)
+  auto check = [&](const std::string &key, int expected)
   {
-    int64_t n;
-    if (!gguf_int(gguf_kv(g, ("nemotron_h_moe." + key).c_str()), 0, &n) || n != expected)
+    const GgufKv *kv = gguf_kv(g, ("nemotron_h_moe." + key).c_str());
+    int64_t n = 0;
+    if (!kv || kv->type == GGUF_ARRAY || !gguf_int(kv, 0, &n) || n != expected)
       throw std::runtime_error("unexpected " + key);
   };
   check("block_count", sizeof(schedule) - 1);
@@ -29,10 +31,11 @@ void validate(const Gguf *g)
   auto eps = gguf_kv(g, "nemotron_h_moe.attention.layer_norm_rms_epsilon");
   if (!eps || eps->type != GGUF_FLOAT32 || eps->v.f != 1e-5f)
     throw std::runtime_error("unexpected RMS epsilon");
-  auto pre = gguf_kv(g, "tokenizer.ggml.pre");
-  int64_t eos;
-  if (!pre || pre->type != GGUF_STRING || strcmp(pre->v.s, "tekken") ||
-      !gguf_int(gguf_kv(g, "tokenizer.ggml.eos_token_id"), 0, &eos) || eos != 11)
+  const GgufKv *pre = gguf_kv(g, "tokenizer.ggml.pre");
+  const GgufKv *eos_kv = gguf_kv(g, "tokenizer.ggml.eos_token_id");
+  int64_t eos_id = 0;
+  if (!pre || pre->type != GGUF_STRING || strcmp(pre->v.s, "tekken") || !eos_kv || eos_kv->type == GGUF_ARRAY ||
+      !gguf_int(eos_kv, 0, &eos_id) || eos_id != eos)
     throw std::runtime_error("expected Cascade Tekken tokenizer and EOS 11");
   check("vocab_size", vocab);
   check("ssm.inner_size", inner);
@@ -48,7 +51,7 @@ void validate(const Gguf *g)
   check("expert_group_count", 1);
   auto scale = gguf_kv(g, "nemotron_h_moe.expert_weights_scale");
   auto norm = gguf_kv(g, "nemotron_h_moe.expert_weights_norm");
-  if (!scale || scale->type != GGUF_FLOAT32 || scale->v.f != 2.5 || !norm || norm->type != GGUF_BOOL ||
+  if (!scale || scale->type != GGUF_FLOAT32 || scale->v.f != 2.5f || !norm || norm->type != GGUF_BOOL ||
       !norm->v.u)
     throw std::runtime_error("unexpected expert scaling");
   std::string prefix;
@@ -65,7 +68,7 @@ void validate(const Gguf *g)
       throw std::runtime_error("unexpected or absent " + name);
     ++count;
   };
-  constexpr int f32 = 0, q4 = 2, q8 = 8;
+  constexpr int f32 = QTYPE_F32, q4 = QTYPE_Q4_0, q8 = QTYPE_Q8_0;
   tensor("token_embd.weight", q8, hidden, vocab);
   tensor("output.weight", q8, hidden, vocab);
   tensor("output_norm.weight", f32, hidden);

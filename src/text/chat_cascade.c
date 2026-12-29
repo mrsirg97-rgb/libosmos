@@ -4,6 +4,7 @@
 
 #include "chat_qwen_impl.h"
 #include "osmos/text/chat_cascade.h"
+#include "osmos/text/chat_part.h"
 
 /* the template's render (osmos/text/chat_cascade.h), its branches in its order */
 
@@ -30,8 +31,14 @@ static bool py_str(JsonBuf *b, const Json *v, char *err)
   for (size_t i = 0; i < v->n; i++)
   {
     const Json *s = v->item[i];
-    if (s->type != JSON_STRING || memchr(s->s, '\'', s->len) || memchr(s->s, '\\', s->len))
+    if (s->type != JSON_STRING)
       return osmos_fail(err, "a tool's type or description: a list of anything but plain names");
+    for (size_t j = 0; j < s->len; j++)
+    {
+      const unsigned char c = (unsigned char)s->s[j];
+      if (c < 0x20u || c == 0x7Fu || c == '\'' || c == '\\')
+        return osmos_fail(err, "a tool's type or description: a list of anything but plain names");
+    }
     json_puts(b, i ? ", '" : "'"), json_put(b, s->s, s->len), json_puts(b, "'");
   }
   json_puts(b, "]");
@@ -132,7 +139,7 @@ static bool text_of(const Json *c, bool may_be_null, JsonBuf *own, Span *s, char
   for (size_t i = 0; i < c->n; i++)
   {
     const Json *t = json_get(c->item[i], "text");
-    if (!is_jstr(json_get(c->item[i], "type"), "text") || !t || t->type != JSON_STRING)
+    if (!chat_part_is_text(c->item[i]) || !t || t->type != JSON_STRING)
       return osmos_fail(err, "a content part not text: Cascade 3 reads text only");
     json_put(own, t->s, t->len);
   }
@@ -154,6 +161,8 @@ static bool said(const Json *m, const Json *bm, const char *key, Said *s, char *
 /* s with the spaces the client's text has at its ends taken off */
 static Span trimmed(const Said *s, bool lead)
 {
+  if (!s->text.n)
+    return (Span){"", 0};
   const size_t from = lead ? qchat_space_lead(s->branch.p, s->branch.n) : 0;
   return (Span){s->text.p + from, s->text.n - from - qchat_space_trail(s->branch.p + from, s->branch.n - from)};
 }
@@ -182,9 +191,13 @@ static bool call_args(JsonBuf *b, const Json *args, const char *fn, char *err)
 static bool assistant(JsonBuf *b, const Json *m, const Json *bm, char *err)
 {
   Said c = {0}, r = {0};
-  const Json *reasoning = json_get(m, "reasoning_content"), *calls = json_get(m, "tool_calls");
+  const Json *reasoning = json_get(m, "reasoning_content"), *breasoning = json_get(bm, "reasoning_content"),
+             *calls = json_get(m, "tool_calls");
   bool ok = said(m, bm, "content", &c, err);
-  if (ok && reasoning && reasoning->type == JSON_STRING)
+  if (ok && ((reasoning && reasoning->type != JSON_STRING && reasoning->type != JSON_NULL) ||
+             (breasoning && breasoning->type != JSON_STRING && breasoning->type != JSON_NULL)))
+    ok = osmos_fail(err, "reasoning_content: a string is needed");
+  else if (ok && (reasoning || breasoning))
     ok = said(m, bm, "reasoning_content", &r, err);
   if (ok && calls && calls->type != JSON_ARRAY && calls->type != JSON_NULL)
     ok = osmos_fail(err, "tool_calls: a list of tool calls is needed");
@@ -199,8 +212,13 @@ static bool assistant(JsonBuf *b, const Json *m, const Json *bm, char *err)
     else
       json_puts(b, "<think></think>"), cspan_put(b, trimmed(&c, false));
     if (calls && calls->type == JSON_ARRAY && calls->n)
-      ok = qchat_emit_calls(b, calls, "\n", "\n", false, call_args, err), json_puts(b, "\n");
-    json_puts(b, QCHAT_EOS "\n");
+    {
+      ok = qchat_emit_calls(b, calls, "\n", "\n", false, call_args, err);
+      if (ok)
+        json_puts(b, "\n");
+    }
+    if (ok)
+      json_puts(b, QCHAT_EOS "\n");
   }
   free(c.own.p), free(c.branch_own.p), free(r.own.p), free(r.branch_own.p);
   return ok;
@@ -240,6 +258,7 @@ static bool turn(JsonBuf *b, const Json *ms, const Json *branch, size_t i, size_
 bool cchat_render_with(const Json *messages, const Json *branch, const Json *tools, ChatMode mode, JsonBuf *out,
                        char err[OSMOS_ERR])
 {
+  osmos_clear(err);
   if (!chat_validate_render(messages, branch, tools, false, NULL, out, err))
     return false;
   const size_t first = is_system(messages->item[0]);

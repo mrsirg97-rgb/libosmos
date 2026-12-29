@@ -1,31 +1,61 @@
 #include "session.h"
 #include <chrono>
+#include <csignal>
+#include <iostream>
+#include <memory>
 
 namespace
 {
 using Clock = std::chrono::steady_clock;
 double since(Clock::time_point t) { return std::chrono::duration<double>(Clock::now() - t).count(); }
 
-Model *open_model(const char *path, int cap, int copies)
+struct GgufGuard
 {
-  char err[OSMOS_ERR];
-  Gguf *g = gguf_create(path, err);
-  if (!g)
+  Gguf *g = nullptr;
+  explicit GgufGuard(Gguf *p) : g(p) {}
+  ~GgufGuard()
+  {
+    if (g)
+      gguf_destroy(g);
+  }
+  GgufGuard(const GgufGuard &) = delete;
+  GgufGuard &operator=(const GgufGuard &) = delete;
+  Gguf *get() const noexcept { return g; }
+};
+
+bool emit_stdout(const std::string &s)
+{
+  if (s.empty())
+    return !ferror(stdout);
+  if (fwrite(s.data(), 1, s.size(), stdout) != s.size())
+    return false;
+  return fflush(stdout) == 0 && !ferror(stdout);
+}
+
+std::unique_ptr<Model> open_model(const char *path, int cap, int copies)
+{
+  char err[OSMOS_ERR] = "";
+  GgufGuard g(gguf_create(path, err));
+  if (!g.get())
     throw std::runtime_error(err);
-  validate(g);
-  int64_t trained;
-  if (!gguf_int(gguf_kv(g, "nemotron_h_moe.context_length"), 0, &trained) || cap > trained)
+  validate(g.get());
+  const GgufKv *ctx_kv = gguf_kv(g.get(), "nemotron_h_moe.context_length");
+  int64_t trained = 0;
+  if (!ctx_kv || ctx_kv->type == GGUF_ARRAY || !gguf_int(ctx_kv, 0, &trained) || cap > trained)
     throw std::runtime_error("requested context exceeds model context");
   // 1 GiB covers a chunk's buffers (under 128 MiB), allocation rounding and the runtime.
-  size_t free_bytes, total_bytes, need = (size_t(1) << 30) + Model::bytes(cap, copies);
+  size_t free_bytes = 0, total_bytes = 0, need = (size_t(1) << 30) + Model::bytes(cap, copies);
   ok(hipMemGetInfo(&free_bytes, &total_bytes));
-  for (size_t i = 0; i < g->n_tensors; ++i)
-    need += g->tensors[i].bytes;
+  for (size_t i = 0; i < g.get()->n_tensors; ++i)
+  {
+    const size_t tb = g.get()->tensors[i].bytes;
+    if (tb > SIZE_MAX - need)
+      throw std::runtime_error("weight size overflow");
+    need += tb;
+  }
   if (need > free_bytes)
     throw std::runtime_error("insufficient free HIP memory for model, context and scratch");
-  Model *m = new Model(path, g, cap);
-  gguf_destroy(g);
-  return m;
+  return std::make_unique<Model>(path, g.get(), cap);
 }
 
 // One prompt's greedy ids to stdout, its times to stderr; CASCADE_LOGITS names a file for the first step's logits.
@@ -40,7 +70,8 @@ int run_once(const char *path, int chunk, int gen)
   }
   if (!std::cin.eof() || prompt.empty())
     throw std::runtime_error("invalid prompt");
-  Model &m = *open_model(path, int(prompt.size()) + gen, 1);
+  auto mp = open_model(path, int(prompt.size()) + gen, 1);
+  Model &m = *mp;
   const OsmosSampling greedy = {};
   const auto start = Clock::now();
   while (m.pos < int(prompt.size()))
@@ -50,8 +81,12 @@ int run_once(const char *path, int chunk, int gen)
   const auto logits = m.read_logits();
   if (const char *to = getenv("CASCADE_LOGITS"))
   {
-    FILE *dump = fopen(to, "wbx");
-    if (!dump || fwrite(logits.data(), sizeof(float), vocab, dump) != vocab || fclose(dump))
+    FileGuard dump(fopen(to, "wbx"));
+    if (!dump.f || fwrite(logits.data(), sizeof(float), vocab, dump.f) != vocab)
+      throw std::runtime_error("cannot create logits dump");
+    FILE *raw = dump.f;
+    dump.f = nullptr;
+    if (fclose(raw))
       throw std::runtime_error("cannot create logits dump");
   }
   fprintf(stderr, "prompt=%zu chunk=%d first=%d logit=%.8g ttft_s=%.6f\n", prompt.size(), chunk, id, logits[id], read);
@@ -71,26 +106,45 @@ int run_once(const char *path, int chunk, int gen)
 class Server
 {
 public:
-  Server(const char *path, int cap) : m(*open_model(path, cap, 3)), slots{Snapshot(cap), Snapshot(cap)}, cap(cap) {}
+  explicit Server(const ServerOpts &opts)
+      : mp(open_model(opts.model.c_str(), opts.cap, opts.cache_on ? 3 : 1)), cap(opts.cap), chunk(opts.chunk),
+        cache_on(opts.cache_on), cmdq(STDIN_FILENO, [](const std::string &msg) { (void)emit_stdout(msg); })
+  {
+    if (cache_on)
+    {
+      slots.reserve(2);
+      slots.emplace_back(cap);
+      slots.emplace_back(cap);
+    }
+  }
   void loop()
   {
     setvbuf(stdout, nullptr, _IOLBF, 0);
-    setvbuf(stdin, nullptr, _IONBF, 0);
     printf("READY %d stop multi=1\n", cap);
-    for (std::string line; std::getline(std::cin, line) && line != "QUIT";)
+    if (fflush(stdout) != 0 || ferror(stdout))
+      return;
+    for (std::string line; cmdq.next_command(line);)
     {
-      Request r;
+      if (ferror(stdout))
+        return;
       if (line == "RESET")
       {
         for (auto &slot : slots)
           slot.prefix.clear();
-        puts("RESET");
+        mp->pos = 0;
+        mp->memory.clear();
+        if (puts("RESET") == EOF || fflush(stdout) != 0 || ferror(stdout))
+          return;
       }
-      else if (line.rfind("STOP ", 0)) // a STOP here is for a request that already ended
+      else
       {
+        Request r;
         const std::string refused = parse_gen(line, r, cap);
         if (!refused.empty())
-          printf("ERR %lld %s\n", r.rid, refused.c_str());
+        {
+          if (!emit_stdout(format_err(r.has_rid, r.rid, refused)))
+            return;
+        }
         else if (!answer(r))
           return;
       }
@@ -98,71 +152,121 @@ public:
   }
 
 private:
-  Model &m;
-  Snapshot slots[2];
-  int cap, victim = 0;
+  std::unique_ptr<Model> mp;
+  std::vector<Snapshot> slots;
+  int cap, chunk, victim = 0;
+  bool cache_on;
+  CommandQueue cmdq;
 
   // The longest kept start of the prompt, or an empty state.
-  int resume(const std::vector<int> &prompt)
+  int resume(const std::vector<int> &prompt, int *matched)
   {
     int from = -1;
-    for (int i = 0; i < 2; ++i)
+    for (int i = 0; i < int(slots.size()); ++i)
       if (slots[i].starts(prompt) && (from < 0 || slots[i].prefix.size() > slots[from].prefix.size()))
         from = i;
-    m.pos = 0;
+    *matched = from;
+    mp->pos = 0;
     if (from < 0)
-      m.memory.clear();
+      mp->memory.clear();
     else
-      slots[from].restore(m);
+      slots[from].restore(*mp);
     return from < 0 ? victim : from;
   }
 
   // Rows held so far of the prompt's: osmos-api keeps a waiting client's stream open on these.
   void progress(long long rid, int length, int reused, double seconds) const
   {
-    printf("PP %lld %d %d %.6f %.6f %d %s\n", rid, m.pos, length, seconds * 1000, (m.pos - reused) / seconds, reused,
-           reused ? "ram" : "none");
+    const double rate = seconds > 0.0 ? (mp->pos - reused) / seconds : 0.0;
+    printf("PP %lld %d %d %.6f %.6f %d %s\n", rid, mp->pos, length, seconds * 1000.0, rate, reused,
+           reused ? "slot" : "none");
   }
 
-  bool answer(const Request &r) // false: the input ended
+  bool answer(const Request &r) // false: the input or output stream ended
   {
-    const auto start = Clock::now();
-    const int slot = resume(r.prompt), reused = m.pos, length = int(r.prompt.size());
-    Heard heard = Heard::nothing;
-    while (m.pos < length && heard == Heard::nothing)
+    int matched = -1;
+    try
     {
-      m.forward(r.prompt.data() + m.pos, std::min(max_chunk, length - m.pos));
-      ok(hipDeviceSynchronize());
-      heard = listen(r.rid);
-      if (m.pos < length && heard == Heard::nothing)
-        progress(r.rid, length, reused, since(start));
+      const auto start = Clock::now();
+      const bool use_cache = cache_on && !r.no_cache && !slots.empty();
+      int slot = -1;
+      if (use_cache)
+        slot = resume(r.prompt, &matched);
+      else
+        mp->pos = 0, mp->memory.clear();
+      const int reused = mp->pos, length = int(r.prompt.size());
+      Heard heard = Heard::nothing;
+      while (mp->pos < length && heard == Heard::nothing)
+      {
+        mp->forward(r.prompt.data() + mp->pos, std::min(chunk, length - mp->pos));
+        ok(hipDeviceSynchronize());
+        heard = cmdq.poll_active(r.rid);
+        if (mp->pos < length && heard == Heard::nothing)
+        {
+          progress(r.rid, length, reused, since(start));
+          if (ferror(stdout))
+            return false;
+        }
+      }
+      if (heard == Heard::nothing)
+        heard = cmdq.poll_active(r.rid);
+      if (heard == Heard::quit)
+        return false;
+      int id = eos, made = 0;
+      if (heard == Heard::nothing)
+      {
+        id = mp->pick(r.sampling);
+        if (use_cache)
+        {
+          if (mp->pos != reused)
+            slots[slot].keep(*mp, r.prompt);
+          victim = 1 - slot;
+        }
+      }
+      else if (use_cache && mp->pos != reused)
+      {
+        // a read stopped part-way is kept too: the same prompt goes on from there
+        slots[slot].keep(*mp, r.prompt);
+        victim = 1 - slot;
+      }
+      const double read = since(start);
+      if (heard == Heard::nothing)
+        progress(r.rid, length, reused, read);
+      const auto decode = Clock::now();
+      while (heard == Heard::nothing)
+      {
+        printf("T %lld %d\n", r.rid, id);
+        if (ferror(stdout))
+          return false;
+        if (++made >= r.gen || id == eos)
+          break;
+        heard = cmdq.poll_active(r.rid);
+        if (heard != Heard::nothing)
+          break;
+        mp->forward(&id, 1);
+        id = mp->pick(r.sampling);
+      }
+      if (heard == Heard::quit)
+        return false;
+      printf("DONE %lld %d %d %.6f %.6f %s 0 0 %d 0 0\n", r.rid, made, length, read * 1000.0, since(decode) * 1000.0,
+             heard == Heard::stop ? "cancel" : id == eos ? "stop" : "length", reused);
+      return fflush(stdout) == 0 && !ferror(stdout);
     }
-    if (heard == Heard::quit)
-      return false;
-    if (m.pos != reused) // a read stopped part-way is kept too: the same prompt goes on from there
-      slots[slot].keep(m, r.prompt);
-    victim = 1 - slot;
-    int id = heard == Heard::nothing ? m.pick(r.sampling) : eos, made = 0;
-    const double read = since(start);
-    if (heard == Heard::nothing)
-      progress(r.rid, length, reused, read);
-    const auto decode = Clock::now();
-    while (heard == Heard::nothing)
+    catch (const std::exception &e)
     {
-      printf("T %lld %d\n", r.rid, id);
-      if (++made >= r.gen || id == eos)
-        break;
-      heard = listen(r.rid);
-      if (heard != Heard::nothing)
-        break;
-      m.forward(&id, 1);
-      id = m.pick(r.sampling);
+      try
+      {
+        (void)hipDeviceSynchronize();
+        mp->pos = 0;
+        mp->memory.clear_all();
+        if (matched >= 0 && matched < int(slots.size()))
+          slots[matched].prefix.clear();
+      }
+      catch (...)
+      {
+      }
+      return emit_stdout(format_err(true, r.rid, e.what()));
     }
-    if (heard == Heard::quit)
-      return false;
-    printf("DONE %lld %d %d %.6f %.6f %s 0 0 %d 0 0\n", r.rid, made, length, read * 1000, since(decode) * 1000,
-           heard == Heard::stop ? "cancel" : id == eos ? "stop" : "length", reused);
-    return true;
   }
 };
 } // namespace
@@ -170,8 +274,10 @@ private:
 int main(int argc, char **argv)
 try
 {
-  if (argc >= 3 && !strcmp(argv[1], "--model"))
-    return Server(argv[2], server_context(argc, argv)).loop(), 0;
+  signal(SIGPIPE, SIG_IGN);
+  (void)hipSetDeviceFlags(hipDeviceScheduleBlockingSync);
+  if (argc >= 2 && argv[1][0] == '-')
+    return Server(parse_server_opts(argc, argv)).loop(), 0;
   if (argc != 4)
     throw std::runtime_error("usage: osmos-serve-cascade3 MODEL CHUNK NEW_TOKENS < ids");
   return run_once(argv[1], positive(argv[2], max_chunk), positive(argv[3], limit - 1));
