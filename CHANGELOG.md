@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.40.0]: Nemotron-Labs-Cascade-3-30B-A3B on AMD Strix Halo (`gfx1151`)
+
+Adds experimental support for NVIDIA's **Nemotron-Labs-Cascade-3-30B-A3B** hybrid architecture (23 Mamba-2 blocks, 6 attention blocks, 23 MoE blocks; `nemotron_h_moe`) in its own standalone engine process (`bin/osmos-serve-cascade3`, built via `make cascade3`), contributed by `@aiordanescu` ([#155](https://github.com/mrsirg97-rgb/libosmos/pull/155)) and integrated with `v0.39.0`'s `osmos-api` contracts and hardening guarantees.
+
+### Cascade 3 Engine, Chat Template & Tekken Pre-Tokenizer (`src/text/{chat_cascade.c,pretok*.c}`, `tools/cascade3/`, `tools/api/`, `Makefile`)
+
+- **Cascade 3 chat template & `"tekken"` pre-tokenizer (`include/osmos/text/chat_cascade.h`, `src/text/chat_cascade.c`, `src/text/pretok.c`):**
+  - Matches NVIDIA's `chat_template.jinja` byte for byte (`tests/test_chat_cascade.c`: 32 rendered chats + 8 refusals from NVIDIA's reference output, plus `"input_text"` content parts, `py_str` control-character refusal, empty-span UB guard, and strict `reasoning_content` validation).
+  - Adds `"tekken"` pre-tokenizer mode (single-digit splitting vs `"tekken-num3"` 3-digit grouping).
+- **Standalone `osmos-serve-cascade3` engine (`tools/cascade3/`):**
+  - Runs the 52-block `MEMEM*...` hybrid schedule (`Q4_0` MoE experts, `Q8_0` dense/attention/embedding weights, `FP32` norms/SSM/router) with deterministic chunk-size invariance (`512 == 7 == 1` bit-identical logits), 2-slot in-memory prompt snapshots (including partial-prefill resume on `STOP`), and strict load-time validation of all 401 tensors and KV layout (`validate.cc`, `bin/test_cascade3_file`, rejecting `GGUF_ARRAY` for scalar keys and using `QTYPE_*` constants).
+  - Speaks `osmos-serve`'s wire protocol directly to `osmos-api` (auto-selected when GGUF `general.architecture == "nemotron_h_moe"`).
+- **Hardening & `v0.39.0` API alignment (`tools/cascade3/{proto.h,model.h,session.h,main.hip,ops.h,products.h,attention.h}`, `tools/api/`):**
+  - Bounded non-blocking POSIX `LineReader` (16 MiB line cap, `\r` stripping, embedded-NUL rejection) + 64-entry FIFO `CommandQueue` so concurrent `GEN` requests queue cleanly instead of aborting, `STOP <rid>` cancels queued or active runs, `GEN 0` fills remaining context, `cache=0` / `--no-cache-prompt` / `--max-tokens` (`<= 512`) are honored, and unsupported commands (`GRAMMAR`, `IMG`, `grammar=1`, `think_budget`, `spec=1`) fail closed while preserving `rid`.
+  - Strict RAII device/file/GGUF ownership (`HipBuf<T>` with zero leaks and ~19 GiB redundant `hipMemset` skipped on weight load, `hipDeviceSynchronize()` in `~Model()`), `forward()` bounds checks, `pick()` before snapshot save with error recovery in `Server::answer()`, NaN-safe `relu2` / `select_routes` (`picked_mask`) / `share_of()` (`c != 0.0f`), Wave32 AMD HIP guard, `-ffp-contract=off -Wextra`, and `"slot"` `PP` reuse reporting.
+  - Honest `/v1/models` `osmos.capabilities` (`structured_outputs`/`json_object`/`json_schema`/`parallel_tool_calls`/`strict_tools`/`reasoning_budget: false`, `tool_choice: ["auto"]`), Anthropic `/v1/messages` effort mapping, and fail-closed `dialect_think_budget()`, `dialect_tools_have_name()`, and `osmos.json` config checks for unsupported Cascade 3 flags.
+
+### Verification
+
+- **Host C/C++, ASan/UBSan/LSan, TSan & API suite:** `make tests`, `make asan`, TSan (`test_chat_cascade`, `test_tokenizer`, `test_api_safety`, `test_cascade3`), `bin/test_cascade3_file`, and `python3 tests/api/test_api.py` (296 run, 0 failed) all pass with `-Wall -Wextra -Werror`. New host suite `tests/test_cascade3.cc` covers synthetic GGUF validation, CLI option refusals, `GEN 0`/`cache=0`/`GRAMMAR`/`IMG` `rid` framing, and concurrent pipe queueing.
+- **Strix Halo (`gfx1151`) GPU validation:** Baseline performance & parity measured in `tools/cascade3/RESULTS.md` (`52.1–53.9 tok/s` decode, `511 tok/s` cold prefill at 4K / `310 tok/s` at 131K, `0.07–0.21 s` cached replay, bit-exact `512/7/1` chunk parity); `make cascade3` + `engine_test.py` + `http_test.py` verification after the hardening pass pending on `gfx1151`.
+
 ## [0.39.4]: Refuse Compilers That Build Wrong Kernels, and Draft Widths by Default on Muse-Glimmer-1.5
 
 ### Clang 22 or newer
