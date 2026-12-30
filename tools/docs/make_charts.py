@@ -5,7 +5,8 @@ Usage:
     python3 tools/docs/make_charts.py
 
 Outputs light and dark 200-DPI PNGs into docs/charts/ for GitHub <picture> embedding:
-    - multi_stream_scaling-{light,dark}.png   (1 vs 4 vs 8 concurrent streams, all 12 packs)
+    - multi_stream_scaling-{light,dark}.png   (Performance 140W: 1 vs 4 vs 8 concurrent streams)
+    - low_power_70w-{light,dark}.png          (Low Power 70W: 8-family scaling, % of 140W retained & J/tok)
     - depth_scaling-{light,dark}.png          (prompt processing & plain decode vs context depth)
     - session_speed-{light,dark}.png          (single-stream real coding session replay + DFlash2 markers)
     - quality_eval-{light,dark}.png           (HumanEval-164, GSM8K-100, Agent-Tool-20)
@@ -173,13 +174,13 @@ def make_multi_stream(mode):
         "osmos35b\n35B QAT · 32K",
         "Qwen4-FP8\n--int4 · 35B",
         "Qwen4-Q4\n35B Q4 · 32K",
+        "MiniCPM5\n15B Q8 · 32K",
         "Qwen4-FP8\n35B FP8 · 32K*",
         "Muse-Glimmer\n30B Dense*",
-        "MiniCPM5\n15B Q8 · 32K",
+        "NemoChonk Q8\n95B · 32K",
         "NemoChonk Q1\n95B Q8 · 32K",
         "Muse-Glimmer\n--int4 · 30B*",
         "NemoChonk\n--int4 · 95B*",
-        "NemoChonk Q8\n95B · 32K",
         "NemoChonk\n95B Lossless",
         "Ink2-Mini\n26B · 1M",
         "DS-1214-s Q5\n768B · 32K",
@@ -192,9 +193,9 @@ def make_multi_stream(mode):
         "Nemo-Flash Q5\n422B Q5_KR*",
     ]
     is_int4_f = ["--int4" in lb for lb in labels_f]
-    s1_f = [131.5, 145.5, 100.2,  87.1, 100.5,  74.0,  60.8,  97.6,  81.6,  26.0,  54.9,  66.9,  57.6, 35.2, 30.3, 38.9, 27.6, 20.8, 16.0, 13.6,  8.3,  9.6]
-    s4_f = [322.0, 272.8, 246.0, 226.1, 219.6, 182.5, 219.6, 193.8, 143.5,  97.9, 115.5, 125.2, 115.0, 73.9, 53.7, 62.9, 48.8, 41.6, 30.9, 28.9, 12.4, 11.6]
-    s8_f = [410.5, 355.3, 328.9, 324.3, 295.3, 272.9, 264.2, 252.2, 174.4, 159.8, 154.0, 154.0, 151.4, 99.4, 70.7, 67.7, 65.4, 55.4, 31.2, 24.7,  8.2,  0.0]
+    s1_f = [131.5, 145.5, 100.2,  87.1, 100.5,  98.1,  74.0,  60.8,  57.4,  81.6,  26.0,  54.9,  57.6,  35.9, 32.0, 38.9, 27.6, 20.8, 16.0, 13.6,  8.3,  9.6]
+    s4_f = [322.0, 272.8, 246.0, 226.1, 219.6, 204.9, 182.5, 219.6, 136.9, 143.5,  97.9, 115.5, 115.0, 106.5, 60.0, 62.9, 48.8, 41.6, 30.9, 28.9, 12.4, 11.6]
+    s8_f = [410.5, 355.3, 328.9, 324.3, 295.3, 277.8, 272.9, 264.2, 185.1, 174.4, 159.8, 154.0, 151.4, 138.0, 78.8, 67.7, 65.4, 55.4, 31.2, 24.7,  8.2,  0.0]
 
     x = np.arange(len(labels_f))
     w = 0.26
@@ -226,18 +227,18 @@ def make_multi_stream(mode):
                 fontsize=6.7, fontweight="semibold", color=t["fg"],
             )
 
-    # Compact helpers (osmos1.7b-q4 & osmos1.7b-q8 plain decode_bench.py)
+    # Compact helpers (osmos1.7b-q4 v0.39.2 & osmos1.7b-q8 plain decode_bench.py)
     x2 = np.array([0.0, 1.0])
     w2 = 0.255
-    c1 = ax2.bar(x2 - w2, [161.8, 106.9], width=w2, color=t["s1"], zorder=3)
-    c4 = ax2.bar(x2,      [560.0, 374.5], width=w2, color=t["s4"], zorder=3)
-    c8 = ax2.bar(x2 + w2, [750.7, 617.0], width=w2, color=t["s8"], zorder=3)
+    c1 = ax2.bar(x2 - w2, [165.7, 106.9], width=w2, color=t["s1"], zorder=3)
+    c4 = ax2.bar(x2,      [598.0, 374.5], width=w2, color=t["s4"], zorder=3)
+    c8 = ax2.bar(x2 + w2, [772.4, 617.0], width=w2, color=t["s8"], zorder=3)
 
     style_ax(ax2, t, "y")
     ax2.set_xticks([0.0, 1.0])
     ax2.set_xticklabels(["osmos1.7b-q4\n1.7B · plain", "osmos1.7b-q8\n1.7B · plain"], fontsize=8.8, fontweight="medium")
     ax2.set_xlim(-0.55, 1.55)
-    ax2.set_ylim(0, 820)
+    ax2.set_ylim(0, 845)
     ax2.set_title("Compact Helpers", fontsize=10.5, fontweight="semibold", pad=10, color=t["fg"])
 
     for bars in (c1, c4, c8):
@@ -250,7 +251,7 @@ def make_multi_stream(mode):
             )
 
     fig.suptitle(
-        "Multi-Stream Decode Scaling: 1 vs 4 vs 8 Concurrent Streams",
+        "Performance (140W) — Multi-Stream Decode Scaling: 1 vs 4 vs 8 Concurrent Streams",
         fontsize=13.5, fontweight="bold", y=0.975, color=t["fg"],
     )
     fig.legend(
@@ -265,13 +266,184 @@ def make_multi_stream(mode):
     )
     fig.text(
         0.5, 0.015,
-        "AMD Strix Halo 128 GB (performance) · osmos v0.38.0 · decode_bench.py (2K prompt / 128 decode, shipped defaults + opt-in --int4 W4A4, 0 hash diffs)  ·  "
-        "*S=16 peaks: Qwen4-FP8 356.2, Muse-Glimmer 306.5, NemoChonk --int4 198.8; Hy4.1-flash: Hy4-tokenized 2K/128 (63.6 clean S=8 @ stride=512); Ink2-Small & DS-1214 Lossless peak at S=4; Nemo-Flash Q5 S=1/2/4",
-        ha="center", va="bottom", fontsize=7.2, color=t["muted"],
+        "AMD Strix Halo 128 GB (performance 140W) · osmos v0.39.2 (MiniCPM5, NemoChonk Q8, Ink2-Mini, DS-1214-s Q5, osmos1.7b-q4 updated; historical rows v0.37–v0.38) · decode_bench.py (2K/128, 0 hash diffs)  ·  "
+        "*S=16 peaks: Qwen4-FP8 356.2, Muse-Glimmer 306.5, NemoChonk --int4 198.8; Hy4.1-flash: Hy4-tokenized 2K/128; Ink2-Small & DS-1214 Lossless peak at S=4; Nemo-Flash Q5 S=1/2/4",
+        ha="center", va="bottom", fontsize=7.1, color=t["muted"],
     )
 
     fig.subplots_adjust(left=0.055, right=0.985, top=0.78, bottom=0.145)
     fig.savefig(OUT_DIR / f"multi_stream_scaling-{mode}.png", dpi=200, facecolor=t["bg"])
+    plt.close(fig)
+
+
+# ---------------------------------------------------------------------------
+# Chart 1b: Low Power (70W power-saver) 8-Family Scaling, Retention & Energy (J/tok)
+# ---------------------------------------------------------------------------
+def make_low_power_70w(mode):
+    t = THEMES[mode]
+    setup_rc(t)
+
+    # All 8 model families measured apples-to-apples on the exact same v0.39.2 binary and prompt sets
+    # at both power-saver (70W cap) and performance (140W cap), 0 token diffs across modes & profiles.
+    # (label, color_key, s1_70, s4_70, s8_70, s1_140, s8_140, w70, w140)
+    # Note: Qwen4-FP8 S=4/S=8 use clean post-prefill decode (prompts150/qwen early EOS).
+    flagship = [
+        ("MiniCPM5\n15B · 50.9W",     "MiniCPM5",     94.22, 202.73, 272.78,  98.07, 277.78, 50.9,  82.3),
+        ("NemoChonk Q8\n95B · 44.5W", "NemoChonk-Q8", 55.01, 130.37, 165.26,  57.36, 185.09, 44.5,  74.0),
+        ("Qwen4-FP8*\n35B · 46.1W",   "Qwen4-FP8",    55.52, 105.90, 158.40,  55.83, 161.38, 46.1,  77.3),
+        ("Ink2-Mini\n26B · 56.0W",    "Ink2-Mini",    35.23, 101.48, 127.84,  35.91, 138.04, 56.0,  95.4),
+        ("Muse-Glimmer\n30B · 54.9W", "Muse-Glimmer", 63.89, 119.08, 115.92,  66.97, 151.61, 54.9, 113.3),
+        ("DS-1214-s Q5\n768B · 50.7W","DS-1214-s",    31.77,  55.66,  71.30,  31.95,  78.76, 50.7,  91.0),
+        ("Hy4.1-flash\n180B · 48.8W", "Hy4.1-flash",  24.16,  59.24,  57.46,  24.87,  62.30, 48.8,  84.6),
+    ]
+    helper = ("osmos1.7b-q4\n1.7B · 59.5W", "osmos1.7b-q4", 169.76, 550.12, 712.53, 176.43, 758.45, 59.5, 104.2)
+    all8 = flagship + [helper]
+
+    fig = plt.figure(figsize=(16.8, 9.6), dpi=200)
+    outer = gridspec.GridSpec(2, 1, height_ratios=[1.12, 1.0], hspace=0.40)
+    top_gs = gridspec.GridSpecFromSubplotSpec(1, 2, subplot_spec=outer[0], width_ratios=[7.2, 1.45], wspace=0.11)
+    bot_gs = gridspec.GridSpecFromSubplotSpec(1, 2, subplot_spec=outer[1], width_ratios=[1.10, 1.0], wspace=0.26)
+
+    ax_main = fig.add_subplot(top_gs[0])
+    ax_tiny = fig.add_subplot(top_gs[1])
+    ax_ret  = fig.add_subplot(bot_gs[0])
+    ax_jtok = fig.add_subplot(bot_gs[1])
+
+    # Top-left: 7 flagship families at 70W (1 vs 4 vs 8 streams, drafted)
+    x = np.arange(len(flagship))
+    w = 0.255
+    b1 = ax_main.bar(x - w, [r[2] for r in flagship], width=w, color=t["s1"], zorder=3)
+    b4 = ax_main.bar(x,     [r[3] for r in flagship], width=w, color=t["s4"], zorder=3)
+    b8 = ax_main.bar(x + w, [r[4] for r in flagship], width=w, color=t["s8"], zorder=3)
+
+    style_ax(ax_main, t, "y")
+    ax_main.set_xticks(x)
+    ax_main.set_xticklabels([r[0] for r in flagship], fontsize=8.4, fontweight="medium")
+    ax_main.set_ylabel("Aggregate Decode Throughput (tok/s)", fontsize=9.6, fontweight="semibold", labelpad=7)
+    ax_main.set_ylim(0, 315)
+    ax_main.set_title("Low Power (70W) Multi-Stream Decode — Flagship Families (Drafted · Actual Package W)", fontsize=10.3, fontweight="semibold", pad=10, color=t["fg"])
+
+    for bars in (b1, b4, b8):
+        for bar in bars:
+            h = bar.get_height()
+            ax_main.text(
+                bar.get_x() + bar.get_width() / 2, h + 4.0,
+                f"{h:.1f}", ha="center", va="bottom",
+                fontsize=7.3, fontweight="semibold", color=t["fg"],
+            )
+
+    # Top-right: Compact 1.7B helper on its own scale
+    x2 = np.array([0.0])
+    w2 = 0.24
+    c1 = ax_tiny.bar(x2 - w2, [helper[2]], width=w2, color=t["s1"], zorder=3)
+    c4 = ax_tiny.bar(x2,      [helper[3]], width=w2, color=t["s4"], zorder=3)
+    c8 = ax_tiny.bar(x2 + w2, [helper[4]], width=w2, color=t["s8"], zorder=3)
+    style_ax(ax_tiny, t, "y")
+    ax_tiny.set_xticks([0.0])
+    ax_tiny.set_xticklabels([helper[0]], fontsize=8.4, fontweight="medium")
+    ax_tiny.set_xlim(-0.55, 0.55)
+    ax_tiny.set_ylim(0, 810)
+    ax_tiny.set_title("Compact Helper", fontsize=10.3, fontweight="semibold", pad=10, color=t["fg"])
+    for bars in (c1, c4, c8):
+        for bar in bars:
+            h = bar.get_height()
+            ax_tiny.text(
+                bar.get_x() + bar.get_width() / 2, h + 12.0,
+                f"{h:.0f}", ha="center", va="bottom",
+                fontsize=8.0, fontweight="semibold", color=t["fg"],
+            )
+
+    # Bottom-left: Speed retained at 70W vs 140W (%) for S=1 and S=8 (sorted by S=8 retention descending)
+    ret_rows = []
+    for r in all8:
+        short = r[0].split("\n")[0]
+        r1 = r[2] / r[5] * 100.0
+        r8 = r[4] / r[6] * 100.0
+        ret_rows.append((r8, r1, short, r[7], r[8]))
+    ret_rows.sort(key=lambda z: (-z[0], -z[1]))
+
+    xr = np.arange(len(ret_rows))
+    wr = 0.34
+    br1 = ax_ret.bar(xr - wr / 2, [z[1] for z in ret_rows], width=wr, color=t["s1"], label="1 stream", zorder=3)
+    br8 = ax_ret.bar(xr + wr / 2, [z[0] for z in ret_rows], width=wr, color=t["s8"], label="8 streams", zorder=3)
+    ax_ret.axhline(100.0, color=t["muted"], linestyle=":", linewidth=0.95, alpha=0.65, zorder=1)
+    ax_ret.axhline(90.0,  color=t["s4"],    linestyle="--", linewidth=0.9, alpha=0.60, zorder=1)
+
+    style_ax(ax_ret, t, "y")
+    ax_ret.set_xticks(xr)
+    ax_ret.set_xticklabels([f"{z[2]}\n{int(z[3] + 0.5)} vs {int(z[4] + 0.5)}W" for z in ret_rows], fontsize=7.6, fontweight="medium")
+    ax_ret.set_ylim(0, 123)
+    ax_ret.set_yticks([0, 20, 40, 60, 80, 90, 100])
+    ax_ret.set_yticklabels(["0%", "20%", "40%", "60%", "80%", "90%", "100%"], fontsize=8.4)
+    ax_ret.set_ylabel("Speed Retained vs 140W (%)", fontsize=9.4, fontweight="semibold", labelpad=6)
+    ax_ret.set_title("Speed Retained at 70W vs 140W (Actual W Shown Below)", fontsize=10.2, fontweight="semibold", pad=10, color=t["fg"])
+    ax_ret.legend(loc="upper right", ncol=2, frameon=False, fontsize=8.0)
+
+    for bars in (br1, br8):
+        for bar in bars:
+            h = bar.get_height()
+            ax_ret.text(
+                bar.get_x() + bar.get_width() / 2, h + 1.8,
+                f"{h:.0f}%", ha="center", va="bottom",
+                fontsize=7.0, fontweight="semibold", color=t["fg"], zorder=5,
+                bbox=dict(facecolor=t["panel"], edgecolor="none", pad=0.5, alpha=0.85),
+            )
+
+    # Bottom-right: Energy cost per token at S=8 drafted (J/tok, lower is better) — 140W vs 70W
+    j_rows = []
+    for r in all8:
+        short = r[0].split("\n")[0]
+        j140 = r[8] / r[6]
+        j70  = r[7] / r[4]
+        sav  = (1.0 - j70 / j140) * 100.0
+        j_rows.append((j70, j140, sav, short, r[1]))
+    j_rows.sort(key=lambda z: z[0])
+
+    yj = np.arange(len(j_rows))[::-1]
+    hj = 0.35
+    style_ax(ax_jtok, t, "x")
+    ax_jtok.barh(yj + hj / 2, [z[1] for z in j_rows], height=hj, color=t["muted"], alpha=0.50, label="Performance (140W)", zorder=3)
+    ax_jtok.barh(yj - hj / 2, [z[0] for z in j_rows], height=hj, color=[t["models"][z[4]] for z in j_rows], label="Low Power (70W)", zorder=3)
+
+    ax_jtok.set_yticks(yj)
+    ax_jtok.set_yticklabels([z[3] for z in j_rows], fontsize=8.4, fontweight="semibold")
+    ax_jtok.set_xlim(0, 1.82)
+    ax_jtok.set_xlabel("Energy per Token at 8 Streams (J/tok — lower is better)", fontsize=9.3, fontweight="semibold", labelpad=6)
+    ax_jtok.set_title("Energy Cost per Token: 140W vs 70W (−33% to −39%)", fontsize=10.2, fontweight="semibold", pad=10, color=t["fg"])
+    ax_jtok.legend(
+        handles=[
+            Patch(facecolor=t["muted"], alpha=0.50, label="Performance (140W · 74–113W avg)"),
+            Patch(facecolor=t["s4"], edgecolor="none", label="Low Power (70W · 45–60W avg)"),
+        ],
+        loc="upper right", frameon=True, facecolor=t["bg"], edgecolor=t["spine"], fontsize=7.8,
+    )
+
+    for yi, (j70, j140, sav, _, ckey) in zip(yj, j_rows):
+        ax_jtok.text(j140 + 0.025, yi + hj / 2, f"{j140:.2f}", va="center", ha="left", fontsize=7.3, color=t["muted"], fontweight="medium")
+        ax_jtok.text(j70 + 0.025,  yi - hj / 2, f"{j70:.2f} J/tok (−{sav:.0f}%)", va="center", ha="left", fontsize=7.6, color=t["models"][ckey], fontweight="bold")
+
+    fig.suptitle(
+        "Low Power (70W power-saver) — 8-Family Decode Scaling, Speed Retention & Energy",
+        fontsize=13.5, fontweight="bold", y=0.978, color=t["fg"],
+    )
+    fig.legend(
+        handles=[
+            Patch(facecolor=t["s1"], edgecolor="none", label="1 stream"),
+            Patch(facecolor=t["s4"], edgecolor="none", label="4 streams"),
+            Patch(facecolor=t["s8"], edgecolor="none", label="8 streams"),
+        ],
+        loc="upper center", bbox_to_anchor=(0.5, 0.935),
+        ncol=3, frameon=False, fontsize=9.6, handlelength=1.5, columnspacing=2.0,
+    )
+    fig.text(
+        0.5, 0.012,
+        "AMD Strix Halo 128 GB (powerprofilesctl set power-saver vs performance) · osmos v0.39.2 · decode_bench.py (2K prompt / 128 decode, 0 token diffs between 70W and 140W)\n"
+        "Actual package draw measured via amdgpu PPT (44.5–59.5 W at 70W vs 74.0–113.3 W at 140W) · *Qwen4-FP8 S=4/S=8 report clean post-prefill decode; Hy4.1-flash S=8 clean is 59.7 tok/s (92.9% of 140W)",
+        ha="center", va="bottom", fontsize=7.3, color=t["muted"], linespacing=1.38,
+    )
+
+    fig.subplots_adjust(left=0.058, right=0.985, top=0.865, bottom=0.105)
+    fig.savefig(OUT_DIR / f"low_power_70w-{mode}.png", dpi=200, facecolor=t["bg"])
     plt.close(fig)
 
 
@@ -1305,6 +1477,7 @@ def main():
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     for mode in ("light", "dark"):
         make_multi_stream(mode)
+        make_low_power_70w(mode)
         make_depth_scaling(mode)
         make_session_speed(mode)
         make_quality_eval(mode)
@@ -1312,7 +1485,7 @@ def main():
         make_blackwell_scaling(mode)
         make_blackwell_depth(mode)
         make_blackwell_session(mode)
-    print(f"Generated 16 charts in {OUT_DIR}")
+    print(f"Generated 18 charts in {OUT_DIR}")
 
 
 if __name__ == "__main__":
