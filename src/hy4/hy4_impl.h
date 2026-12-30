@@ -122,6 +122,12 @@ struct Hy4Forward
   int32_t *hcnt;
   void *wait_ev;
   void *st;
+  void *s2;       /* scope-owned non-blocking side stream for overlapping shared expert behind routed experts */
+  void *e_sh_in;  /* f->st -> f->s2 handoff after sh_gate/sh_up finish */
+  void *e_sh_out; /* f->s2 -> f->st handoff before rms_hc_post reads f->sh */
+  void *eg_pace_ev; /* mid-step event pacing final Engram NVMe read to keep SSD awake across >100 ms steps */
+  int eg_pace_layer;
+  bool eg_pace_on;
   void **dev;
   float *fn_attn[HY4_MAX_LAYERS], *fn_ffn[HY4_MAX_LAYERS], *fn_out;
   float *freqs_swa, *freqs_sparse;
@@ -309,6 +315,8 @@ bool hy4_is_w4(const Hy4Forward *f, const GgufTensor *t);
 bool hy4_mm_ok(const Hy4Forward *f, const GgufTensor *t, uint32_t rows, uint32_t cols);
 bool hy4_mat(Hy4Forward *f, const GgufTensor *t, uint32_t rows, uint32_t cols, const float *x, uint32_t n, float *y,
              bool read);
+bool hy4_mat_stream(Hy4Forward *f, const GgufTensor *t, uint32_t rows, uint32_t cols, const float *x, uint32_t n,
+                    float *y, bool read, void *stream);
 bool hy4_mat_on(Hy4Forward *f, const GgufTensor *t, uint32_t rows, float *y, const float *x, uint32_t cols, uint32_t n,
                 bool read, bool *ready);
 bool hy4_mat_raw(Hy4Forward *f, uint32_t type, const void *w, uint32_t rows, uint32_t cols, const float *x, uint32_t n,
@@ -328,6 +336,7 @@ bool hy4_heads_mm(Hy4Forward *f, const void *const *tab, uint32_t heads, uint32_
                   uint32_t xs, uint32_t xh, uint32_t n, float *y, uint32_t ys, const uint32_t *yo);
 
 /* Engram, layers, MoE */
+int hy4_engram_pace_layer(const Hy4Geometry *g);
 bool hy4_embed(Hy4Forward *f, uint32_t n);
 bool hy4_engram_offsets(Hy4Forward *f, const Hy4Run *run, uint32_t runs, uint32_t n, const int32_t *tokens,
                         bool issue_first);

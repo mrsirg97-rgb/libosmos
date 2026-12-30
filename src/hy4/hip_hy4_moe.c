@@ -138,6 +138,8 @@ void hy4_moe_abort_stage(Hy4Forward *f)
 {
   if (!f)
     return;
+  if (f->s2)
+    (void)gpu_stream_drain(f->s2);
   if (f->copy_st)
     (void)gpu_stream_drain(f->copy_st);
 #ifndef __HIP_PLATFORM_AMD__
@@ -772,8 +774,37 @@ bool hy4_moe(Hy4Forward *f, uint32_t n, int l, bool read, bool on_xn, const floa
                           !f->probe && !f->w4a4_experts && n <= HY4_CPU_Q4_MAX_TOK &&
                           (uint64_t)n * K <= HY4_CPU_Q4_MAX_ROWS;
 #endif
+  MvOut tail_out[2];
+  MvSlab tail[2];
+  const bool tail_slabs =
+      !read && !f->probe && f->pf.on <= 1 && !rup_mm && !sh_mm && !sh_fused && f->is_unified && n <= MV_MAX_TOKENS &&
+      !hy4_is_w4(f, L->routed_up) && !hy4_is_w4(f, L->sh_down) &&
+      (tail_out[0] = (MvOut){f->out_moe, D, D}, tail_out[1] = (MvOut){f->sh, D, D},
+       tail[0] = (MvSlab){hy4_type(f, L->routed_up), lat, hy4_dev(f, L->routed_up), f->rsum, lat, 1u, &tail_out[0]},
+       tail[1] = (MvSlab){hy4_type(f, L->sh_down), sh, hy4_dev(f, L->sh_down), f->sh_act, sh, 1u, &tail_out[1]},
+       mv_slabs_ok(tail, 2u, n));
+  /* Overlap shared-expert ops_swiglu + sh_down on scope-owned side stream s2 behind routed experts + gather_sum +
+     routed_up whenever tail_slabs is inactive (S=4/8 drafted n > MV_MAX_TOKENS, or discrete decode) and all buffers
+     are strictly disjoint (s2 reads ga/up and writes sh_act/sh; st runs router/q8_experts/gather_sum/routed_up). */
+  const bool side_sh = !read && !tail_slabs && !sh_fused && !sh_mm && !f->probe && f->pf.on <= 1 && f->s2 &&
+                       !f->w4a4_experts && !hy4_is_w4(f, L->sh_down)
+#ifndef __HIP_PLATFORM_AMD__
+                       && !use_cpu_q4
+#endif
+      ;
+  bool side_live = false;
+  bool side_ok = true;
+  if (on_x && side_sh)
+  {
+    side_ok = hipEventRecord((hipEvent_t)f->e_sh_in, (hipStream_t)f->st) == hipSuccess &&
+              hipStreamWaitEvent((hipStream_t)f->s2, (hipEvent_t)f->e_sh_in, 0) == hipSuccess &&
+              ops_swiglu(ga, up, sh, INFINITY, NULL, n, f->sh_act, f->s2) &&
+              hy4_mat_stream(f, L->sh_down, D, sh, f->sh_act, n, f->sh, false, f->s2) &&
+              hipEventRecord((hipEvent_t)f->e_sh_out, (hipStream_t)f->s2) == hipSuccess;
+    side_live = true;
+  }
   const bool routed_ok =
-      on_x && hy4_seen(f, "ffn_x", l, f->xn, (uint64_t)n * D, false) &&
+      on_x && side_ok && hy4_seen(f, "ffn_x", l, f->xn, (uint64_t)n * D, false) &&
       hy4_seen(f, "rin", l, rin, (uint64_t)n * lat, false) && hy4_part_done(f, 15, &t) &&
 #ifndef __HIP_PLATFORM_AMD__
       (use_cpu_q4 ? hy4_moe_cpu_decode(f, l, n, logit, rin, ga, up, &sidx, &shared_done, &bad_route)
@@ -787,23 +818,18 @@ bool hy4_moe(Hy4Forward *f, uint32_t n, int l, bool read, bool on_xn, const floa
 #endif
   if (!routed_ok)
   {
-    if (pre_staged || f->staged_layer >= 0)
+    if (side_live || pre_staged || f->staged_layer >= 0)
       hy4_moe_abort_stage(f);
     return false;
   }
 #ifndef __HIP_PLATFORM_AMD__
   if (bad_route)
+  {
+    if (side_live)
+      hy4_moe_abort_stage(f);
     return true;
+  }
 #endif
-  MvOut tail_out[2];
-  MvSlab tail[2];
-  const bool tail_slabs =
-      !read && !f->probe && f->pf.on <= 1 && !rup_mm && !sh_mm && !sh_fused && f->is_unified && n <= MV_MAX_TOKENS &&
-      !hy4_is_w4(f, L->routed_up) && !hy4_is_w4(f, L->sh_down) &&
-      (tail_out[0] = (MvOut){f->out_moe, D, D}, tail_out[1] = (MvOut){f->sh, D, D},
-       tail[0] = (MvSlab){hy4_type(f, L->routed_up), lat, hy4_dev(f, L->routed_up), f->rsum, lat, 1u, &tail_out[0]},
-       tail[1] = (MvSlab){hy4_type(f, L->sh_down), sh, hy4_dev(f, L->sh_down), f->sh_act, sh, 1u, &tail_out[1]},
-       mv_slabs_ok(tail, 2u, n));
   if (tail_slabs)
     return ((K == 16u && lat == sh && !(lat & 3u) &&
              !(((uintptr_t)f->rsum | (uintptr_t)f->eg_y | (uintptr_t)ga | (uintptr_t)up | (uintptr_t)f->sh_act) & 15u))
@@ -819,33 +845,39 @@ bool hy4_moe(Hy4Forward *f, uint32_t n, int l, bool read, bool on_xn, const floa
                                             (uint32_t)g->hc, D, n, next_fn, next_rows, f->hcs, f->hc_r, f->st)
                     : hy4_rms_hc_post(f->h, f->out_moe, f->sh, hy4_fv(f, L->post_ffn_norm), g->rms_eps, f->post,
                                       (uint32_t)g->hc, D, n, f->st));
-  return (t = f->pf.on > 1 ? osmos_now_s() : 0, true) &&
-         (rup_mm ? ops_gather_sum_x16(f->probe ? f->rsum : NULL, f->eg_y, sidx, K, n, lat, f->x16, f->overflow, f->st)
-                 : ops_gather_sum(f->rsum, f->eg_y, sidx, K, n, lat, f->st)) &&
-         hy4_part_done(f, 23, &t) && hy4_seen(f, "routed_up_x", l, f->rsum, (uint64_t)n * lat, false) &&
-         (rup_mm ? mm_tokens_x16(hy4_mm_type(f, L->routed_up), hy4_dev(f, L->routed_up), D, f->out_moe, D, NULL, 0, NULL,
-                                 0, lat, f->x16, n, f->st)
-                 : hy4_mat(f, L->routed_up, D, lat, f->rsum, n, f->out_moe, read)) &&
-         (!(f->ad.sites & OSMOS_ADAPTER_FFN) ||
-          osmos_adapter_gpu_apply(&f->ad, OSMOS_SITE_FFN, l, f->out_moe, n, D, f->st)) &&
-         hy4_part_done(f, 21, &t) &&
+  const bool tail_ok =
+      (t = f->pf.on > 1 ? osmos_now_s() : 0, true) &&
+      (rup_mm ? ops_gather_sum_x16(f->probe ? f->rsum : NULL, f->eg_y, sidx, K, n, lat, f->x16, f->overflow, f->st)
+              : ops_gather_sum(f->rsum, f->eg_y, sidx, K, n, lat, f->st)) &&
+      hy4_part_done(f, 23, &t) && hy4_seen(f, "routed_up_x", l, f->rsum, (uint64_t)n * lat, false) &&
+      (rup_mm ? mm_tokens_x16(hy4_mm_type(f, L->routed_up), hy4_dev(f, L->routed_up), D, f->out_moe, D, NULL, 0, NULL,
+                              0, lat, f->x16, n, f->st)
+              : hy4_mat(f, L->routed_up, D, lat, f->rsum, n, f->out_moe, read)) &&
+      (!(f->ad.sites & OSMOS_ADAPTER_FFN) ||
+       osmos_adapter_gpu_apply(&f->ad, OSMOS_SITE_FFN, l, f->out_moe, n, D, f->st)) &&
+      hy4_part_done(f, 21, &t) &&
+      (side_live ? hipStreamWaitEvent((hipStream_t)f->st, (hipEvent_t)f->e_sh_out, 0) == hipSuccess
+                 : (
 #ifndef __HIP_PLATFORM_AMD__
-         (shared_done ||
+                       shared_done ||
 #else
-         (sh_fused ||
+                       sh_fused ||
 #endif
-          ((sh_mm ? ops_swiglu_x16(ga, up, sh, INFINITY, NULL, n, f->probe ? f->sh_act : NULL, f->x16, f->overflow,
-                                   f->st)
-                  : ops_swiglu(ga, up, sh, INFINITY, NULL, n, f->sh_act, f->st)) &&
-           hy4_seen(f, "sh_down_x", l, f->sh_act, (uint64_t)n * sh, false) &&
-           (sh_mm ? mm_tokens_x16(hy4_mm_type(f, L->sh_down), hy4_dev(f, L->sh_down), D, f->sh, D, NULL, 0, NULL, 0, sh,
-                                  f->x16, n, f->st)
-                  : hy4_mat(f, L->sh_down, D, sh, f->sh_act, n, f->sh, read)))) &&
-         (!(f->ad.sites & (OSMOS_ADAPTER_FFN | OSMOS_ADAPTER_FFN_SHEXP)) ||
-          osmos_adapter_gpu_apply(&f->ad, OSMOS_SITE_FFN, l, f->sh, n, D, f->st)) &&
-         (next_fn ? hy4_rms_hc_post_dot_r(f->h, f->out_moe, f->sh, hy4_fv(f, L->post_ffn_norm), g->rms_eps, f->post,
-                                          (uint32_t)g->hc, D, n, next_fn, next_rows, f->hcs, f->hc_r, f->st)
-                  : hy4_rms_hc_post(f->h, f->out_moe, f->sh, hy4_fv(f, L->post_ffn_norm), g->rms_eps, f->post,
-                                    (uint32_t)g->hc, D, n, f->st)) &&
-         hy4_part_done(f, 22, &t);
+                       ((sh_mm ? ops_swiglu_x16(ga, up, sh, INFINITY, NULL, n, f->probe ? f->sh_act : NULL, f->x16,
+                                                f->overflow, f->st)
+                               : ops_swiglu(ga, up, sh, INFINITY, NULL, n, f->sh_act, f->st)) &&
+                        hy4_seen(f, "sh_down_x", l, f->sh_act, (uint64_t)n * sh, false) &&
+                        (sh_mm ? mm_tokens_x16(hy4_mm_type(f, L->sh_down), hy4_dev(f, L->sh_down), D, f->sh, D, NULL, 0,
+                                               NULL, 0, sh, f->x16, n, f->st)
+                               : hy4_mat(f, L->sh_down, D, sh, f->sh_act, n, f->sh, read))))) &&
+      (!(f->ad.sites & (OSMOS_ADAPTER_FFN | OSMOS_ADAPTER_FFN_SHEXP)) ||
+       osmos_adapter_gpu_apply(&f->ad, OSMOS_SITE_FFN, l, f->sh, n, D, f->st)) &&
+      (next_fn ? hy4_rms_hc_post_dot_r(f->h, f->out_moe, f->sh, hy4_fv(f, L->post_ffn_norm), g->rms_eps, f->post,
+                                       (uint32_t)g->hc, D, n, next_fn, next_rows, f->hcs, f->hc_r, f->st)
+               : hy4_rms_hc_post(f->h, f->out_moe, f->sh, hy4_fv(f, L->post_ffn_norm), g->rms_eps, f->post,
+                                 (uint32_t)g->hc, D, n, f->st)) &&
+      hy4_part_done(f, 22, &t);
+  if (!tail_ok && side_live)
+    hy4_moe_abort_stage(f);
+  return tail_ok;
 }

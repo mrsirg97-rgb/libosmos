@@ -16,9 +16,9 @@ bool hy4_mm_ok(const Hy4Forward *f, const GgufTensor *t, uint32_t rows, uint32_t
   return t && !hy4_is_w4(f, t) && (mm_known(ty) || ty == QTYPE_BF16) && mm_fits(ty, rows, cols);
 }
 
-static GpuMatCtx hy4_mat_ctx(Hy4Forward *f, uint32_t cols)
+static GpuMatCtx hy4_mat_ctx_on(Hy4Forward *f, uint32_t cols, void *stream)
 {
-  return (GpuMatCtx){.stream = f->st,
+  return (GpuMatCtx){.stream = stream,
                      .x16 = f->x16,
                      .overflow = f->overflow,
                      .x16_tokens = f->x16_tokens,
@@ -28,6 +28,8 @@ static GpuMatCtx hy4_mat_ctx(Hy4Forward *f, uint32_t cols)
                      .w4_act = {f->w4_x_q, f->w4_x_sx, cols, f->chunk_tokens}};
 }
 
+static GpuMatCtx hy4_mat_ctx(Hy4Forward *f, uint32_t cols) { return hy4_mat_ctx_on(f, cols, f->st); }
+
 bool hy4_mat_raw(Hy4Forward *f, uint32_t type, const void *w, uint32_t rows, uint32_t cols, const float *x, uint32_t n,
                  float *y, bool read)
 {
@@ -35,12 +37,18 @@ bool hy4_mat_raw(Hy4Forward *f, uint32_t type, const void *w, uint32_t rows, uin
   return gpu_mat_one(&c, type, false, w, rows, cols, x, cols, n, y, rows, read);
 }
 
+bool hy4_mat_stream(Hy4Forward *f, const GgufTensor *t, uint32_t rows, uint32_t cols, const float *x, uint32_t n,
+                    float *y, bool read, void *stream)
+{
+  const GpuMatCtx c = hy4_mat_ctx_on(f, cols, stream);
+  const bool w4 = hy4_is_w4(f, t);
+  return gpu_mat_one(&c, w4 ? t->type : hy4_type(f, t), w4, hy4_dev(f, t), rows, cols, x, cols, n, y, rows, read);
+}
+
 bool hy4_mat(Hy4Forward *f, const GgufTensor *t, uint32_t rows, uint32_t cols, const float *x, uint32_t n, float *y,
              bool read)
 {
-  const GpuMatCtx c = hy4_mat_ctx(f, cols);
-  const bool w4 = hy4_is_w4(f, t);
-  return gpu_mat_one(&c, w4 ? t->type : hy4_type(f, t), w4, hy4_dev(f, t), rows, cols, x, cols, n, y, rows, read);
+  return hy4_mat_stream(f, t, rows, cols, x, n, y, read, f->st);
 }
 
 bool hy4_mat_on(Hy4Forward *f, const GgufTensor *t, uint32_t rows, float *y, const float *x, uint32_t cols, uint32_t n,

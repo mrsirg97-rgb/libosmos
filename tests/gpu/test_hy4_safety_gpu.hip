@@ -2067,6 +2067,115 @@ static void test_v0385_new_ops() {
   printf("  v0.38.5 new ops (mla_q nope=192, mla_qnorm_kv_runs, gather_sum_swiglu, hc_pre D=3072, post_dot 1tok) ok\n");
 }
 
+static void test_v0392_engram_pace_and_s2_overlap() {
+  // (a) hy4_engram_pace_layer boundary cases
+  CHECK(hy4_engram_pace_layer(nullptr) == -1);
+  Hy4Geometry g = {};
+  CHECK(hy4_engram_pace_layer(&g) == -1);
+  g.n_layers = 42;
+  g.n_engram = 1;
+  g.engram[1] = true;
+  CHECK(hy4_engram_pace_layer(&g) == -1);  // single Engram layer: cannot defer e=0
+  // hy4.1-flash layout: layers {1, 11, 21, 31} -> pace at 31 - 5 = 26 (> prev 21, 4 full layers of GPU runway)
+  g.n_engram = 4;
+  g.engram[11] = g.engram[21] = g.engram[31] = true;
+  CHECK(hy4_engram_pace_layer(&g) == 26);
+  // Too-early final Engram layer (last < 9)
+  Hy4Geometry g_early = {};
+  g_early.n_layers = 12;
+  g_early.n_engram = 2;
+  g_early.engram[1] = g_early.engram[8] = true;
+  CHECK(hy4_engram_pace_layer(&g_early) == -1);
+  // Tightly spaced final two Engram layers (last - 5 <= prev)
+  Hy4Geometry g_tight = {};
+  g_tight.n_layers = 42;
+  g_tight.n_engram = 3;
+  g_tight.engram[1] = g_tight.engram[27] = g_tight.engram[31] = true;
+  CHECK(hy4_engram_pace_layer(&g_tight) == -1);
+
+  // (b) Concurrent s2 shared-expert overlap (ops_swiglu + mv_strided BF16) vs serial st: 0-ULP bit-exact for n=1..32
+  const uint32_t D = 3072, SH = 1536, MAXN = 32;
+  std::vector<uint16_t> hw_sh((size_t)D * SH), hw_ru((size_t)D * SH);
+  std::vector<float> hga((size_t)MAXN * SH), hup((size_t)MAXN * SH), hrsum((size_t)MAXN * SH);
+  for (size_t i = 0; i < hw_sh.size(); i++) {
+    float v0 = detf((uint32_t)i + 3001u) * 0.25f;
+    float v1 = detf((uint32_t)i + 4001u) * 0.25f;
+    uint32_t u0 = fbits(v0), u1 = fbits(v1);
+    hw_sh[i] = (uint16_t)(u0 >> 16);
+    hw_ru[i] = (uint16_t)(u1 >> 16);
+  }
+  for (size_t i = 0; i < hga.size(); i++) {
+    hga[i] = detf((uint32_t)i + 5001u) * 2.0f;
+    hup[i] = detf((uint32_t)i + 6001u) * 2.0f;
+    hrsum[i] = detf((uint32_t)i + 7001u) * 1.5f;
+  }
+  uint16_t *dw_sh, *dw_ru;
+  float *dga, *dup, *drsum, *dact_ref, *dsh_ref, *dout_ref, *dact_got, *dsh_got, *dout_got;
+  HIP_OK(hipMalloc(&dw_sh, hw_sh.size() * 2));
+  HIP_OK(hipMalloc(&dw_ru, hw_ru.size() * 2));
+  HIP_OK(hipMalloc(&dga, hga.size() * 4));
+  HIP_OK(hipMalloc(&dup, hup.size() * 4));
+  HIP_OK(hipMalloc(&drsum, hrsum.size() * 4));
+  HIP_OK(hipMalloc(&dact_ref, hga.size() * 4));
+  HIP_OK(hipMalloc(&dact_got, hga.size() * 4));
+  HIP_OK(hipMalloc(&dsh_ref, (size_t)MAXN * D * 4));
+  HIP_OK(hipMalloc(&dsh_got, (size_t)MAXN * D * 4));
+  HIP_OK(hipMalloc(&dout_ref, (size_t)MAXN * D * 4));
+  HIP_OK(hipMalloc(&dout_got, (size_t)MAXN * D * 4));
+  HIP_OK(hipMemcpy(dw_sh, hw_sh.data(), hw_sh.size() * 2, hipMemcpyHostToDevice));
+  HIP_OK(hipMemcpy(dw_ru, hw_ru.data(), hw_ru.size() * 2, hipMemcpyHostToDevice));
+  HIP_OK(hipMemcpy(dga, hga.data(), hga.size() * 4, hipMemcpyHostToDevice));
+  HIP_OK(hipMemcpy(dup, hup.data(), hup.size() * 4, hipMemcpyHostToDevice));
+  HIP_OK(hipMemcpy(drsum, hrsum.data(), hrsum.size() * 4, hipMemcpyHostToDevice));
+
+  hipStream_t st = nullptr, s2 = nullptr;
+  hipEvent_t e_in = nullptr, e_out = nullptr;
+  HIP_OK(hipStreamCreate(&st));
+  HIP_OK(hipStreamCreateWithFlags(&s2, hipStreamNonBlocking));
+  HIP_OK(hipEventCreateWithFlags(&e_in, hipEventDisableTiming));
+  HIP_OK(hipEventCreateWithFlags(&e_out, hipEventDisableTiming));
+
+  for (uint32_t nt : {1u, 8u, 12u, 24u, 32u}) {
+    // Reference: serial on st
+    CHECK(mv_strided(QTYPE_BF16, dw_ru, D, SH, drsum, SH, nt, dout_ref, D, st));
+    CHECK(ops_swiglu(dga, dup, SH, INFINITY, nullptr, nt, dact_ref, st));
+    CHECK(mv_strided(QTYPE_BF16, dw_sh, D, SH, dact_ref, SH, nt, dsh_ref, D, st));
+    // Overlapped: s2 runs ops_swiglu + sh_down concurrently with st routed_up
+    HIP_OK(hipEventRecord(e_in, st));
+    HIP_OK(hipStreamWaitEvent(s2, e_in, 0));
+    CHECK(ops_swiglu(dga, dup, SH, INFINITY, nullptr, nt, dact_got, s2));
+    CHECK(mv_strided(QTYPE_BF16, dw_sh, D, SH, dact_got, SH, nt, dsh_got, D, s2));
+    HIP_OK(hipEventRecord(e_out, s2));
+    CHECK(mv_strided(QTYPE_BF16, dw_ru, D, SH, drsum, SH, nt, dout_got, D, st));
+    HIP_OK(hipStreamWaitEvent(st, e_out, 0));
+    HIP_OK(hipStreamSynchronize(st));
+
+    std::vector<float> s0((size_t)nt * D), s1((size_t)nt * D), o0((size_t)nt * D), o1((size_t)nt * D);
+    HIP_OK(hipMemcpy(s0.data(), dsh_ref, s0.size() * 4, hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(s1.data(), dsh_got, s1.size() * 4, hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(o0.data(), dout_ref, o0.size() * 4, hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(o1.data(), dout_got, o1.size() * 4, hipMemcpyDeviceToHost));
+    CHECK(memcmp(s0.data(), s1.data(), s0.size() * 4) == 0);
+    CHECK(memcmp(o0.data(), o1.data(), o0.size() * 4) == 0);
+  }
+  // (c) hy4_moe_abort_stage drains s2 safely and tolerates NULL
+  hy4_moe_abort_stage(nullptr);
+  Hy4Forward stub = {};
+  stub.s2 = (void *)s2;
+  CHECK(ops_swiglu(dga, dup, SH, INFINITY, nullptr, MAXN, dact_got, s2));
+  hy4_moe_abort_stage(&stub);
+  CHECK(hipStreamQuery(s2) == hipSuccess);
+
+  HIP_OK(hipEventDestroy(e_out));
+  HIP_OK(hipEventDestroy(e_in));
+  HIP_OK(hipStreamDestroy(s2));
+  HIP_OK(hipStreamDestroy(st));
+  HIP_OK(hipFree(dw_sh)); HIP_OK(hipFree(dw_ru)); HIP_OK(hipFree(dga)); HIP_OK(hipFree(dup));
+  HIP_OK(hipFree(drsum)); HIP_OK(hipFree(dact_ref)); HIP_OK(hipFree(dact_got));
+  HIP_OK(hipFree(dsh_ref)); HIP_OK(hipFree(dsh_got)); HIP_OK(hipFree(dout_ref)); HIP_OK(hipFree(dout_got));
+  printf("  v0.39.2 hy4 engram pacing + s2 shared-expert overlap 0-ULP + abort drain ok\n");
+}
+
 int main() {
   printf("test_hy4_safety_gpu:\n");
   test_forward_null_guards();
@@ -2088,6 +2197,7 @@ int main() {
   test_bf16_hy4_shapes();
   test_v0383_new_ops();
   test_v0385_new_ops();
+  test_v0392_engram_pace_and_s2_overlap();
   printf("test_hy4_safety_gpu: ALL PASS\n");
   return 0;
 }

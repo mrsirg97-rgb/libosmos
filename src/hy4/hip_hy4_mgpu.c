@@ -585,13 +585,15 @@ bool hy4_mgpu_drain_all(const Hy4Forward *f)
   if (!f)
     return true;
   const uint32_t ns = f->n_stages ? f->n_stages : 1u;
-  MgpuStageStream st[OSMOS_MAX_GPUS];
+  MgpuStageStream st[2 * OSMOS_MAX_GPUS];
   uint32_t cnt = 0;
   for (uint32_t d = 0; d < ns; d++)
   {
     const Hy4Forward *s = f->stages[d] ? f->stages[d] : (d == 0u ? f : NULL);
     if (s && s->st)
       st[cnt++] = (MgpuStageStream){s->device_id, s->st, s->copy_st};
+    if (s && s->s2)
+      st[cnt++] = (MgpuStageStream){s->device_id, s->s2, NULL};
   }
   return mgpu_drain_all(st, cnt);
 }

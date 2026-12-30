@@ -25,6 +25,8 @@ void hy4_stage_destroy_body(Hy4Forward *f)
     return;
   if (f->st)
     (void)gpu_stream_drain((void *)f->st);
+  if (f->s2)
+    (void)gpu_stream_drain((void *)f->s2);
   if (f->copy_st)
     (void)gpu_stream_drain((void *)f->copy_st);
 #ifndef __HIP_PLATFORM_AMD__
@@ -52,6 +54,14 @@ void hy4_stage_destroy_body(Hy4Forward *f)
   }
   if (f->copy_st)
     (void)hipStreamDestroy((hipStream_t)f->copy_st), f->copy_st = NULL;
+  if (f->eg_pace_ev)
+    (void)hipEventDestroy((hipEvent_t)f->eg_pace_ev), f->eg_pace_ev = NULL;
+  if (f->e_sh_out)
+    (void)hipEventDestroy((hipEvent_t)f->e_sh_out), f->e_sh_out = NULL;
+  if (f->e_sh_in)
+    (void)hipEventDestroy((hipEvent_t)f->e_sh_in), f->e_sh_in = NULL;
+  if (f->s2)
+    (void)hipStreamDestroy((hipStream_t)f->s2), f->s2 = NULL;
   if (f->st)
     hipStreamDestroy((hipStream_t)f->st), f->st = NULL;
   for (int l = 0; l < HY4_MAX_LAYERS; l++)
@@ -291,6 +301,7 @@ void hy4_stage_init_fields(Hy4Forward *f, Hy4Forward *root, const Hy4Weights *w,
   f->is_unified = false;
 #endif
   f->stage_moe_bytes = hy4_stage_moe_bytes(f);
+  f->eg_pace_layer = -1;
   for (int l = 0; l < HY4_MAX_LAYERS; l++)
     f->dfly_slot[l] = -1;
 }
@@ -301,6 +312,12 @@ bool hy4_stage_build_resident(Hy4Forward *f, const int *fds, const Hy4Options *o
   const Hy4Geometry *g = &w->geo;
   bool ok = (hipStreamCreate((hipStream_t *)&f->st) == hipSuccess || osmos_fail(err, "the step's stream not made"));
   ok = ok && ((f->wait_ev = gpu_event_create()) != NULL || osmos_fail(err, "the wait event not made"));
+  ok = ok && ((hipStreamCreateWithFlags((hipStream_t *)&f->s2, hipStreamNonBlocking) == hipSuccess &&
+               hipEventCreateWithFlags((hipEvent_t *)&f->e_sh_in, hipEventDisableTiming) == hipSuccess &&
+               hipEventCreateWithFlags((hipEvent_t *)&f->e_sh_out, hipEventDisableTiming) == hipSuccess &&
+               (!f->is_primary ||
+                hipEventCreateWithFlags((hipEvent_t *)&f->eg_pace_ev, hipEventDisableTiming) == hipSuccess)) ||
+              osmos_fail(err, "the side stream or events not made"));
   ok = ok && hy4_upload(f, err);
   ok = ok && head_tables(f, err);
   if (ok && f->skip_output && (f->is_primary || (f->is_last && f->want_dfly)))
