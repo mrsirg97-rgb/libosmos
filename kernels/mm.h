@@ -1279,6 +1279,312 @@ __global__ __launch_bounds__(256) void gemm_swiglu_kernel(const uint8_t* __restr
   if (over) atomicOr(overflow, 1);
 }
 
+// K-split fused dense gate + up + SwiGLU directly from tiled x16 into tiled xe16 for small/medium batches (n <= 64):
+// 16-row CTAs (rows / 16 workgroups -> full CU utilization on narrow shared experts like 512x2560/4096) with
+// zero-LDS register-direct streaming for Q8_0 / Q4_0 / BF16R on HIP and exact tile()-order K-partition sums (0-ULP
+// bit-identical to mm_tokens_x16 + ops_swiglu_x16 and gemm_swiglu_kernel).
+template <quant::Type T, class S, int CT>
+__global__ __launch_bounds__(kWave* S::kWaves) void tile_swiglu_kernel(
+    const uint8_t* __restrict__ wg, const uint8_t* __restrict__ wu, uint32_t rows, uint32_t cols,
+    const _Float16* __restrict__ x16, uint32_t n, float lim, _Float16* __restrict__ xe16,
+    int32_t* __restrict__ overflow) {
+  constexpr int SL = S::kSlab, G = SL / kTile, W = S::kWaves;
+  constexpr bool kQ8Stream = !osmos_cuda && T == quant::kQ8_0 && SL == 128;
+  constexpr bool kQ4Stream = !osmos_cuda && T == quant::kQ4_0 && SL == 128;
+  constexpr bool kBf16RStream = !osmos_cuda && kBf16RegA<T> && SL == 128;
+  constexpr bool kNoWeightLds = kQ8Stream || kQ4Stream || kBf16RStream;
+  constexpr int kPartHalves2 = 2 * W * 8 * kWave * 2;
+  constexpr int kHStride = kTile + 2;
+  constexpr int kEpiHalves = kTile * kHStride;
+  constexpr int kMinLds = kPartHalves2 > kEpiHalves ? kPartHalves2 : kEpiHalves;
+  constexpr int kLds = kNoWeightLds ? kMinLds : (S::kSlabHalves > kMinLds ? S::kSlabHalves : kMinLds);
+  __shared__ __attribute__((aligned(32))) _Float16 lds_all[kLds];
+  const uint32_t row0 = blockIdx.x * kTile, c0 = blockIdx.y * kTile * CT;
+  if (row0 >= rows || c0 >= n) return;
+  const int lane = threadIdx.x % kWave, wave = threadIdx.x / kWave;
+  const int tiles = (int) ((n - c0 + kTile - 1) / kTile) < CT ? (int) ((n - c0 + kTile - 1) / kTile) : CT;
+  const _Float16* xb[CT];
+#pragma unroll
+  for (int ct = 0; ct < CT; ct++) {
+    const uint32_t t0 = c0 + (uint32_t) ct * kTile;
+    xb[ct] = x16 + x16_at(t0 < n ? t0 : c0, 0, cols);
+  }
+  f8 acc_g[CT] = {}, acc_u[CT] = {};
+#if defined(__HIP__)
+  if constexpr (kQ8Stream) {
+    const int half = lane / kTile, col = lane % kTile;
+    const size_t rb = (size_t) (cols >> 5) * 34u;
+    const uint8_t* rpg = wg + (size_t) (row0 + (uint32_t) col) * rb;
+    const uint8_t* rpu = wu + (size_t) (row0 + (uint32_t) col) * rb;
+    const uint32_t qoff0 = 2u + (uint32_t) half * 8u, qoff1 = qoff0 + 16u;
+    typedef uint32_t u4v __attribute__((ext_vector_type(4)));
+    for (uint32_t k0 = (uint32_t) wave * SL; k0 < cols; k0 += (uint32_t) W * SL) {
+      const uint8_t* bpg = rpg + (size_t) (k0 >> 5) * 34u;
+      const uint8_t* bpu = rpu + (size_t) (k0 >> 5) * 34u;
+#pragma unroll
+      for (int pair = 0; pair < 4; pair += 2) {
+        uint16_t dsg[2], dsu[2];
+        uint64_t q0g[2], q1g[2], q0u[2], q1u[2];
+#pragma unroll
+        for (int i = 0; i < 2; i++) {
+          const uint8_t* pg = bpg + (pair + i) * 34;
+          const uint8_t* pu = bpu + (pair + i) * 34;
+          dsg[i] = (uint16_t) quant::ld16(pg);
+          __builtin_memcpy(&q0g[i], pg + qoff0, sizeof q0g[i]);
+          __builtin_memcpy(&q1g[i], pg + qoff1, sizeof q1g[i]);
+          dsu[i] = (uint16_t) quant::ld16(pu);
+          __builtin_memcpy(&q0u[i], pu + qoff0, sizeof q0u[i]);
+          __builtin_memcpy(&q1u[i], pu + qoff1, sizeof q1u[i]);
+        }
+#pragma unroll
+        for (int i = 0; i < 2; i++) {
+          const uint32_t dg2 = osmos_f16_splat(dsg[i]);
+          const uint32_t du2 = osmos_f16_splat(dsu[i]);
+          const uint64_t qqg[2] = {q0g[i], q1g[i]};
+          const uint64_t qqu[2] = {q0u[i], q1u[i]};
+#pragma unroll
+          for (int sub = 0; sub < 2; sub++) {
+            uint32_t lo0, hi0, lo1, hi1;
+            osmos_q8_dequant4_u32((uint32_t) qqg[sub], dg2, lo0, hi0);
+            osmos_q8_dequant4_u32((uint32_t) (qqg[sub] >> 32), dg2, lo1, hi1);
+            const h8 mg = __builtin_bit_cast(h8, u4v{lo0, hi0, lo1, hi1});
+            const h8 tg = lane_other_half(mg);
+            h16 ag;
+#pragma unroll
+            for (int j = 0; j < quant::kChunk; j++)
+              ag[j] = half ? tg[j] : mg[j], ag[quant::kChunk + j] = half ? mg[j] : tg[j];
+            osmos_q8_dequant4_u32((uint32_t) qqu[sub], du2, lo0, hi0);
+            osmos_q8_dequant4_u32((uint32_t) (qqu[sub] >> 32), du2, lo1, hi1);
+            const h8 mu = __builtin_bit_cast(h8, u4v{lo0, hi0, lo1, hi1});
+            const h8 tu = lane_other_half(mu);
+            h16 au;
+#pragma unroll
+            for (int j = 0; j < quant::kChunk; j++)
+              au[j] = half ? tu[j] : mu[j], au[quant::kChunk + j] = half ? mu[j] : tu[j];
+            const uint64_t goff = (uint64_t) (k0 / kTile + 2 * (pair + i) + sub) * kFrag;
+#pragma unroll
+            for (int ct = 0; ct < CT; ct++)
+              if (CT == 1 || ct < tiles) {
+                const osmos_fb bg = osmos_load_b(xb[ct] + goff);
+                acc_g[ct] = osmos_mma(ag, bg, acc_g[ct]);
+                acc_u[ct] = osmos_mma(au, bg, acc_u[ct]);
+              }
+          }
+        }
+      }
+    }
+  } else if constexpr (kQ4Stream) {
+    const int half = lane / kTile, col = lane % kTile;
+    const size_t rb = (size_t) (cols >> 5) * 18u;
+    const uint8_t* rpg = wg + (size_t) (row0 + (uint32_t) col) * rb;
+    const uint8_t* rpu = wu + (size_t) (row0 + (uint32_t) col) * rb;
+    const uint32_t qoff = 2u + (uint32_t) half * 8u;
+    for (uint32_t k0 = (uint32_t) wave * SL; k0 < cols; k0 += (uint32_t) W * SL) {
+      const uint8_t* bpg = rpg + (size_t) (k0 >> 5) * 18u;
+      const uint8_t* bpu = rpu + (size_t) (k0 >> 5) * 18u;
+      uint16_t dsg[4], dsu[4];
+      uint64_t qsg[4], qsu[4];
+#pragma unroll
+      for (int blk = 0; blk < 4; blk++) {
+        const uint8_t* pg = bpg + blk * 18;
+        const uint8_t* pu = bpu + blk * 18;
+        dsg[blk] = (uint16_t) quant::ld16(pg);
+        __builtin_memcpy(&qsg[blk], pg + qoff, sizeof qsg[blk]);
+        dsu[blk] = (uint16_t) quant::ld16(pu);
+        __builtin_memcpy(&qsu[blk], pu + qoff, sizeof qsu[blk]);
+      }
+#pragma unroll
+      for (int blk = 0; blk < 4; blk++) {
+        const uint32_t dg2 = osmos_f16_splat(dsg[blk]);
+        const uint32_t du2 = osmos_f16_splat(dsu[blk]);
+        const uint32_t wg0 = (uint32_t) qsg[blk], wg1 = (uint32_t) (qsg[blk] >> 32);
+        const uint32_t wu0 = (uint32_t) qsu[blk], wu1 = (uint32_t) (qsu[blk] >> 32);
+#pragma unroll
+        for (int sub = 0; sub < 2; sub++) {
+          const uint32_t sh = (uint32_t) (4 * sub);
+          const h8 mg = quant::q4_0_pair_h((wg0 >> sh) & 0x0F0F0F0Fu, (wg1 >> sh) & 0x0F0F0F0Fu, dg2);
+          const h8 tg = lane_other_half(mg);
+          h16 ag;
+#pragma unroll
+          for (int j = 0; j < quant::kChunk; j++)
+            ag[j] = half ? tg[j] : mg[j], ag[quant::kChunk + j] = half ? mg[j] : tg[j];
+          const h8 mu = quant::q4_0_pair_h((wu0 >> sh) & 0x0F0F0F0Fu, (wu1 >> sh) & 0x0F0F0F0Fu, du2);
+          const h8 tu = lane_other_half(mu);
+          h16 au;
+#pragma unroll
+          for (int j = 0; j < quant::kChunk; j++)
+            au[j] = half ? tu[j] : mu[j], au[quant::kChunk + j] = half ? mu[j] : tu[j];
+          const uint64_t goff = (uint64_t) (k0 / kTile + 2 * blk + sub) * kFrag;
+#pragma unroll
+          for (int ct = 0; ct < CT; ct++)
+            if (CT == 1 || ct < tiles) {
+              const osmos_fb bg = osmos_load_b(xb[ct] + goff);
+              acc_g[ct] = osmos_mma(ag, bg, acc_g[ct]);
+              acc_u[ct] = osmos_mma(au, bg, acc_u[ct]);
+            }
+        }
+      }
+    }
+  } else if constexpr (kBf16RStream) {
+    const int half = lane / kTile, col = lane % kTile;
+    for (uint32_t k0 = (uint32_t) wave * SL; k0 < cols; k0 += (uint32_t) W * SL) {
+      int kk;
+      const uint4* base_g = (const uint4*) quant::at<T>(wg, row0 + col, cols, k0 / quant::kChunk, &kk);
+      const uint4* base_u = (const uint4*) quant::at<T>(wu, row0 + col, cols, k0 / quant::kChunk, &kk);
+#pragma unroll
+      for (int g0 = 0; g0 < G; g0 += 4) {
+        uint4 rg[4], ru[4];
+#pragma unroll
+        for (int u = 0; u < 4; u++) {
+          rg[u] = base_g[2 * (g0 + u) + half];
+          ru[u] = base_u[2 * (g0 + u) + half];
+        }
+#pragma unroll
+        for (int u = 0; u < 4; u++) {
+          const uint32_t ug[4] = {rg[u].x, rg[u].y, rg[u].z, rg[u].w};
+          const uint32_t uu[4] = {ru[u].x, ru[u].y, ru[u].z, ru[u].w};
+          h8 mg, mu;
+#pragma unroll
+          for (int i = 0; i < 4; i++) {
+            float fg0 = __uint_as_float((ug[i] & 0xFFFFu) << 16), fg1 = __uint_as_float(ug[i] & 0xFFFF0000u);
+            float fu0 = __uint_as_float((uu[i] & 0xFFFFu) << 16), fu1 = __uint_as_float(uu[i] & 0xFFFF0000u);
+            osmos_keep(fg0);
+            osmos_keep(fg1);
+            osmos_keep(fu0);
+            osmos_keep(fu1);
+            mg[2 * i] = (_Float16) fg0, mg[2 * i + 1] = (_Float16) fg1;
+            mu[2 * i] = (_Float16) fu0, mu[2 * i + 1] = (_Float16) fu1;
+          }
+          const h8 tg = lane_other_half(mg), tu = lane_other_half(mu);
+          h16 ag, au;
+#pragma unroll
+          for (int j = 0; j < quant::kChunk; j++) {
+            ag[j] = half ? tg[j] : mg[j], ag[quant::kChunk + j] = half ? mg[j] : tg[j];
+            au[j] = half ? tu[j] : mu[j], au[quant::kChunk + j] = half ? mu[j] : tu[j];
+          }
+          const uint64_t goff = (uint64_t) (k0 / kTile + g0 + u) * kFrag;
+#pragma unroll
+          for (int ct = 0; ct < CT; ct++)
+            if (CT == 1 || ct < tiles) {
+              const osmos_fb bg = osmos_load_b(xb[ct] + goff);
+              acc_g[ct] = osmos_mma(ag, bg, acc_g[ct]);
+              acc_u[ct] = osmos_mma(au, bg, acc_u[ct]);
+            }
+        }
+      }
+    }
+  } else
+#endif
+  {
+    _Float16* lds = lds_all + wave * kTile * S::kRowLds;
+    constexpr int CPR = SL / quant::kChunk, NR = run_chunks<T, CPR, S::kLane>();
+    auto decode_to_lds = [&](const uint8_t* w, uint32_t k0) osmos_cuda_inline {
+      if constexpr (T == quant::kFP8_128 && SL == 128) {
+        quant::fp8_128_slab_to_lds(w, row0, cols, k0, lane, lds, S::kRowLds);
+      } else if constexpr (NR > 1) {
+#pragma unroll
+        for (int i = 0; i < S::kLane / NR; i++) {
+          const int d = lane + kWave * i, r = d / (CPR / NR), c = (d % (CPR / NR)) * NR;
+          int kk;
+          h8 hv[NR];
+          quant::decode_hn<T, NR>(quant::at<T>(w, row0 + r, cols, k0 / quant::kChunk + c, &kk), kk, hv);
+#pragma unroll
+          for (int u = 0; u < NR; u++) *(h8*) (lds + r * S::kRowLds + (c + u) * quant::kChunk) = hv[u];
+        }
+      } else {
+#pragma unroll
+        for (int i = 0; i < S::kLane; i++) {
+          const int d = lane + kWave * i, r = d / CPR, c = d % CPR;
+          int kk;
+          const h8 hv = quant::decode_h<T>(quant::at<T>(w, row0 + r, cols, k0 / quant::kChunk + c, &kk), kk);
+          *(h8*) (lds + r * S::kRowLds + c * quant::kChunk) = hv;
+        }
+      }
+      osmos_wave_barrier();
+    };
+    for (uint32_t k0 = (uint32_t) wave * SL; k0 < cols; k0 += (uint32_t) W * SL) {
+      decode_to_lds(wg, k0);
+#pragma unroll
+      for (int g = 0; g < G; g++) {
+        const osmos_fa ag = osmos_load_a_lds(lds + g * kTile, S::kRowLds);
+        const uint64_t goff = (uint64_t) (k0 / kTile + g) * kFrag;
+#pragma unroll
+        for (int ct = 0; ct < CT; ct++)
+          if (CT == 1 || ct < tiles) acc_g[ct] = osmos_mma(ag, osmos_load_b(xb[ct] + goff), acc_g[ct]);
+      }
+      osmos_wave_barrier();
+      decode_to_lds(wu, k0);
+#pragma unroll
+      for (int g = 0; g < G; g++) {
+        const osmos_fa au = osmos_load_a_lds(lds + g * kTile, S::kRowLds);
+        const uint64_t goff = (uint64_t) (k0 / kTile + g) * kFrag;
+#pragma unroll
+        for (int ct = 0; ct < CT; ct++)
+          if (CT == 1 || ct < tiles) acc_u[ct] = osmos_mma(au, osmos_load_b(xb[ct] + goff), acc_u[ct]);
+      }
+      osmos_wave_barrier();
+    }
+  }
+  float* part_g = (float*) lds_all;
+  float* part_u = part_g + W * 8 * kWave;
+  _Float16 (*hepi)[kHStride] = (_Float16 (*)[kHStride]) lds_all;
+  const bool fast_store = ((uintptr_t) xe16 & 15u) == 0u;
+  constexpr int kPer = (8 + W - 1) / W;
+  bool over = false;
+#pragma unroll
+  for (int ct = 0; ct < CT; ct++) {
+    if (CT > 1 && ct >= tiles) break;
+    __syncthreads();
+#pragma unroll
+    for (int j = 0; j < 8; j++) {
+      part_g[(wave * 8 + j) * kWave + lane] = acc_g[ct][j];
+      part_u[(wave * 8 + j) * kWave + lane] = acc_u[ct][j];
+    }
+    __syncthreads();
+    const uint32_t t_base = c0 + (uint32_t) ct * kTile;
+    _Float16 hreg[kPer];
+#pragma unroll
+    for (int u = 0; u < kPer; u++) {
+      const int j = wave + u * W;
+      if (j >= 8) break;
+      const uint32_t ac = (uint32_t) osmos_acc_col(j), ar = (uint32_t) osmos_acc_row(j);
+      const uint32_t t = t_base + ac;
+      float val = 0.0f;
+      if (t < n) {
+        float sg = part_g[j * kWave + lane], su = part_u[j * kWave + lane];
+#pragma unroll
+        for (int v = 1; v < W; v++) {
+          sg += part_g[(v * 8 + j) * kWave + lane];
+          su += part_u[(v * 8 + j) * kWave + lane];
+        }
+        val = swiglu_clamped(sg, su, lim);
+        over |= !(fabsf(val) <= kF16Max);
+        osmos_keep(val);
+      }
+      const _Float16 hv = (_Float16) val;
+      if (fast_store) hreg[u] = hv;
+      else xe16[x16_at(t, row0 + ar, rows)] = hv;
+    }
+    if (fast_store) {
+      __syncthreads();
+#pragma unroll
+      for (int u = 0; u < kPer; u++) {
+        const int j = wave + u * W;
+        if (j >= 8) break;
+        hepi[osmos_acc_col(j)][osmos_acc_row(j)] = hreg[u];
+      }
+      __syncthreads();
+      if (wave == 0) {
+        const int tk = lane >> 1, c_off = (lane & 1) * 8;
+        uint4 v4;
+        __builtin_memcpy(&v4, &hepi[tk][c_off], sizeof v4);
+        *(uint4*) (xe16 + x16_at(t_base, row0, rows) + (uint64_t) lane * 8u) = v4;
+      }
+    }
+  }
+  if (over) atomicOr(overflow, 1);
+}
+
 // one matrix, or two of one type on the same x16 (blockIdx.y the matrix: a pair's blocks in one launch - the shared
 // expert's gate and up, q_a and kv), each tile as alone; the grid's rows the larger's, a block past its matrix's
 // rows nothing

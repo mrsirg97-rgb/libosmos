@@ -1719,9 +1719,33 @@ bool dense_swiglu_launch(const void* wg, const void* wu, uint32_t rows, uint32_t
       return hipGetLastError() == hipSuccess;
     }
 #else
-    // On HIP, BF16/BF16R/FP8_128 <2,2,2,4> spills at 256 VGPRs (6 w/SIMD); <1,2,2,4> (BM=32, BN=128) keeps 1x weight
-    // reads while halving acc VGPRs and LDS (16 KB, 0 spills, 10 w/SIMD -> 4 CTAs/WGP).
-    if constexpr (T == quant::kBF16 || T == quant::kBF16R || T == quant::kFP8_128) {
+    // On HIP, small/medium batches (n <= 64) use 16-row K-split tile_swiglu_kernel to saturate all CUs on narrow
+    // shared experts (e.g. rows=512 -> 32 CTAs instead of 8 in BM=64 GEMM) without dead BN=128 column waves.
+    if (n <= 4 * mm::kTile) {
+      const uint32_t ct = col_tiles<T>(n);
+      const uint32_t gy = (n + mm::kTile * ct - 1) / (mm::kTile * ct);
+      switch (ct) {
+        case 1:
+          mm::tile_swiglu_kernel<T, S, 1><<<dim3(rows / mm::kTile, gy), mm::kWave * S::kWaves, 0, s>>>(
+              (const uint8_t*) wg, (const uint8_t*) wu, rows, cols, (const _Float16*) x16, n, lim, (_Float16*) xe16,
+              overflow);
+          return hipGetLastError() == hipSuccess;
+        case 2:
+          mm::tile_swiglu_kernel<T, S, 2><<<dim3(rows / mm::kTile, gy), mm::kWave * S::kWaves, 0, s>>>(
+              (const uint8_t*) wg, (const uint8_t*) wu, rows, cols, (const _Float16*) x16, n, lim, (_Float16*) xe16,
+              overflow);
+          return hipGetLastError() == hipSuccess;
+        default:
+          mm::tile_swiglu_kernel<T, S, 4><<<dim3(rows / mm::kTile, gy), mm::kWave * S::kWaves, 0, s>>>(
+              (const uint8_t*) wg, (const uint8_t*) wu, rows, cols, (const _Float16*) x16, n, lim, (_Float16*) xe16,
+              overflow);
+          return hipGetLastError() == hipSuccess;
+      }
+    }
+    // On HIP, BF16/BF16R/FP8_128/Q8_0/Q4_0 <2,2,2,4> takes 256 VGPRs (6 w/SIMD); <1,2,2,4> (BM=32, BN=128) keeps 1x
+    // weight reads while halving acc VGPRs and boosting occupancy (0 spills).
+    if constexpr (T == quant::kBF16 || T == quant::kBF16R || T == quant::kFP8_128 || T == quant::kQ8_0 ||
+                  T == quant::kQ4_0) {
       constexpr uint32_t BM = mm::kTile * 1 * 2, BN = mm::kTile * 2 * 4;
       mm::gemm_swiglu_kernel<T, S, 1, 2, 2, 4>
           <<<dim3(rows / BM, (n + BN - 1) / BN), 256, 0, s>>>((const uint8_t*) wg, (const uint8_t*) wu, rows, cols,
