@@ -64,3 +64,108 @@ bool fwd_mat_ready(Forward *f, const GgufTensor *t, const void *w, uint32_t rows
 {
   return fwd_mat_ready_on(f, t, w, rows, cols, x, xs, n, y, ys, ready, NULL);
 }
+
+/* Batch same-type projections sharing one input x: mm-eligible groups of >= 3 at n <= MM_BATCH_TOKENS run in one
+   mm_batch launch (pairs use mm_run2 via mm_tokens), W4A4 groups share one w4a4_quant_x + w4a4_mat_multi, and non-mm
+   same-type groups (e.g. BF16 comp_kv + comp_gate + ix_proj) merge into one mv_slabs launch at n <= MV_MAX_TOKENS. */
+bool fwd_mat_group(Forward *f, const Ds4MatSpec *specs, uint32_t count, uint32_t cols, const float *x, uint32_t xs,
+                   uint32_t n, bool ready)
+{
+  if (!f || !specs || !count || count > MM_BATCH_MAX || !x || !n)
+    return false;
+  uint32_t types[MM_BATCH_MAX];
+  bool is_mm[MM_BATCH_MAX];
+  bool done[MM_BATCH_MAX] = {false};
+  for (uint32_t i = 0; i < count; i++)
+  {
+    types[i] = fwd_type(f, specs[i].t);
+    is_mm[i] = types[i] != DS4_TYPE_W4A4 && fwd_mm_takes(types[i], specs[i].rows, cols);
+  }
+  bool x16_ready = ready && n <= MM_MAX_TOKENS;
+  for (uint32_t i = 0; i < count; i++)
+  {
+    if (done[i])
+      continue;
+    uint32_t idx[MM_BATCH_MAX];
+    uint32_t m = 0;
+    const uint32_t ty = types[i];
+    const bool mm_ok = is_mm[i];
+    for (uint32_t j = i; j < count; j++)
+      if (!done[j] && types[j] == ty && is_mm[j] == mm_ok)
+        done[j] = true, idx[m++] = j;
+    if (ty == DS4_TYPE_W4A4)
+    {
+      const W4a4Act act = w4_act_for(f, cols, NULL);
+      W4a4Out outs[MM_BATCH_MAX];
+      for (uint32_t k = 0; k < m; k++)
+      {
+        const Ds4MatSpec *s = &specs[idx[k]];
+        outs[k] = (W4a4Out){s->w, s->rows, s->y, s->ys};
+      }
+      if (!w4a4_quant_x(x, xs, n, cols, &act, NULL) ||
+          !(m == 1u ? w4a4_mat(outs[0].w, outs[0].rows, cols, &act, n, outs[0].y, outs[0].ys, NULL)
+                    : w4a4_mat_multi(outs, m, cols, &act, n, NULL)))
+        return false;
+      continue;
+    }
+    if (mm_ok)
+    {
+      if (m >= 3u && n <= MM_BATCH_TOKENS)
+      {
+        if (!x16_ready)
+        {
+          if (!mm_x16(x, xs, n, cols, f->b.x16, f->ovf_dev, NULL))
+            return false;
+          x16_ready = true;
+        }
+        MmPart parts[MM_BATCH_MAX];
+        for (uint32_t k = 0; k < m; k++)
+        {
+          const Ds4MatSpec *s = &specs[idx[k]];
+          parts[k] = (MmPart){s->w, s->rows, f->b.x16, s->y, s->ys};
+        }
+        if (!mm_batch(ty, cols, parts, m, n, NULL))
+          return false;
+      }
+      else
+      {
+        for (uint32_t k = 0; k < m; k += 2u)
+        {
+          const Ds4MatSpec *s0 = &specs[idx[k]];
+          const Ds4MatSpec *s1 = (k + 1u < m) ? &specs[idx[k + 1u]] : NULL;
+          if (!mm_tokens(ty, s0->w, s0->rows, s0->y, s0->ys, s1 ? s1->w : NULL, s1 ? s1->rows : 0u,
+                         s1 ? s1->y : NULL, s1 ? s1->ys : 0u, cols, x, xs, n, f->b.x16, f->ovf_dev, x16_ready, NULL))
+            return false;
+          if (n <= MM_MAX_TOKENS)
+            x16_ready = true;
+        }
+      }
+      continue;
+    }
+    /* Non-mm same-type group (e.g. BF16 comp_kv + comp_gate + ix_proj): merge via mv_slabs when n <= MV_MAX_TOKENS */
+    if (m >= 2u && n <= MV_MAX_TOKENS && m <= MV_SLABS_MAX)
+    {
+      MvOut outs[MV_SLABS_MAX];
+      MvSlab slabs[MV_SLABS_MAX];
+      for (uint32_t k = 0; k < m; k++)
+      {
+        const Ds4MatSpec *s = &specs[idx[k]];
+        outs[k] = (MvOut){s->y, s->rows, s->ys};
+        slabs[k] = (MvSlab){ty, cols, s->w, x, xs, 1u, &outs[k]};
+      }
+      if (mv_slabs_ok(slabs, m, n))
+      {
+        if (!mv_slabs(slabs, m, n, NULL))
+          return false;
+        continue;
+      }
+    }
+    for (uint32_t k = 0; k < m; k++)
+    {
+      const Ds4MatSpec *s = &specs[idx[k]];
+      if (!mv_strided(ty, s->w, s->rows, cols, x, xs, n, s->y, s->ys, NULL))
+        return false;
+    }
+  }
+  return true;
+}

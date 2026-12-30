@@ -612,6 +612,17 @@ bool fwd_mat2(Forward *f, const GgufTensor *t0, const void *w0, uint32_t rows0, 
 bool fwd_mat2_on(Forward *f, const GgufTensor *t0, const void *w0, uint32_t rows0, float *y0, uint32_t ys0,
                  const GgufTensor *t1, const void *w1, uint32_t rows1, float *y1, uint32_t ys1, uint32_t cols,
                  const float *x, uint32_t xs, uint32_t n, bool ready, void *stream);
+typedef struct Ds4MatSpec
+{
+  const GgufTensor *t;
+  const void *w;
+  uint32_t rows;
+  float *y;
+  uint32_t ys;
+} Ds4MatSpec;
+
+bool fwd_mat_group(Forward *f, const Ds4MatSpec *specs, uint32_t count, uint32_t cols, const float *x, uint32_t xs,
+                   uint32_t n, bool ready);
 bool fwd_mat_ready(Forward *f, const GgufTensor *t, const void *w, uint32_t rows, uint32_t cols, const float *x,
                    uint32_t xs, uint32_t n, float *y, uint32_t ys, bool ready);
 bool fwd_mat_ready_on(Forward *f, const GgufTensor *t, const void *w, uint32_t rows, uint32_t cols, const float *x,

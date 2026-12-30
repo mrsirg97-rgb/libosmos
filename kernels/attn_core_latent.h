@@ -134,8 +134,8 @@ __device__ inline int tile_head(int HT, int R, int ty, int i) { return ty * 4 + 
 // s[t][h][k] = (sum over d ascending of q[t][h][d] key_k[d]) * scale: a block a token's 64 heads x SK keys, a
 // thread SR x SC; each thread's rows' pointers once, the next stage's loads issued before this one's sums
 template <int HT, int SR, int SC, int SK, bool F>
-__device__ inline void scores_body(Keys K, uint32_t t, const float* __restrict__ qt, float scale,
-                                   float* __restrict__ st) {
+__device__ __attribute__((always_inline)) inline void scores_body(Keys K, uint32_t t, const float* __restrict__ qt,
+                                                                  float scale, float* __restrict__ st) {
   constexpr int kSthreads = (HT / SR) * (SK / SC);
   constexpr int TX = SK / SC, G = SC / 4;
   constexpr int QL = HT * kStep / 4 / kSthreads, KL = SK * kStep / 4 / kSthreads;  // a thread's float4s
@@ -208,8 +208,9 @@ __global__ __launch_bounds__((HT / SR) * (SK / SC)) void scores_kernel(Keys K, c
 // a row's softmax with the head's sink, a wave a (token, head): p = exp(s - m) in place, den[t][h] its sum + the
 // sink's - lane-strided then a fixed tree (the max exact whatever the order)
 template <int SmT = kSmThreads>
-__device__ inline void softmax_body(Keys K, uint32_t t, const float* __restrict__ sink, uint32_t heads,
-                                    float* __restrict__ st, float* __restrict__ dent) {
+__device__ __attribute__((always_inline)) inline void softmax_body(Keys K, uint32_t t, const float* __restrict__ sink,
+                                                                   uint32_t heads, float* __restrict__ st,
+                                                                   float* __restrict__ dent) {
   const uint32_t h = blockIdx.x * (SmT / kWave) + threadIdx.x / kWave;
   const uint32_t lane = threadIdx.x % kWave;
   if (h >= heads) return;
@@ -238,8 +239,9 @@ __global__ __launch_bounds__(SmT) void softmax_kernel(Keys K, const float* __res
 // dims, a thread VR x VC, the keys kStep a stage (past n zeros: 0 x 0, the sums' bits unchanged); the next stage's
 // loads issued before this one's sums
 template <int HT, int VR, int VC, int VD, bool F>
-__device__ inline void values_body(Keys K, uint32_t t, const float* __restrict__ pt, const float* __restrict__ dent,
-                                   float* __restrict__ ot) {
+__device__ __attribute__((always_inline)) inline void values_body(Keys K, uint32_t t, const float* __restrict__ pt,
+                                                                  const float* __restrict__ dent,
+                                                                  float* __restrict__ ot) {
   constexpr int kVthreads = (HT / VR) * (VD / VC);
   constexpr int TX = VD / VC, G = VC / 4;
   constexpr int PL = HT * kStep / 4 / kVthreads, VL = kStep * VD / 4 / kVthreads;  // a thread's float4s

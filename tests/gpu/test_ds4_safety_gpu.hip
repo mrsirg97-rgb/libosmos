@@ -13,13 +13,18 @@
 #include "state_stream.h"
 
 extern "C" {
+#include "../../src/ds4/ds4_impl.h"
 #include "osmos/ds4/drafter.h"
 #include "osmos/ds4/forward.h"
+#include "osmos/gpu/kvfmt.h"
+#include "osmos/gpu/mm.h"
+#include "osmos/gpu/mv.h"
 #include "osmos/gpu/state_parts.h"
 #include "osmos/err.h"
 #include "osmos/gpu/ops.h"
 #include "osmos/model/engram.h"
 #include "osmos/model/gguf.h"
+#include "osmos/model/qtype.h"
 #include "osmos/model/weights.h"
 #include "osmos/run/engine.h"
 }
@@ -95,6 +100,93 @@ static void check_geometry_bounds() {
   std::printf("  B2 geometry upper-bound refusals (6/6): ok\n");
 }
 
+static uint32_t fbits_u32(float x) {
+  uint32_t u;
+  std::memcpy(&u, &x, 4);
+  return u;
+}
+
+static void check_v0392_dot4_and_batching() {
+  // 1. ops_index_score_dot4 + ops_index_score_dot4_runs (<1,1> and <8,4,8u>) 0-ULP vs ops_index_score_fp4_paged
+  //    exercising both fast dp4a/v_dot4 path AND forced __noinline__ dot4_fallback_row (spread > 9).
+  constexpr uint32_t H = 32, HD = 128, NR = 4, NKEYS = 512, STRIDE = 512;
+  const uint64_t krb = kv_row_bytes(KV_FP4_POW2, HD);
+  std::vector<float> hkf((size_t)NKEYS * HD);
+  for (size_t i = 0; i < hkf.size(); i++) {
+    uint32_t s = (uint32_t)i * 1664525u + 1013904223u;
+    hkf[i] = ((int32_t)((s >> 8) & 0xFFFFu) - 32768) / 32768.0f;
+  }
+  // Force wide exponent spread on row 7 so dot4_fallback_row triggers deterministically
+  hkf[7 * HD + 0] = 64.0f;
+  hkf[7 * HD + 32] = 0.000244140625f;  // 2^-12 -> spread 18 > kDSpread(9)
+  float *dkf = nullptr;
+  uint8_t *dk = nullptr;
+  CHECK(hipMalloc(&dkf, hkf.size() * 4) == hipSuccess);
+  CHECK(hipMalloc(&dk, (size_t)NKEYS * krb) == hipSuccess);
+  CHECK(hipMemcpy(dkf, hkf.data(), hkf.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
+  CHECK(ops_fp4_round(dkf, (uint64_t)NKEYS * HD, KV_FP4_POW2_BLOCK, false, dk, HD, nullptr));
+  CHECK(hipFree(dkf) == hipSuccess);
+
+  for (uint32_t nt : {1u, 4u}) {
+    std::vector<float> hq((size_t)NR * nt * H * HD), hw((size_t)NR * nt * H);
+    std::vector<int32_t> hpos((size_t)NR * nt);
+    for (size_t i = 0; i < hq.size(); i++) {
+      uint32_t s = (uint32_t)i * 22695477u + 1u;
+      hq[i] = ((int32_t)((s >> 8) & 0xFFFFu) - 32768) / 32768.0f;
+    }
+    // Inject extreme spread in run 0 token 0 head 0 to force fallback path
+    hq[0] = 1024.0f;
+    hq[32] = 0.0009765625f;
+    for (size_t i = 0; i < hw.size(); i++) hw[i] = 0.03f * (float)((i % 7) + 1);
+    for (uint32_t r = 0; r < NR; r++)
+      for (uint32_t t = 0; t < nt; t++) hpos[r * nt + t] = (int32_t)(NKEYS - nt + t);
+
+    float *dq = nullptr, *dw = nullptr, *dsc_ref = nullptr, *dsc_got = nullptr;
+    int32_t *dpos = nullptr;
+    uint32_t *dfall = nullptr;
+    CHECK(hipMalloc(&dq, hq.size() * 4) == hipSuccess);
+    CHECK(hipMalloc(&dw, hw.size() * 4) == hipSuccess);
+    CHECK(hipMalloc(&dpos, hpos.size() * 4) == hipSuccess);
+    CHECK(hipMalloc(&dsc_ref, (size_t)NR * nt * STRIDE * 4) == hipSuccess);
+    CHECK(hipMalloc(&dsc_got, (size_t)NR * nt * STRIDE * 4) == hipSuccess);
+    CHECK(hipMalloc(&dfall, 4) == hipSuccess);
+    CHECK(hipMemcpy(dq, hq.data(), hq.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
+    CHECK(hipMemcpy(dw, hw.data(), hw.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
+    CHECK(hipMemcpy(dpos, hpos.data(), hpos.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
+    CHECK(ops_fp4_round(dq, (uint64_t)NR * nt * H * HD, KV_FP4_POW2_BLOCK, false, nullptr, 0, nullptr));
+    CHECK(hipMemset(dsc_ref, 0, (size_t)NR * nt * STRIDE * 4) == hipSuccess);
+    CHECK(hipMemset(dsc_got, 0, (size_t)NR * nt * STRIDE * 4) == hipSuccess);
+    CHECK(hipMemset(dfall, 0, 4) == hipSuccess);
+
+    OpsIndexRun ir[NR] = {};
+    for (uint32_t r = 0; r < NR; r++) {
+      const float *qr = dq + (size_t)r * nt * H * HD;
+      const float *wr = dw + (size_t)r * nt * H;
+      const int32_t *pr = dpos + (size_t)r * nt;
+      float *sr = dsc_ref + (size_t)r * nt * STRIDE;
+      float *sg = dsc_got + (size_t)r * nt * STRIDE;
+      CHECK(ops_index_score_fp4_paged(qr, dk, wr, pr, 1, NKEYS, H, HD, nt, sr, STRIDE, nullptr, nullptr, 0, nullptr));
+      ir[r] = {qr, dk, wr, pr, nullptr, nullptr, sg, nt, NKEYS, nullptr, 0};
+    }
+    CHECK(ops_index_score_dot4_runs(ir, NR, 1, H, HD, STRIDE, dfall, nullptr));
+    CHECK(hipDeviceSynchronize() == hipSuccess);
+    uint32_t hfall = 0;
+    CHECK(hipMemcpy(&hfall, dfall, 4, hipMemcpyDeviceToHost) == hipSuccess);
+    CHECK(hfall > 0);  // proves __noinline__ dot4_fallback_row actually executed!
+    std::vector<float> sref((size_t)NR * nt * STRIDE), sgot((size_t)NR * nt * STRIDE);
+    CHECK(hipMemcpy(sref.data(), dsc_ref, sref.size() * 4, hipMemcpyDeviceToHost) == hipSuccess);
+    CHECK(hipMemcpy(sgot.data(), dsc_got, sgot.size() * 4, hipMemcpyDeviceToHost) == hipSuccess);
+    for (size_t i = 0; i < sref.size(); i++) CHECK(fbits_u32(sref[i]) == fbits_u32(sgot[i]));
+    CHECK(hipFree(dq) == hipSuccess && hipFree(dw) == hipSuccess && hipFree(dpos) == hipSuccess);
+    CHECK(hipFree(dsc_ref) == hipSuccess && hipFree(dsc_got) == hipSuccess && hipFree(dfall) == hipSuccess);
+  }
+  CHECK(hipFree(dk) == hipSuccess);
+
+  // 2. Compile-time + runtime check on fwd_mat_group NULL guard
+  CHECK(!fwd_mat_group(nullptr, nullptr, 0, 0, nullptr, 0, 0, false));
+  std::printf("  v0.39.2 dot4_fallback_row (<1,1> & <8,4,8u>) 0-ULP + fwd_mat_group: ok\n");
+}
+
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   std::printf("[test_ds4_safety_gpu] start\n");
@@ -105,6 +197,7 @@ int main() {
   }
   check_null_guards();
   check_geometry_bounds();
+  check_v0392_dot4_and_batching();
 
   char path[512];
   const TestModel which = test_model(path, sizeof path);

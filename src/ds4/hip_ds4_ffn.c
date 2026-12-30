@@ -13,6 +13,7 @@
 #include "osmos/gpu/route.h"
 #include "osmos/model/moe_route.h"
 #include "osmos/mem/moe_stage.h"
+#include "osmos/run/gpu.h"
 #include "osmos/err.h"
 
 static int cmp_u64(const void *a, const void *b)
@@ -79,18 +80,20 @@ static bool shared_on(Forward *f, int l, void *stream)
   const uint32_t D = g->n_embd, FF = g->expert_ff, n = f->n;
   const uint32_t shg_ty = fwd_type(f, L->sh_gate), shu_ty = fwd_type(f, L->sh_up), shd_ty = fwd_type(f, L->sh_down);
   const uint64_t n16 = ((uint64_t)n + MM_TILE - 1u) / MM_TILE * MM_TILE;
-  /* Prompt-sized shared expert: fuse sh_gate + sh_up + SwiGLU directly from tiled x16(b->xf) into b->xe16 (free
-     before routed experts run), avoiding F32 b->sga/b->sup round-trips and leaving b->x16 intact for routed experts */
+  /* Shared expert fused gate+up+SwiGLU directly from tiled x16(b->xf) into b->xe16 for prompt steps (n > 64),
+     avoiding large F32 b->sga/b->sup round-trips and leaving b->x16 intact for routed experts; at n <= 64, 288-WG
+     mm_run2 + 1.8us ops_swiglu_x16 avoids 144-WG tail imbalance on DS4's wide (rows=2304) Q8_0/Q5_KR shared expert. */
   if (!stream && !f->probe && n > MM_BATCH_TOKENS && xf_x16_fits(f, n) && n16 * FF * 2u <= f->xe16_bytes &&
       !fwd_lora_on(f, DS4_SITE_SH_GATE) && !fwd_lora_on(f, DS4_SITE_SH_UP) && !fwd_lora_on(f, DS4_SITE_SH_DOWN) &&
       shg_ty == shu_ty && mm_swiglu_x16_ok(shg_ty, FF, D) && fwd_mm_takes(shd_ty, D, FF))
   {
-    const bool ok = (f->xf_x16 || mm_x16_whole(b->xf, D, n, D, b->x16, f->ovf_dev, NULL)) &&
+    const bool ok = (f->xf_x16 || mm_x16_whole(b->xf, D, n, D, b->x16, f->ovf_dev, stream)) &&
                     mm_tokens_swiglu_x16(shg_ty, fwd_dev(f, L->sh_gate), fwd_dev(f, L->sh_up), FF, D, b->x16, n,
-                                         g->clamp_shexp[l], b->xe16, f->ovf_dev, NULL) &&
-                    mm_tokens_x16(shd_ty, fwd_dev(f, L->sh_down), D, b->sye, D, NULL, 0, NULL, 0, FF, b->xe16, n, NULL) &&
+                                         g->clamp_shexp[l], b->xe16, f->ovf_dev, stream) &&
+                    mm_tokens_x16(shd_ty, fwd_dev(f, L->sh_down), D, b->sye, D, NULL, 0, NULL, 0, FF, b->xe16, n,
+                                  stream) &&
                     (!(f->ad.sites & OSMOS_ADAPTER_FFN_SHEXP) ||
-                     osmos_adapter_gpu_apply(&f->ad, OSMOS_SITE_FFN, l, b->sye, n, D, NULL));
+                     osmos_adapter_gpu_apply(&f->ad, OSMOS_SITE_FFN, l, b->sye, n, D, stream));
     if (ok)
       f->xf_x16 = true;
     return ok;
@@ -165,7 +168,7 @@ static bool fwd_moe_whole_small(Forward *f, int l, char *err)
       !moe_stage_carve(&c, 3ull * P * sizeof *dwptr, (void **)&dwptr))
     return osmos_fail(err, "the experts' staging buffer overflowed");
   const void *const *tab = f->exp_tab + (uint64_t)l * 3 * E;
-  const bool side = f->s2 && n <= 2 && !fwd_mm_takes(fwd_type(f, L->router), E, D);
+  const bool side = f->s2 && n <= 2u && !fwd_mm_takes(fwd_type(f, L->router), E, D);
   bool ok = true;
   if (side)
     ok = hipEventRecord(f->e_sh_in, NULL) == hipSuccess &&
@@ -191,6 +194,8 @@ static bool fwd_moe_whole_small(Forward *f, int l, char *err)
        q8_experts(&q8, NULL) &&
        (!side || hipStreamWaitEvent(NULL, f->e_sh_out, 0) == hipSuccess) &&
        ops_gather_sum_add_asc(b->moe, b->ye, dsidx, K, n, D, b->sye, NULL);
+  if (!ok && side)
+    (void)gpu_stream_drain(f->s2);
   return ok || osmos_fail(err, "a GPU call failed (the whole-resident decode experts)");
 }
 
@@ -283,7 +288,7 @@ static bool fwd_moe_w4a4(Forward *f, int l, char *err)
       !moe_stage_carve(&c, 3ull * max_ent * sizeof *dwptr, (void **)&dwptr))
     return osmos_fail(err, "the experts' staging buffer overflowed");
   const void *const *tab = f->exp_tab + (uint64_t)l * 3 * E;
-  const bool side = f->s2 && n <= 2 && !f->probe && !fwd_mm_takes(fwd_type(f, L->router), E, D);
+  const bool side = f->s2 && n <= 2u && !f->probe && !fwd_mm_takes(fwd_type(f, L->router), E, D);
   bool ok = true;
   if (side)
     ok = hipEventRecord(f->e_sh_in, NULL) == hipSuccess &&
@@ -313,6 +318,8 @@ static bool fwd_moe_w4a4(Forward *f, int l, char *err)
        w4a4_group(dwptr + 2 * (uint64_t)max_ent, dcnt, dxrow, NULL, max_ent, chunk, D, FF, &h_act, b->ye, D, NULL) &&
        (!side || hipStreamWaitEvent(NULL, f->e_sh_out, 0) == hipSuccess) &&
        ops_gather_sum_add_asc(b->moe, b->ye, dsidx, K, n, D, b->sye, NULL);
+  if (!ok && side)
+    (void)gpu_stream_drain(f->s2);
   if (ok && f->probe)
     fwd_probe(f, "moe_out", l, f->at, b->moe, (uint64_t)n * D, false);
   return ok || osmos_fail(err, "a GPU call failed (the int4 routed experts)");
