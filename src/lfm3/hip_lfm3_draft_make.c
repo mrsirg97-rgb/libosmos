@@ -76,3 +76,36 @@ bool lfm3_df_make(Lfm3Forward *f, const Q4xDflash *df, const Q4xDflashGeometry *
   }
   return true;
 }
+
+uint32_t lfm3_draft_max_lanes(const Lfm3Forward *f)
+{
+#ifndef __HIP_PLATFORM_AMD__
+  (void)f;
+  return 0u;
+#else
+  if (!f || !f->df || f->int4 || ledger_is_discrete(f->ledger))
+    return 0u;
+  /* Strix Halo 140W & 70W (osmos1.7b-Q4_0-QAT + DFlash2): drafting wins at S=1 (+4..7%) and S=2 (+2%), but loses at
+     S>=3 (-5.5..-8% S=3, -15..-18% S=4, -14.5..-21% S=8) because DFlash2 pass + mv_strided row growth outpace gain */
+  return 2u;
+#endif
+}
+
+DraftWidths lfm3_draft_widths(const Lfm3Forward *f)
+{
+#ifndef __HIP_PLATFORM_AMD__
+  (void)f;
+  return (DraftWidths){0};
+#else
+  if (!f || !f->df || f->int4 || ledger_is_discrete(f->ledger))
+    return (DraftWidths){0};
+  /* Strix Halo, 2K context (osmos1.7b-Q4_0-QAT + DFlash2): mv::kernel flat through 5 rows (7.0 ms), 8 rows (10.2 ms),
+     wide_kernel 16-row tiles at 16 (13.4 ms) and 32 (26.1 ms), then +11.8 ms per 16 rows */
+  return (DraftWidths){.n = 4,
+                       .w = {{5, 7000}, {8, 10200}, {16, 13400}, {32, 26100}},
+                       .step = 16,
+                       .step_us = 11800,
+                       .base_us = 1400,
+                       .lane_us = 220};
+#endif
+}

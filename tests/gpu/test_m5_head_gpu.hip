@@ -352,6 +352,51 @@ static void check_bf16_and_wide(uint32_t V, uint32_t D) {
   std::printf("  BF16 + multi-row (1..24 rows, shared winners): exact scores, greedy and sampled picks\n");
 }
 
+// Q8_0 multi-row (12, 16 rows) covering the v0.39.2 Q8_0 Q4_0-screen cap (16 rows = 2 rescore_multi tiles)
+static void check_q8_wide(uint32_t V, uint32_t D) {
+  constexpr uint32_t kWide = 16;
+  Head h(V, D);
+  h.random(0.02f);
+  h.load();
+  std::vector<float> x((size_t) kWide * D);
+  for (uint32_t r = 0; r < kWide; r++)
+    for (uint32_t j = 0; j < D; j++) x[(size_t) r * D + j] = (r == 0 ? 0.5f : 0.45f) * uniform();
+  float *dx = gpu<float>(x.size()), *full = gpu<float>((size_t) kWide * V), *y = gpu<float>((size_t) kWide * V);
+  void *scr = gpu<uint8_t>(m5_head_scratch(kWide)), *am = gpu<uint8_t>(ops_argmax_scratch(kWide));
+  int32_t* ids = gpu<int32_t>(kWide);
+  uint32_t* kept = gpu<uint32_t>(kWide);
+  uint8_t* best = gpu<uint8_t>((size_t) kWide * V / BANDS_IDS);
+  up(dx, x);
+  for (uint32_t n : {12u, 16u}) {
+    CHECK(mv_strided(QTYPE_Q8_0, h.dw, V, D, dx, D, n, full, V, nullptr) && hipDeviceSynchronize() == hipSuccess);
+    const std::vector<float> f = down(full, (size_t) n * V);
+    const float margin = kept_margin(1.0f, 0.005f);
+    CHECK(hipMemset(kept, 0, n * 4) == hipSuccess);
+    CHECK(mv_strided(QTYPE_Q4_0, h.q4, V, D, dx, D, n, y, V, nullptr) &&
+          m5_head_screen(QTYPE_Q8_0, h.dw, h.bounds, V, D, dx, n, margin, y, scr, kept, best, nullptr) &&
+          hipDeviceSynchronize() == hipSuccess);
+    const std::vector<float> g = down(y, (size_t) n * V);
+    for (uint32_t i = 0; i < n; i++) {
+      float top = -INFINITY;
+      for (uint32_t j = 0; j < V; j++) top = fmaxf(top, f[(size_t) i * V + j]);
+      for (uint32_t j = 0; j < V; j++) {
+        const float a = f[(size_t) i * V + j], b = g[(size_t) i * V + j];
+        const bool same = !std::memcmp(&a, &b, 4) || (a != a && b != b);
+        CHECK(same || (b == -INFINITY && (double) a < (double) top - (double) margin));
+      }
+    }
+    std::vector<int32_t> p0, p1;
+    CHECK(ops_argmax(full, V, n, V, ids, am, nullptr) && hipDeviceSynchronize() == hipSuccess);
+    p0 = down(ids, n);
+    CHECK(ops_argmax(y, V, n, V, ids, am, nullptr) && hipDeviceSynchronize() == hipSuccess);
+    p1 = down(ids, n);
+    CHECK(p0 == p1);
+  }
+  for (void* p : {(void*) dx, (void*) full, (void*) y, scr, am, (void*) ids, (void*) kept, (void*) best})
+    CHECK(hipFree(p) == hipSuccess);
+  std::printf("  Q8_0 multi-row (12, 16 rows): exact scores and greedy picks\n");
+}
+
 // every score under zero (a common direction in the rows, x against it), one row of a norm far past the rest
 static void negative(uint32_t V, uint32_t D) {
   Head h(V, D);
@@ -412,6 +457,7 @@ int main() {
   negative(8192, 2048);
   check_bf16_and_wide(16384, 3072);
   check_bf16_and_wide(12032, 1024);
+  check_q8_wide(12032, 1024);
   std::printf("[test_m5_head_gpu] ok\n");
   return 0;
 }
