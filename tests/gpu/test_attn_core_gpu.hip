@@ -527,6 +527,46 @@ static void paged() {
   }
 }
 
+// 0.39.2: multi-stream Kv8 G=3 fa_split_many at high block count (8 streams x K=2048 -> blocks=512 > kFaDecodeWaves,
+// where HIP W=1 previously spilled 40B; W>=2 must match solo attn_core_run 0-ULP with 0 spills).
+static void kv8_many_high_blocks() {
+  constexpr uint32_t kS = 8, kK = 2048;
+  char err[OSMOS_ERR] = "";
+  const AttnCoreDesc d = desc(KIND_KV8, 0, kS, kK);
+  const uint64_t sb = attn_core_scratch(&d) * kS;
+  void* scratch = dev<uint8_t>(sb);
+  AttnCore* c = attn_core_create(&d, scratch, sb, err);
+  check(c != nullptr, "kv8_many_high_blocks create");
+  std::vector<Inputs> ins;
+  std::vector<float*> outs;
+  std::vector<AttnStep> steps(kS);
+  std::vector<std::vector<uint8_t>> solo;
+  for (uint32_t s = 0; s < kS; s++) {
+    ins.push_back(make(KIND_KV8, 1, kK, 0));
+    outs.push_back(dev<float>((size_t) H * D));
+    std::string why;
+    solo.push_back(core(KIND_KV8, 0, ins[s], 0, 1, false, nullptr, &why));
+    check(!solo.back().empty(), "kv8_many_high_blocks solo");
+    AttnStep st{};
+    st.q = ins[s].q, st.n_tok = 1, st.pos0 = kK - 1;
+    st.keys.k = ins[s].kc, st.keys.v = ins[s].vc, st.keys.key0 = 0, st.keys.n_keys = kK;
+    st.rel = ins[s].rel, st.rel_proj = ins[s].rp, st.sink = ins[s].sink, st.gate = ins[s].gate;
+    st.out = outs[s];
+    steps[s] = st;
+  }
+  const bool ok = attn_core_run_many(c, steps.data(), kS, nullptr);
+  check(ok, "kv8_many_high_blocks run_many");
+  bool all_eq = ok;
+  for (uint32_t s = 0; s < kS; s++) {
+    const auto got = down(outs[s], (size_t) H * D * 4);
+    if (got != solo[s]) all_eq = false;
+  }
+  check(all_eq, "kv8_many_high_blocks 0-ULP == solo");
+  attn_core_destroy(c);
+  for (uint32_t s = 0; s < kS; s++) (void) hipFree(outs[s]), free_inputs(ins[s]);
+  (void) hipFree(scratch);
+}
+
 int main() {
   mutation();
   inkling();
@@ -534,6 +574,7 @@ int main() {
   refusals();
   two_pass_long();
   paged();
+  kv8_many_high_blocks();
   std::printf("attn_core: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
 }

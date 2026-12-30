@@ -429,11 +429,17 @@ bool group_launch_shape(const void* const* w, const int32_t* cnt, uint32_t n_mat
       }
       if (gemm && !mm::kOneTile<T> && n_mat >= 16u) {
 #if !defined(__CUDACC__)
-        if (rows % (mm::kTile * 8) == 0)
-          return group_gemm<T, S, 1, 1, 8, 1, (S::kSlab > 64)>(w, cnt, n_mat, max_cnt, rows, cols, x16, xoff, xts, y,
-                                                               yoff, ys, s);
-#endif
+        // On HIP at max_cnt <= 16, K-split group_ct<T, 1> (zero-LDS NVFP4, pipelined MXFP8, burst FP8_128, RegA
+        // Q4_K/Q5_K) beats group_gemm<1,1,8,1> by +8% to +106% across MoE down/up shapes; keep group_gemm<1,1,8,1>
+        // only when Q8_0 has fewer slabs than waves (cols < SL*W, e.g. 512 < 1024 -> idle K-split waves).
+        if constexpr (T == quant::kQ8_0) {
+          if (cols < (uint32_t) (S::kSlab * S::kWaves) && rows % (mm::kTile * 8) == 0)
+            return group_gemm<T, S, 1, 1, 8, 1, (S::kSlab > 64)>(w, cnt, n_mat, max_cnt, rows, cols, x16, xoff, xts, y,
+                                                                 yoff, ys, s);
+        }
+#else
         return group_gemm<T, S, 1, 1, 4, 2>(w, cnt, n_mat, max_cnt, rows, cols, x16, xoff, xts, y, yoff, ys, s);
+#endif
       }
     }
   }
