@@ -284,6 +284,38 @@ static void usage(JsonBuf *b, const Run *r, size_t prompt_n, size_t reasoning_to
   json_puts(b, t);
 }
 
+bool reply_called(const Answer *s)
+{
+  const char *shp = answer_shape_ptr(s);
+  const size_t n = s->text.n;
+  if (!n)
+    return false;
+  if (memmem(shp, n, s->d->calls_open, strlen(s->d->calls_open)))
+    return true;
+  for (size_t at = 0; s->d->header && s->d->block_end && at < n;)
+  {
+    DialectField field;
+    const long h = s->d->header(shp + at, n - at, &field);
+    if (h < 0 || field >= DIALECT_DONE)
+      return h >= 0 && field == DIALECT_CALL;
+    const char *e = memmem(shp + at + h, n - at - (size_t)h, s->d->block_end, strlen(s->d->block_end));
+    if (!e)
+      return false;
+    at = (size_t)(e - shp) + strlen(s->d->block_end);
+  }
+  return false;
+}
+
+bool reply_unasked_call(const Answer *s, const Request *rq, const Json *m)
+{
+  const Json *tools = request_offered_tools(rq, s->d), *said = json_get(m, "content");
+  if ((tools && tools->type == JSON_ARRAY && tools->n) || rq->rf_kind != RF_NONE || !said ||
+      said->type != JSON_STRING || qchat_space_lead(said->s, said->len) == said->len || !reply_called(s))
+    return false;
+  fprintf(stderr, "osmos-api: %s: a tool call with no tools offered left out of the answer\n", s->id);
+  return true;
+}
+
 static const char *finish_of(const Run *r, const Json *m)
 {
   if (!strcmp(r->finish, "length"))

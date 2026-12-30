@@ -209,8 +209,8 @@ bool lfm3_dflash_draft_all(Lfm3Forward *f, Lfm3Seq *const *s, const int32_t *y, 
                            float conf_min, float cum_min, int32_t *drafts, float *conf, uint32_t stride, int *counts,
                            char err[OSMOS_ERR]);
 bool lfm3_dflash_ready(const Lfm3Seq *s);
-/* active-lane ceiling above which auto-drafting skips (0: unlimited); 2 on unified HIP DFlash2 where S>=3 plain
-   beats drafted (+17%..+27% at S=4,8 on Strix Halo) */
+/* active-lane ceiling above which auto-drafting skips (0: unlimited): on unified HIP DFlash2, the most streams drafting
+   measured faster at - 4 with a Q8_0 feed-forward, else 2 */
 uint32_t lfm3_draft_max_lanes(const Lfm3Forward *f);
 /* the verify steps' times as measured, n 0 where they were not (a discrete GPU, --int4, or no drafter) */
 DraftWidths lfm3_draft_widths(const Lfm3Forward *f);

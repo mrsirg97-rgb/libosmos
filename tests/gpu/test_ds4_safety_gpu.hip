@@ -22,6 +22,7 @@ extern "C" {
 #include "osmos/gpu/state_parts.h"
 #include "osmos/err.h"
 #include "osmos/gpu/ops.h"
+#include "osmos/gpu/quant.h"
 #include "osmos/model/engram.h"
 #include "osmos/model/gguf.h"
 #include "osmos/model/qtype.h"
@@ -182,9 +183,97 @@ static void check_v0392_dot4_and_batching() {
   }
   CHECK(hipFree(dk) == hipSuccess);
 
-  // 2. Compile-time + runtime check on fwd_mat_group NULL guard
+  // 2. fwd_mat_group's NULL guard (its bits: check_mat_group)
   CHECK(!fwd_mat_group(nullptr, nullptr, 0, 0, nullptr, 0, 0, false));
-  std::printf("  v0.39.2 dot4_fallback_row (<1,1> & <8,4,8u>) 0-ULP + fwd_mat_group: ok\n");
+  std::printf("  v0.39.2 dot4_fallback_row (<1,1> & <8,4,8u>) 0-ULP + fwd_mat_group guard: ok\n");
+}
+
+// fwd_mat_group == each projection alone (fwd_mat_ready), bit for bit: q_a, kv, comp_kv, comp_gate, ix_proj's shapes over
+// type mixes that take every route (mm_batch, mm_run2, mv_slabs, mv_strided), x16 written before or not
+static void check_mat_group() {
+  constexpr uint32_t D = 4096, N = 130, M = 5;
+  const uint32_t rows[M] = {1024, 512, 512, 512, 64};
+  const uint32_t mixes[][M] = {
+      {QUANT_Q5_KR, QUANT_Q5_KR, QTYPE_BF16, QTYPE_BF16, QTYPE_BF16},
+      {QTYPE_Q8_0, QTYPE_Q8_0, QTYPE_Q8_0, QTYPE_Q8_0, QTYPE_BF16},
+      {QUANT_Q5_KR, QTYPE_Q8_0, QTYPE_BF16, QUANT_Q5_KR, QTYPE_BF16},
+      {QTYPE_BF16, QTYPE_BF16, QTYPE_BF16, QTYPE_BF16, QTYPE_BF16}};
+  uint32_t seed = 392u;
+  const auto random = [&](size_t n, float k) {
+    std::vector<float> h(n);
+    for (float& v : h) {
+      seed = seed * 1664525u + 1013904223u;
+      v = ((int32_t)((seed >> 8) & 0xFFFFu) - 32768) / 32768.0f * k;
+    }
+    return h;
+  };
+  const auto down = [](const float* p, size_t n) {
+    std::vector<uint32_t> h(n);
+    CHECK(hipDeviceSynchronize() == hipSuccess);
+    CHECK(hipMemcpy(h.data(), p, n * 4, hipMemcpyDeviceToHost) == hipSuccess);
+    return h;
+  };
+  const std::vector<float> hx = random((size_t)N * D, 0.35f);
+  float *x = nullptr, *wf = nullptr;
+  int32_t* ovf = nullptr;
+  void* x16 = nullptr;
+  CHECK(hipMalloc(&x, hx.size() * 4) == hipSuccess && hipMalloc(&wf, (size_t)rows[0] * D * 4) == hipSuccess);
+  CHECK(hipMalloc(&ovf, 4) == hipSuccess && hipMemset(ovf, 0, 4) == hipSuccess);
+  CHECK(hipMalloc(&x16, (size_t)(N + MM_TILE) * D * 2) == hipSuccess);
+  CHECK(hipMemcpy(x, hx.data(), hx.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
+  uint32_t cases = 0;
+  for (const auto& mix : mixes) {
+    GgufTensor t[M] = {};
+    Gguf g = {};
+    g.tensors = t, g.n_tensors = M;
+    Weights w = {};
+    w.model = &g;
+    uint32_t types[M];
+    Forward f = {};
+    f.w = &w, f.ttype = types, f.ovf_dev = ovf, f.max_tokens = N, f.b.x16 = (decltype(f.b.x16))x16;
+    Ds4MatSpec specs[M];
+    float* ref[M];
+    void* wt[M];
+    for (uint32_t i = 0; i < M; i++) {
+      const size_t values = (size_t)rows[i] * D;
+      types[i] = mix[i], t[i].type = mix[i] & 0xFFu;
+      const std::vector<float> hw = random(values, 0.05f);
+      CHECK(hipMalloc(&wt[i], values * 2) == hipSuccess);
+      if (mix[i] == QTYPE_BF16) {
+        std::vector<uint16_t> b(values);
+        for (size_t j = 0; j < values; j++) b[j] = (uint16_t)(fbits_u32(hw[j]) >> 16);
+        CHECK(hipMemcpy(wt[i], b.data(), values * 2, hipMemcpyHostToDevice) == hipSuccess);
+      } else {
+        CHECK(hipMemcpy(wf, hw.data(), values * 4, hipMemcpyHostToDevice) == hipSuccess);
+        CHECK(mix[i] == QTYPE_Q8_0 ? quant_pack_q8_0(QTYPE_F32, wf, rows[i], D, wt[i], nullptr)
+                                   : quant_pack_q5kr(QTYPE_F32, wf, rows[i], D, nullptr, wt[i], nullptr));
+        CHECK(hipDeviceSynchronize() == hipSuccess);
+      }
+      float* y = nullptr;
+      CHECK(hipMalloc(&ref[i], (size_t)N * rows[i] * 4) == hipSuccess && hipMalloc(&y, (size_t)N * rows[i] * 4) == hipSuccess);
+      specs[i] = (Ds4MatSpec){&t[i], wt[i], rows[i], y, rows[i]};
+    }
+    for (uint32_t count = 2; count <= M; count++)
+      for (uint32_t n : {1u, 2u, 7u, 8u, 9u, 16u, 17u, 33u, 64u, 65u, N})
+        for (bool ready : {false, true}) {
+          for (uint32_t i = 0; i < count; i++) {
+            CHECK(fwd_mat_ready(&f, &t[i], wt[i], rows[i], D, x, D, n, ref[i], rows[i], false));
+            CHECK(hipMemset(specs[i].y, 0x5A, (size_t)n * rows[i] * 4) == hipSuccess);
+          }
+          CHECK(ready ? mm_x16_whole(x, D, n, D, x16, ovf, nullptr)
+                      : hipMemset(x16, 0x11, (size_t)N * D * 2) == hipSuccess);
+          CHECK(fwd_mat_group(&f, specs, count, D, x, D, n, ready));
+          for (uint32_t i = 0; i < count; i++)
+            CHECK(down(ref[i], (size_t)n * rows[i]) == down(specs[i].y, (size_t)n * rows[i]));
+          cases++;
+        }
+    for (uint32_t i = 0; i < M; i++)
+      CHECK(hipFree(wt[i]) == hipSuccess && hipFree(ref[i]) == hipSuccess && hipFree(specs[i].y) == hipSuccess);
+  }
+  int32_t over = -1;
+  CHECK(hipMemcpy(&over, ovf, 4, hipMemcpyDeviceToHost) == hipSuccess && over == 0);
+  CHECK(hipFree(x) == hipSuccess && hipFree(wf) == hipSuccess && hipFree(ovf) == hipSuccess && hipFree(x16) == hipSuccess);
+  std::printf("  fwd_mat_group == each projection alone, %u cases: 0-ULP\n", cases);
 }
 
 int main() {
@@ -198,6 +287,7 @@ int main() {
   check_null_guards();
   check_geometry_bounds();
   check_v0392_dot4_and_batching();
+  check_mat_group();
 
   char path[512];
   const TestModel which = test_model(path, sizeof path);

@@ -1743,6 +1743,34 @@ static void test_multi_and_round(void)
         free(m_pr.wait);
       }
 
+      /* H8 (0.39.2): a kept conversation matched at its point (100 of its 1500 tokens) loads whole: admitted with room
+         for all of it, else the prompt is read instead of waiting or failing the load */
+      {
+        SlotsOptions so_pt = {.cap = 2, .ram_bytes = UINT64_MAX, .min_tokens = 8};
+        char e_pt[OSMOS_ERR] = "";
+        Slots *s_pt = slots_create(&so_pt, e_pt);
+        int32_t t_pt[1500];
+        for (int i = 0; i < 1500; i++)
+          t_pt[i] = i + 1;
+        void *b_pt = malloc(16);
+        assert(s_pt && b_pt && slots_put(s_pt, t_pt, 1500, b_pt, 16, 100, NULL, e_pt));
+        for (uint32_t pool = 3; pool <= 4; pool++)
+        {
+          Osmos eng_pt = {.apart = false, .kv_pages = pool, .kv_page_tokens = 512};
+          Server sv_pt = {.e = &eng_pt, .slots = s_pt, .kv_pages = pool, .kv_page_tokens = 512};
+          OsmosSeq q_pt[2] = {{.e = &eng_pt}, {.e = &eng_pt, .pos = 100, .pages = 1}};
+          Conv c_pt[2] = {{.s = &q_pt[0]}, {.s = &q_pt[1]}};
+          Lane l_pt[2] = {{.c = &c_pt[0], .st = IDLE}, {.c = &c_pt[1], .st = IDLE}};
+          Multi m_pt = {.sv = &sv_pt, .lane = l_pt, .n = 2, .kv_pages = pool, .kv_page_tokens = 512};
+          l_pt[1].st = READING, l_pt[1].g.n = 100;
+          Gen g_pt = {.ids = t_pt, .n = 200};
+          LaneMatch lm = {0, 0, 0, 100};
+          assert(multi_can_admit(&m_pt, &g_pt, &lm));
+          assert(pool == 4 ? lm.slot_id == 0 && lm.slot_len == 100 : lm.slot_id == -1 && lm.slot_len == 0);
+        }
+        slots_destroy(s_pt);
+      }
+
       /* H7 (0.38.6): draft_max_lanes skips drafting above active-lane ceiling and honors --draft-max / --draft-cum */
       {
         Osmos eng_dl = {.apart = false, .block = 7, .draft_toks = {9, 9}, .draft_cnt = 2};

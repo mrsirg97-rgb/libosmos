@@ -109,6 +109,8 @@ bool request_read(const Json *body, const struct Dialect *d, bool fill_orphans, 
                   double temperature, double top_p, unsigned top_k, const struct ApiIgnore *ignore, Request *r,
                   char err[OSMOS_ERR]);
 void request_free(Request *r);
+/* the tools a request offers: its own, else (DeepSeek) its first message's; NULL for none */
+const Json *request_offered_tools(const Request *r, const struct Dialect *d);
 bool request_field_known(const char *name);
 bool request_field_passive(const char *name); /* known, yet ignore_fields may name it */
 

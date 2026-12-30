@@ -162,14 +162,19 @@ bool multi_can_admit(Multi *m, const Gen *g, LaneMatch *lm)
   const uint32_t committed = multi_committed_reading_pages(m, pt);
   const uint32_t reserve = multi_count_state(m, ANSWERING);
   const uint32_t target = want_p + committed + reserve;
-  if (multi_pages_reachable(m) < target)
+  const uint32_t reachable = multi_pages_reachable(m);
+  if (reachable < target)
     return false;
+  /* a kept conversation matched at its point loads whole: with no room for that, the prompt is read instead */
+  const uint32_t slot_tokens = m->sv->slots && lm->slot_id >= 0 ? slots_tokens(m->sv->slots, lm->slot_id) : 0;
+  if (slot_tokens > lm->slot_len && kv_pages_for(slot_tokens, pt) + committed + reserve > reachable)
+    lm->slot_id = -1, lm->slot_len = 0;
   /* lazy reclaim: only reclaim pages immediately required by conv_continue's slot load (if any);
      pin lm->slot_id across idle reclaim so saving evicted idle lanes cannot drop or stale-index it */
   uint32_t need_now = 0;
   if (m->sv->slots && lm->slot_id >= 0)
   {
-    const uint32_t sp = kv_pages_for(lm->slot_len, pt);
+    const uint32_t sp = kv_pages_for(slot_tokens, pt);
     need_now = sp + reserve > had_i ? sp + reserve - had_i : 0;
   }
   if (!need_now)

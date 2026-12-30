@@ -1045,6 +1045,8 @@ static void dense_swiglu_case() {
       {2u, 32u, 18u, 128u, 2048u, "Q4_0_tuned"},
       {14u, 256u, 210u, 64u, 512u, "Q6_K_short"},
       {14u, 256u, 210u, 128u, 2048u, "Q6_K_tuned"},
+      {QUANT_Q5_KR, 256u, QUANT_Q5_KR_BYTES_A_BLOCK, 128u, 2048u, "Q5_KR_tuned"},
+      {QUANT_Q5_KR, 256u, QUANT_Q5_KR_BYTES_A_BLOCK, 512u, 2560u, "Q5_KR_2560"},
   };
   constexpr uint32_t kMaxN = 131u, kMaxN16 = ((kMaxN + MM_TILE - 1u) / MM_TILE) * MM_TILE;
   const uint32_t counts[] = {1u, 4u, 8u, 16u, 17u, 32u, 33u, 48u, 64u, 65u, 128u, kMaxN};
@@ -1059,7 +1061,9 @@ static void dense_swiglu_case() {
       wu[i] = (uint8_t) ((i * 37u + 29u) ^ (i >> 4));
     }
     for (auto* w : {&wg, &wu}) {
-      if (c.type == 30u || c.type == QUANT_BF16R) {
+      if (c.type == QUANT_Q5_KR) {
+        continue;  // packed on the GPU below: its tiled layout is quant_pack_q5kr's own
+      } else if (c.type == 30u || c.type == QUANT_BF16R) {
         uint16_t* p = (uint16_t*) w->data();
         for (size_t i = 0; i < wbytes / 2u; i++) {
           const float f = uniform() * 0.05f;
@@ -1097,6 +1101,17 @@ static void dense_swiglu_case() {
     if (c.type == QUANT_BF16R)
       CHECK(quant_repack_bf16r(dwg, c.rows, c.cols, dwg, nullptr) &&
             quant_repack_bf16r(dwu, c.rows, c.cols, dwu, nullptr));
+    if (c.type == QUANT_Q5_KR) {
+      std::vector<float> hf((size_t) c.rows * c.cols);
+      float* df = nullptr;
+      CHECK(hipMalloc(&df, hf.size() * 4) == hipSuccess);
+      for (uint8_t* d : {dwg, dwu}) {
+        for (float& v : hf) v = uniform() * 0.05f;
+        CHECK(hipMemcpy(df, hf.data(), hf.size() * 4, hipMemcpyHostToDevice) == hipSuccess &&
+              quant_pack_q5kr(0u, df, c.rows, c.cols, nullptr, d, nullptr) && hipDeviceSynchronize() == hipSuccess);
+      }
+      CHECK(hipFree(df) == hipSuccess);
+    }
     CHECK(hipMalloc(&dx, xh.size() * 4) == hipSuccess &&
           hipMemcpy(dx, xh.data(), xh.size() * 4, hipMemcpyHostToDevice) == hipSuccess &&
           hipMalloc(&dga, (size_t) kMaxN * c.rows * 4) == hipSuccess &&

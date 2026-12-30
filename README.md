@@ -50,7 +50,7 @@ python3 tools/install/osmos_install.py <pack> --no-build
 
 A *pack* is a model paired with the drafter, memory layout, and sampling defaults we actually tested on it. If you're not sure where to start:
 
-- **Just kicking the tires:** `osmos1.7b-q4` is a 1.3 GB download and runs at 170+ tok/s even on low power.
+- **Just kicking the tires:** `osmos1.7b-q4` is a 1.3 GB download and runs at about 160 tok/s even on low power.
 - **Strix Halo, 128 GB:** `nemochonk-nano --q8-dense` — a 95B model that sits completely in memory with 1M context.
 - **One 32 GB GPU (e.g. RTX 5090):** `muse-glimmer-1.5` (dense 30B with vision) or `nemochonk-nano-liberated-q1` (95B with Q4 KV).
 
@@ -211,7 +211,7 @@ Once you have a model serving, three features worth trying:
 A few quick numbers to set realistic expectations:
 
 - **Strix Halo (`140W`), one coding session:** 95B `nemochonk-nano --q8-dense` writes ~75 tok/s, lossless 180B `hy4.1-flash` ~44 tok/s, and 768B `osmos-evo-1214-s --q5k-dense` ~39 tok/s while streaming off NVMe.
-- **Strix Halo (`70W` low power):** actual package draw drops to **44.5–59.5 W** (cutting energy per token by **33–39%**), while every model family keeps **95–99% of its 1-stream speed** and **89–98% of its 8-stream MoE speed** — including `71.3 tok/s` (`0.71 J/tok`) on the 768B DeepSeek pack at `50.7 W`.
+- **Strix Halo (`70W` low power):** actual package draw drops to **44.5–59.5 W** (cutting energy per token by **33–39%**), while the 8 model families keep **91–99% of their 1-stream speed** and **82–99% at 8 streams** — including `71.3 tok/s` (`0.71 J/tok`) on the 768B DeepSeek pack at `50.7 W`.
 - **RTX 5090, eight streams at once:** `osmos35b` and `qwen4-35b-a3b-fp8 --int4` reach **1,260–1,277 tok/s** on 1× 5090, and lossless 180B `hy4.1-flash` hits **333 tok/s** on 2× 5090.
 
 Drafted speed always depends on what you're generating — code and structured JSON draft much better than open-ended prose. All runs below are hash-verified with **0 token diffs** across stream counts (`S=1..16`), plain vs drafted, `140W` vs `70W`, and multi-GPU splits. Per-release logs live in [CHANGELOG.md](CHANGELOG.md).
@@ -233,30 +233,38 @@ Full-power (`performance` profile, `74–113 W` real package draw under decode) 
 <details>
 <summary>Performance (140W) multi-stream decode table (<code>decode_bench.py</code>, 2K prompt / 128 decode)</summary>
 
-| Pack | Plain: `1 / 2 / 4 / 8` streams | Drafted: `1 / 2 / 4 / 8` streams |
-| --- | ---: | ---: |
-| `osmos1.7b-q4` *(v0.39.2)* | 165.7 / 315.1 / 598.0 / **772.4 tok/s** | 176.4 / 322.3 / 581.8 / **758.5 tok/s** |
-| `minicpm5 --int4` | 90.9 / 138.8 / 210.1 / **301.4 tok/s** | 131.5 / 226.3 / 322.0 / **410.5 tok/s** |
-| `qwen4-35b-a3b-gsq-iq3xxs` | 55.6 / 97.9 / 162.7 / **237.4 tok/s** | 145.5 / 174.9 / 272.8 / **355.3 tok/s** |
-| `osmos35b` | 51.4 / 92.4 / 149.6 / **227.7 tok/s** | 100.2 / 166.5 / 246.0 / **328.9 tok/s** |
-| `qwen4-35b-a3b-fp8 --int4` | 43.9 / 75.8 / 126.2 / **202.2 tok/s** | 87.1 / 136.9 / 226.1 / **324.3 tok/s** |
-| `qwen4-35b-a3b-q4` | 48.3 / 80.1 / 128.7 / **193.0 tok/s** | 100.5 / 143.0 / 219.6 / **295.3 tok/s** |
-| `minicpm5` *(v0.39.2)* | 70.3 / 101.9 / 148.6 / **198.4 tok/s** | 98.1 / 132.8 / 204.9 / **277.8 tok/s** |
-| `qwen4-35b-a3b-fp8` *(v0.37.1)* | 30.9 / 52.6 / 84.2 / **129.3 tok/s** *(193.3 S=16)* | 74.0 / 119.2 / 182.5 / **272.9 tok/s** *(356.2 S=16)* |
-| `muse-glimmer-1.5` *(30B dense, v0.37.1)* | 14.6 / 29.5 / 57.7 / **110.7 tok/s** *(206.8 S=16)* | 60.8 / 117.2 / 219.6 / **264.2 tok/s** *(306.5 S=16)* |
-| `nemochonk-nano --q8-dense` *(v0.39.2)* | 39.7 / 68.6 / 117.3 / **161.3 tok/s** | 57.4 / 101.0 / 136.9 / **185.1 tok/s** |
-| `nemochonk-nano-liberated-q1 --q8-dense` *(v0.37.2)* | 39.0 / 68.5 / 113.4 / **153.6 tok/s** | 81.6 / 113.2 / 143.5 / **174.4 tok/s** |
-| `nemochonk-nano-liberated-q1 --q5k-dense` | 43.5 / 73.0 / 118.8 / **135.2 tok/s** *(176.3 S=16)* | 53.8 / 113.7 / 131.3 / **156.0 tok/s** *(181.5 S=16)* |
-| `nemochonk-nano --int4` | 35.5 / 57.5 / 91.0 / **132.5 tok/s** *(172.1 S=16)* | 54.9 / 85.9 / 115.5 / **154.0 tok/s** *(198.8 S=16)* |
-| `nemochonk-nano` *(lossless BF16, v0.38.0)* | 29.9 / 52.0 / 85.8 / **116.1 tok/s** | 57.6 / 83.1 / 115.0 / **151.4 tok/s** |
-| `inkling-2-mini` *(v0.39.2)* | 29.6 / 48.1 / 68.9 / **93.8 tok/s** | 35.9 / 66.1 / 106.5 / **138.0 tok/s** |
-| `osmos-evo-1214-s --q5k-dense` *(768B, v0.39.2)* | 19.5 / 33.4 / 49.3 / **70.8 tok/s** | 32.0 / 46.9 / 60.0 / **78.8 tok/s** |
-| `hy4.1-flash` *(180B lossless INT4\*, v0.38.0)* | 16.9 / 27.2 / 41.1 / **57.3 tok/s** | 38.9 / 51.5 / 62.9 / **67.7 tok/s** |
-| `ud-iq1_m-1214` *(768B)* | 16.7 / 27.9 / 43.7 / **60.8 tok/s** | 27.6 / 39.2 / 48.8 / **65.1 tok/s** |
-| `ud-q2_k_xl-1214` *(768B)* | 11.8 / 18.3 / 27.8 / **32.6 tok/s** | 16.0 / 23.5 / 30.9 / **31.2 tok/s** |
-| `nemochonk-flash --q5k-dense` *(422B)* | 8.6 / 11.3 / **12.7 tok/s** *(S=1/2/4)* | 9.6 / 11.0 / **11.6 tok/s** *(S=1/2/4)* |
+Tok/s of all streams together at `1 / 2 / 4 / 8` streams: every token, from the last prompt read to the last stream's end. `v0.39.2`, ROCm 10.1 (clang 24). The text ships in `tools/serve/workload/`, so `python3 tools/serve/decode_bench.py --config <pack dir>` reproduces a row.
 
-*\*`hy4.1-flash` measured on Hy4-tokenized 2K/128 prompts (`S=8` steady on `stride=768`; `63.6` clean on `stride=512`). Chat decode is 21–31 tok/s; coding session is 43.6 tok/s (up to 59.7 tok/s on structured output). For uniform `v0.39.2` 140W vs 70W apples-to-apples comparisons across all 8 families, see the Low Power table below.*
+| Pack | Plain | Drafted, code | Drafted, prose |
+| --- | ---: | ---: | ---: |
+| `osmos1.7b-q4` | 165.9 / 317.5 / 595.4 / **775.2** | 226.4 / 336.7 / — / — | 201.2 / 297.6 / — / — |
+| `osmos1.7b-q8` | 107.8 / 209.6 / 390.8 / **679.0** | 140.8 / 243.2 / 384.3 / — | 139.8 / 214.8 / 341.7 / — |
+| `minicpm5 --int4` | 94.0 / 146.1 / 218.8 / **319.2** | 165.3 / 254.1 / 364.9 / **492.1** | 120.7 / 169.3 / 251.6 / **372.1** |
+| `minicpm5` | 70.4 / 105.9 / 151.6 / **213.5** | 137.6 / 176.4 / 253.7 / **345.7** | 76.9 / 118.6 / 167.6 / **250.1** |
+| `qwen4-35b-a3b-gsq-iq3xxs` | 59.3 / 100.8 / 164.4 / **239.7** | 173.5 / 183.6 / 268.7 / **351.8** | 88.1 / 140.9 / 198.6 / **265.6** |
+| `osmos35b` | 57.3 / 97.9 / 150.1 / **223.0** | 161.5 / 174.2 / 225.4 / **321.7** | 81.5 / 130.7 / 192.2 / **275.6** |
+| `qwen4-35b-a3b-fp8 --int4` | 51.4 / 86.5 / 125.8 / **190.5** | 150.0 / 150.5 / 209.2 / **298.6** | 67.1 / 110.2 / 164.5 / **230.8** |
+| `qwen4-35b-a3b-q4` | 52.5 / 86.1 / 136.2 / **190.8** | 142.0 / 170.5 / 222.0 / **291.8** | 79.7 / 118.6 / 160.2 / **223.7** |
+| `qwen4-35b-a3b-fp8` | 35.8 / 61.7 / 96.6 / **142.8** | 111.0 / 131.0 / 178.6 / **238.6** | 49.6 / 79.1 / 122.7 / **187.4** |
+| `muse-glimmer-1.5` *(30B dense)* | 15.1 / 30.1 / 58.3 / **110.6** | 90.2 / 168.0 / 224.2 / **203.5** | 26.7 / 53.0 / 78.2 / **111.7** |
+| `nemochonk-nano-liberated-q1 --q8-dense` | 40.3 / 69.5 / 120.1 / **161.1** | 79.2 / 117.0 / 140.9 / **174.8** | 51.8 / 83.7 / 123.8 / **163.2** |
+| `nemochonk-nano --q8-dense` | 39.9 / 69.7 / 118.6 / **161.2** | 72.8 / 114.6 / 152.7 / **179.3** | 56.9 / 88.5 / 129.6 / **166.7** |
+| `nemochonk-nano --int4` | 44.3 / 70.0 / 106.2 / **150.0** | 90.1 / 118.5 / 143.1 / **178.9** | 56.5 / 86.4 / 122.1 / **168.5** |
+| `nemochonk-nano` *(lossless BF16)* | 31.3 / 55.8 / 98.1 / **138.2** | 63.8 / 98.7 / 136.9 / **169.1** | 47.1 / 77.8 / 110.3 / **152.0** |
+| `nemochonk-nano-liberated-q1 --q5k-dense` | 42.9 / 74.1 / 123.2 / **154.8** | 78.7 / 114.5 / 144.1 / **166.2** | 57.7 / 90.4 / 129.1 / **160.1** |
+| `inkling-2-mini` | 31.0 / 41.8 / 64.8 / **93.9** | 78.9 / 122.9 / 131.8 / **131.2** | 30.8 / 51.9 / 67.4 / **108.6** |
+| `osmos-evo-1214-s --q5k-dense` *(768B)* | 20.1 / 31.1 / 46.1 / **71.6** | 39.5 / 58.8 / 75.3 / **88.9** | 27.7 / 35.7 / 50.4 / **66.6** |
+| `hy4.1-flash` *(180B lossless INT4)* | 18.1 / 29.0 / 43.1 / **59.2** | 29.0 / 46.2 / 55.9 / **69.7** | 28.7 / 42.0 / 52.6 / **69.6** |
+| `ud-iq1_m-1214` *(768B)* | 17.6 / 28.8 / 43.8 / **62.7** | 35.4 / 52.6 / 67.8 / **77.7** | 27.5 / 32.8 / 43.9 / **60.2** |
+| `ud-q2_k_xl-1214` *(768B)* | 9.3 / 15.6 / 22.8 / **30.1** | 18.0 / 28.3 / 32.8 / **31.7** | 11.5 / 17.3 / 25.3 / **37.7** |
+
+*— : the drafter is off at that many streams, the speed is the plain column's. `inkling-2-mini` ends some answers early, so its rows count fewer tokens. Earlier releases measured other prompts and stopped at the first stream's end: their numbers do not compare with these.*
+
+Not measured again (earlier prompts, up to the first stream's end):
+
+| Pack | Plain | Drafted |
+| --- | ---: | ---: |
+| `nemochonk-flash --q5k-dense` *(422B)* | 8.6 / 11.3 / **12.7 tok/s** *(S=1/2/4)* | 9.6 / 11.0 / **11.6 tok/s** *(S=1/2/4)* |
 
 </details>
 
@@ -309,7 +317,7 @@ Full-power (`performance` profile, `74–113 W` real package draw under decode) 
 
 You can't brute-force a low-power cap — performance comes down to doing less work per token. On unified memory, LLM decode hits LPDDR5X bandwidth well before CU compute ceilings, so cutting register spills, fusing small projections, and overlapping independent streams keeps throughput almost flat when you drop from `140W` (`performance`) to `70W` (`power-saver`).
 
-In practice, actual `amdgpu` package draw across all 8 model families sits at just **44.5–59.5 W** (whisper-quiet, **33–39% less energy per token**), while holding **95–99% of `140W` speed at 1 stream** and **89–98% at 8 concurrent streams** on every MoE and compact model. Only dense 30B `muse-glimmer-1.5` gets compute-capped at 8 drafted streams (`76.5%`), and even it still retains `95.4%` at 1 stream and `97.4%` plain at 8 streams. Every single token hash matches `140W` bit for bit.
+In practice, actual `amdgpu` package draw across all 8 model families sits at just **44.5–59.5 W** (whisper-quiet, **33–39% less energy per token**), while holding **91–99% of `140W` speed at 1 stream** and **82–99% at 8 concurrent streams**. The compute-bound ones give up the most at 8: dense 30B `muse-glimmer-1.5` drafted, and `osmos1.7b-q4`. Every single token hash matches `140W` bit for bit.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/charts/low_power_70w-dark.png">
@@ -331,6 +339,7 @@ In practice, actual `amdgpu` package draw across all 8 model families sits at ju
 | `osmos-evo-1214-s --q5k-dense` (`ds4`) | 18.5 / 31.5 / 49.0 / **66.5** | 31.8 / 43.8 / 55.7 / **71.3** | 32.0 / 60.0 / 78.8 | **99.4% / 90.5%** | `50.7 W` vs `91.0 W` | **0.71** vs 1.16 *(−38%)* |
 | `hy4.1-flash` (`hy4`) | 18.0 / 28.4 / 42.4 / **56.5** | 24.2 / 39.9 / 59.2 / **57.5**‡ | 24.9 / 62.2 / 62.3‡ | **97.2% / 92.2%** | `48.8 W` vs `84.6 W` | **0.85** vs 1.36 *(−37%)* |
 
+*This table used earlier prompts and mostly stops at the first stream's end: compare its columns with each other, not with the `140W` table above. The ranges in the text come from a second run of the same prompts, timed to the last stream's end.*
 *\*`qwen4-35b-a3b-fp8` `S=4/8` report clean post-prefill decode (one prompt in `prompts150/qwen` finishes at ~15 tokens); `140W` plain is `35.5 / 60.2 / 75.9 / 120.8 tok/s` (`99.4%` retained at `70W`).*
 *†`muse-glimmer-1.5` plain `S=8` holds `97.4%` (`109.6` vs `112.5 tok/s`); drafted `S=4` holds `84.2%` (`119.1` vs `141.5`).*
 *‡`hy4.1-flash` `S=8` clean decode is `59.7` (`70W`) vs `64.3` (`140W`, `92.9%` retained); `S=4` drafted hits `0.82 J/tok` at `70W` (`95.2%` retained).*
@@ -449,12 +458,15 @@ CUDA_VISIBLE_DEVICES=0 make -j12 cuda-tests
 ```sh
 powerprofilesctl set performance       # or: powerprofilesctl set power-saver (70W)
 
-python3 tools/serve/decode_bench.py --config ~/Models/osmos/<pack>/osmos.json --prompts <dir> --streams 1,2,4,8
-python3 tools/serve/throughput_bench.py --config ~/Models/osmos/<pack>/osmos.json --prompts <dir> --streams 1,2,4,8
-python3 tools/serve/agent_bench.py --only osmos --config ~/Models/osmos/<pack>/osmos.json --prompts <dir>
-python3 tools/serve/session_bench.py --fixture <fixture.json> --config ~/Models/osmos/<pack>/osmos.json --pack <pack> --plain
+P=~/Models/osmos/<pack>
+python3 tools/serve/decode_bench.py --config $P --json out.json          # plain, drafted on code, drafted on prose
+python3 tools/serve/throughput_bench.py --config $P                      # multi-turn streams with SSD slots
+python3 tools/serve/agent_bench.py --config $P                           # 4 agents x 8 turns
+python3 tools/serve/session_bench.py --config $P --pack <pack> --plain   # a 9-step coding session over the API
 python3 tools/docs/make_charts.py      # regenerate docs/charts/*.png
 ```
+
+The text ships in `tools/serve/workload/` (code from this repo at a pinned tag, original prose, a coding session) and is tokenized by the pack's own model, so a clone reads what we read. Each `decode_bench.py --json` records the osmos version, compilers, HIP runtime, settings and text hash. `--prompts <dir>` and `--fixture <file>` take your own.
 
 | Path | Role |
 | --- | --- |

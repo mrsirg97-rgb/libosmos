@@ -170,32 +170,28 @@ def make_multi_stream(mode):
     # MoE & dense flagship models incl. opt-in --int4 W4A4 (drafted decode_bench.py, bit-exact across 1/4/8 streams)
     labels_f = [
         "MiniCPM5\n--int4 · 15B",
-        "Qwen4-GSQ\n35B GSQ · 32K",
-        "osmos35b\n35B QAT · 32K",
+        "Qwen4-GSQ\n35B GSQ",
+        "MiniCPM5\n15B Q8",
+        "osmos35b\n35B QAT",
         "Qwen4-FP8\n--int4 · 35B",
-        "Qwen4-Q4\n35B Q4 · 32K",
-        "MiniCPM5\n15B Q8 · 32K",
-        "Qwen4-FP8\n35B FP8 · 32K*",
-        "Muse-Glimmer\n30B Dense*",
-        "NemoChonk Q8\n95B · 32K",
-        "NemoChonk Q1\n95B Q8 · 32K",
-        "Muse-Glimmer\n--int4 · 30B*",
-        "NemoChonk\n--int4 · 95B*",
+        "Qwen4-Q4\n35B Q4",
+        "Qwen4-FP8\n35B FP8",
+        "Muse-Glimmer\n30B Dense",
+        "NemoChonk Q8\n95B",
+        "NemoChonk\n--int4 · 95B",
+        "NemoChonk Q1\n95B Q8",
         "NemoChonk\n95B Lossless",
-        "Ink2-Mini\n26B · 1M",
-        "DS-1214-s Q5\n768B · 32K",
-        "Hy4.1-flash\n180B INT4*",
-        "DS-1214-UD\n768B · 32K",
-        "DS-1214\n768B Q2 · 32K",
-        "DS-1214 Q2XL\n200GB · 32K*",
-        "Ink2-Small\n512K q8*",
-        "DS-1214\n502GB Lossless*",
-        "Nemo-Flash Q5\n422B Q5_KR*",
+        "NemoChonk Q1\n95B Q5",
+        "Ink2-Mini\n26B",
+        "DS-1214-s Q5\n768B",
+        "DS-1214-UD\n768B",
+        "Hy4.1-flash\n180B INT4",
+        "DS-1214 Q2XL\n768B",
     ]
     is_int4_f = ["--int4" in lb for lb in labels_f]
-    s1_f = [131.5, 145.5, 100.2,  87.1, 100.5,  98.1,  74.0,  60.8,  57.4,  81.6,  26.0,  54.9,  57.6,  35.9, 32.0, 38.9, 27.6, 20.8, 16.0, 13.6,  8.3,  9.6]
-    s4_f = [322.0, 272.8, 246.0, 226.1, 219.6, 204.9, 182.5, 219.6, 136.9, 143.5,  97.9, 115.5, 115.0, 106.5, 60.0, 62.9, 48.8, 41.6, 30.9, 28.9, 12.4, 11.6]
-    s8_f = [410.5, 355.3, 328.9, 324.3, 295.3, 277.8, 272.9, 264.2, 185.1, 174.4, 159.8, 154.0, 151.4, 138.0, 78.8, 67.7, 65.4, 55.4, 31.2, 24.7,  8.2,  0.0]
+    s1_f = [165.3, 173.5, 137.6, 161.5, 150.0, 142.0, 111.0, 90.2, 72.8, 90.1, 79.2, 63.8, 78.7, 78.9, 39.5, 35.4, 29.0, 18.0]
+    s4_f = [364.9, 268.7, 253.7, 225.4, 209.2, 222.0, 178.6, 224.2, 152.7, 143.1, 140.9, 136.9, 144.1, 131.8, 75.3, 67.8, 55.9, 32.8]
+    s8_f = [492.1, 351.8, 345.7, 321.7, 298.6, 291.8, 238.6, 203.5, 179.3, 178.9, 174.8, 169.1, 166.2, 131.2, 88.9, 77.7, 69.7, 31.7]
 
     x = np.arange(len(labels_f))
     w = 0.26
@@ -213,8 +209,8 @@ def make_multi_stream(mode):
     ax1.set_xticks(x)
     ax1.set_xticklabels(labels_f, fontsize=7.5, fontweight="medium")
     ax1.set_ylabel("Aggregate Decode Throughput (tok/s)", fontsize=10, fontweight="semibold", labelpad=8)
-    ax1.set_ylim(0, 462)
-    ax1.set_title("MoE & Dense Flagship Models (Speculative Drafted · Hatched = Opt-In --int4 W4A4)", fontsize=10.5, fontweight="semibold", pad=10, color=t["fg"])
+    ax1.set_ylim(0, 550)
+    ax1.set_title("MoE & Dense Flagship Models (Drafted, Code · Hatched = Opt-In --int4 W4A4)", fontsize=10.5, fontweight="semibold", pad=10, color=t["fg"])
 
     for bars in (b1, b4, b8):
         for bar in bars:
@@ -227,12 +223,12 @@ def make_multi_stream(mode):
                 fontsize=6.7, fontweight="semibold", color=t["fg"],
             )
 
-    # Compact helpers (osmos1.7b-q4 v0.39.2 & osmos1.7b-q8 plain decode_bench.py)
+    # Compact helpers (plain)
     x2 = np.array([0.0, 1.0])
     w2 = 0.255
-    c1 = ax2.bar(x2 - w2, [165.7, 106.9], width=w2, color=t["s1"], zorder=3)
-    c4 = ax2.bar(x2,      [598.0, 374.5], width=w2, color=t["s4"], zorder=3)
-    c8 = ax2.bar(x2 + w2, [772.4, 617.0], width=w2, color=t["s8"], zorder=3)
+    c1 = ax2.bar(x2 - w2, [165.9, 107.8], width=w2, color=t["s1"], zorder=3)
+    c4 = ax2.bar(x2,      [595.4, 390.8], width=w2, color=t["s4"], zorder=3)
+    c8 = ax2.bar(x2 + w2, [775.2, 679.0], width=w2, color=t["s8"], zorder=3)
 
     style_ax(ax2, t, "y")
     ax2.set_xticks([0.0, 1.0])
@@ -266,8 +262,8 @@ def make_multi_stream(mode):
     )
     fig.text(
         0.5, 0.015,
-        "AMD Strix Halo 128 GB (performance 140W) · osmos v0.39.2 (MiniCPM5, NemoChonk Q8, Ink2-Mini, DS-1214-s Q5, osmos1.7b-q4 updated; historical rows v0.37–v0.38) · decode_bench.py (2K/128, 0 hash diffs)  ·  "
-        "*S=16 peaks: Qwen4-FP8 356.2, Muse-Glimmer 306.5, NemoChonk --int4 198.8; Hy4.1-flash: Hy4-tokenized 2K/128; Ink2-Small & DS-1214 Lossless peak at S=4; Nemo-Flash Q5 S=1/2/4",
+        "AMD Strix Halo 128 GB (performance 140W) · osmos v0.39.2, ROCm 10.1 · decode_bench.py on its shipped code (2K/128), "
+        "every token to the last stream's end · prose drafts slower: see the table",
         ha="center", va="bottom", fontsize=7.1, color=t["muted"],
     )
 

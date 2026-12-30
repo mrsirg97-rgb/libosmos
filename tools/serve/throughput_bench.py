@@ -2,7 +2,7 @@
 """tools/serve/throughput_bench.py - multi-stream throughput and SSD slot reuse scaling on osmos-serve --parallel N.
 
     python3 tools/serve/throughput_bench.py (--config <pack dir|osmos.json> | --model <first shard>) \\
-        [--dspark <drafter|inline>] [--picks <file>] --prompts <token dir> \\
+        [--dspark <drafter|inline>] [--picks <file>] [--text code|prose | --prompts <token dir>] \\
         [--streams 1,2,4,8] [--modes drafted,plain] [--json out.json] [--against base.json]
 """
 import argparse
@@ -16,6 +16,7 @@ import threading
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import bench_text  # noqa: E402
 from agent_bench import Text  # noqa: E402
 from drive import (  # noqa: E402
     Multi,
@@ -27,7 +28,6 @@ from drive import (  # noqa: E402
     pack_serve_args,
     with_drafter,
     pct,
-    read_ids,
 )
 
 TURNS = (("A", "A1"), ("A", "A2"), ("B", "B1"), ("A", "A3"))
@@ -203,7 +203,9 @@ def main():
     ap.add_argument("--answer", type=int, default=384, help="an answer's most tokens")
     ap.add_argument("--new", default="2000,4000", help="a turn's new tokens: lo,hi")
     ap.add_argument("--seed", type=int, default=1)
-    ap.add_argument("--prompts", default=os.path.expanduser("~/bench/osmos-prompts"))
+    ap.add_argument("--text", default="code", choices=bench_text.KINDS, help="the shipped text the turns are cut from")
+    ap.add_argument("--prompts",
+                    help="a directory with calib16k.txt and p8192.txt, token ids of this model, in place of --text")
     ap.add_argument("--slot-parent", default=None, help="parent dir for temp slot folder (default: ~/bench if present, else tempdir)")
     ap.add_argument("--osmos-flag", action="append", default=[], help="extra flag for osmos-serve")
     ap.add_argument("--json", help="every turn's record written here")
@@ -242,7 +244,9 @@ def main():
         return 2
 
     lo, hi = (int(x) for x in a.new.split(","))
-    text = Text(read_ids(os.path.join(a.prompts, "calib16k.txt")) + read_ids(os.path.join(a.prompts, "p8192.txt")))
+    read = (bench_text.load_dir(a.prompts, ["calib16k.txt", "p8192.txt"]) if a.prompts
+            else bench_text.load(a.text, cfg["model"], a.exe))
+    text = Text(read.ids)
     plans = [workload(a.seed, i, lo, hi) for i in range(max(counts))]
     print(f"streams {a.streams}, modes {','.join(modes)}: each stream {len(TURNS)} turns of {lo}-{hi} new tokens "
           f"(seed {a.seed}), answers up to {a.answer}; budget {a.budget}, {a.ctx}-token lanes", flush=True)
@@ -303,7 +307,8 @@ def main():
     if a.json and seen:
         strip = lambda t: {k: v for k, v in t.items() if k != "times"}
         with open(a.json, "w", encoding="utf-8") as f:
-            json.dump({"hashes": {k: v[0] for k, v in seen.items()},
+            json.dump({"measured": bench_text.provenance(cfg, a.exe, [read]),
+                       "hashes": {k: v[0] for k, v in seen.items()},
                        "runs": [{**{k: v for k, v in r.items() if k not in ("notes", "turns")},
                                  "turns": [strip(t) for t in r["turns"]]} for r in runs]}, f, indent=1)
     ok &= not diff

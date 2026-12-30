@@ -224,6 +224,7 @@ static long muse_header(const char *p, size_t n, DialectField *field)
     return h;
   *field = kind == MUSE_BLOCK_SELF                                         ? DIALECT_REASONING
          : (kind == MUSE_BLOCK_COMMENTARY || kind == MUSE_BLOCK_USER) ? DIALECT_CONTENT
+         : kind == MUSE_BLOCK_TOOL                                    ? DIALECT_CALL
                                                                       : DIALECT_DONE;
   return h;
 }

@@ -85,9 +85,11 @@ uint32_t lfm3_draft_max_lanes(const Lfm3Forward *f)
 #else
   if (!f || !f->df || f->int4 || ledger_is_discrete(f->ledger))
     return 0u;
-  /* Strix Halo 140W & 70W (osmos1.7b-Q4_0-QAT + DFlash2): drafting wins at S=1 (+4..7%) and S=2 (+2%), but loses at
-     S>=3 (-5.5..-8% S=3, -15..-18% S=4, -14.5..-21% S=8) because DFlash2 pass + mv_strided row growth outpace gain */
-  return 2u;
+  /* Strix Halo 140W, 512 tokens of code and prose, drafted against plain at S = 1 / 2 / 4 / 8: Q4_0 +18..30%, +10..19%,
+     -10..-16%, -10..-13%; Q8_0 +29..54%, +17..37%, +8..25%, -6..-7%. the head is Q8_0 in both packs: the
+     feed-forward's type tells them apart */
+  const GgufTensor *gate = f->w ? f->w->layer[0].ffn_gate : NULL;
+  return gate && lfm3_type(f, gate) == QTYPE_Q8_0 ? 4u : 2u;
 #endif
 }
 

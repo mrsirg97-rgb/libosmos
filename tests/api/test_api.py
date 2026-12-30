@@ -6452,5 +6452,94 @@ class ConstrainedApi(Served, unittest.TestCase):
             self.assertIn("bytes (at most", raw.decode(), path)
 
 
+class UnaskedCall:
+    """a call tried and not well formed: no tools offered, the answer ends with its text (nobody could run the call);
+    tools offered, an error as ever"""
+    said, call = "Checking.", None  # a family's: what it says first, and a call its parse refuses
+    stray = "<|im_start|>"  # and a special token no answer holds
+    plain = {"chat_template_kwargs": {"enable_thinking": False}}
+    off = {"thinking": {"type": "disabled"}}  # the same for /v1/messages
+
+    def anth(self, body):
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        c.request("POST", "/v1/messages", body=json.dumps(dict(body, model="x", max_tokens=64)),
+                  headers={"Content-Type": "application/json", "anthropic-version": "2023-06-01"})
+        r = c.getresponse()
+        data = r.read()
+        c.close()
+        return r.status, data
+
+    def errors(self):
+        txt = self.get("/metrics")[1].decode()
+        return sum(int(n) for n in re.findall(r'vllm:request_success_total\{[^}]*finished_reason="error"\}\s+(\d+)', txt))
+
+    def test_unasked_call(self):
+        self.ready()
+        msgs = [{"role": "user", "content": "x"}]
+        body = dict(self.plain, messages=msgs)
+        argv = self.log()[0].split()
+        end = argv[argv.index("--eos") + 1].split(",")[0]
+        csv = lambda t: ids(t, self.model) + "," + end
+        bad = csv(self.said + self.call)
+        for b in (body, dict(body, tools=[]), dict(body, tools=None)):
+            n = self.errors()
+            m = self.agree(bad, b)
+            self.assertEqual((m["content"].strip(), m.get("tool_calls")), ("Checking.", None), b)
+            self.assertEqual(self.errors(), n)
+        self.reply_ids(bad)
+        ev = self.stream(body)
+        self.assertEqual([c["finish_reason"] for e in ev for c in e["choices"] if c["finish_reason"]], ["stop"])
+        self.assertTrue(ev[-1]["usage"]["completion_tokens"])
+        self.reply_ids(bad)
+        st, raw = self.anth(dict(self.off, messages=msgs))
+        self.assertEqual(st, 200, raw)
+        got = json.loads(raw)
+        self.assertEqual((got["stop_reason"], [b["text"].strip() for b in got["content"]]), ("end_turn", ["Checking."]))
+        self.reply_ids(bad)
+        st, raw = self.anth(dict(self.off, messages=msgs, stream=True))
+        self.assertEqual((st, parse_anthropic_sse(raw)[-1][0]), (200, "message_stop"))
+        # still an error: tools offered (chosen or not), JSON promised, and a call with nothing said before it
+        tools = [{"type": "function", "function": {"name": "f", "parameters": {"type": "object", "properties": {}}}}]
+        for b, text in ((dict(body, tools=tools), self.said), (dict(body, tools=tools, tool_choice="none"), self.said),
+                        (dict(body, response_format={"type": "json_object"}), self.said), (body, "")):
+            n = self.errors()
+            self.reply_ids(csv(text + self.call))
+            r = self.post(b)
+            self.assertEqual(r.status, 500, b)
+            self.assertIn("tool call did not parse", json.loads(r.read())["error"]["message"])
+            self.reply_ids(csv(text + self.call))
+            r = self.post(dict(b, stream=True))
+            self.assertIn("tool call did not parse", r.read().decode())
+            self.assertEqual(self.errors(), n + 2)
+        # and any other break of the format: a special token's text said in the answer
+        self.reply_ids(csv(self.said + "ok" + self.stray + "more"))
+        r = self.post(body)
+        self.assertEqual(r.status, 500)
+        self.assertIn("answer did not parse", json.loads(r.read())["error"]["message"])
+        self.reply_ids(bad)
+        self.assertEqual(self.anth(dict(self.off, messages=msgs,
+                                        tools=[{"name": "f", "input_schema": {"type": "object"}}]))[0], 500)
+
+
+def _unasked(name, model, call, **kw):
+    cls = type(name, (UnaskedCall, Served, unittest.TestCase), dict(kw, model=model, call=call))
+    return unittest.skipUnless(os.path.exists(model), "no " + model)(cls)
+
+
+UnaskedDeepSeek = _unasked("UnaskedDeepSeek", MODEL, f"\n\n<{D} calls>\n{INV}oops\n</{D} calls>",
+                           stray="<｜begin▁of▁sentence｜>")
+UnaskedQwen38 = _unasked("UnaskedQwen38", QWEN, "\n\n<tool_call>\n{\"path\": \"a.c\"}\n</tool_call>")
+UnaskedQwen4 = _unasked("UnaskedQwen4", QWEN4, "\n\n<tool_call>\n{\"path\": \"a.c\"}\n</tool_call>")
+UnaskedLfm3 = _unasked("UnaskedLfm3", LFM3, "\n\n<tool_call>\n{\"path\": \"a.c\"}\n</tool_call>")
+UnaskedMc5 = _unasked("UnaskedMc5", MC5, "\n\n<function name=\"read_file\">a.c")
+UnaskedInk2 = _unasked("UnaskedInk2", INK2_LOOP, "<|content_invoke_tool_json|>a.c" + I_END, said=I_TEXT + "Checking." + I_END
+                       + "<|message_model|>", stray="<|message_user|>")
+UnaskedHy4 = _unasked("UnaskedHy4", HY4, f"<tool_calls:{synth_gguf.HY4_TAG}>a.c",
+                      stray=f"<｜hy_start:{synth_gguf.HY4_TAG}｜>")
+UnaskedM5 = _unasked("UnaskedM5", M5, "[TOOL_CALLS]read_file a.c", plain={}, stray="[INST]")
+UnaskedMuse = _unasked("UnaskedMuse", MUSE, '<|start|>assistant to=read_file<|message|>{"path": "a.c"}', plain={}, off={}, stray="<|eom|><|start|>user",
+                       said=" to=commentary<|message|>Checking.<|eom|>")
+
+
 if __name__ == "__main__":
     sys.exit(not unittest.main(exit=False, verbosity=2).result.wasSuccessful())

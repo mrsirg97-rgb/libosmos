@@ -15,6 +15,11 @@ void reply_fail_at(const Http *h, int status, bool stream, const char *why, cons
 void reply_loop_head(char *out, size_t cap, const Answer *s);
 Json *reply_message(const Answer *s, const Request *rq, const char *boot_tag, long long rid, bool *parsed,
                     char err[OSMOS_ERR]);
+/* whether the completion tries a tool call, well formed or not */
+bool reply_called(const Answer *s);
+/* a completion out of the format (m: what its parse kept) that still answers: the call it tried is of no tool the
+   request offered, no JSON was promised, and it said something first. logged - the call itself is not in the answer */
+bool reply_unasked_call(const Answer *s, const Request *rq, const Json *m);
 bool reply_more(Api *a, Run *r, size_t *seen, Answer *s);
 void reply_stream_end(Answer *s, const Request *rq, const Run *r, const Json *m, size_t prompt_n);
 void reply_whole(Answer *s, const Run *r, const Json *m, size_t prompt_n);

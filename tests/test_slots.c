@@ -54,7 +54,7 @@ static void put(Slots *s, int k, uint32_t n, uint64_t bytes, bool want_kept)
 {
   int32_t *t = conv(k, n);
   bool kept = !want_kept;
-  assert(slots_put(s, t, n, state(k, bytes), bytes, &kept, err) && kept == want_kept); /* the state the store's */
+  assert(slots_put(s, t, n, state(k, bytes), bytes, 0, &kept, err) && kept == want_kept); /* the state the store's */
   free(t);
 }
 
@@ -181,6 +181,75 @@ static void cleanup_dir(void)
     return;
   clear();
   rmdir(dir);
+}
+
+/* a conversation kept with a point inside it (slots_put's back): found whole when a prompt goes on from all of it, else
+   by the tokens before its point; the same from RAM, the folder and a store opened again */
+static void test_point(void)
+{
+  int32_t *a = conv(41, N + 60), *b = conv(41, N + 60), *c = conv(42, N + 60), *early = conv(41, N + 60);
+  const uint32_t back = N - 300;
+  for (uint32_t i = N - 200; i < N + 60; i++)
+    b[i] = 5; /* leaves a past its point */
+  early[back - 1] = 5; /* and this one before it */
+  bool kept = false;
+  uint32_t len = 0;
+  SlotsOptions o = opts(dir, 1, 0, 0, 77);
+  Slots *s = slots_create(&o, err);
+  assert(s);
+  assert(!slots_put(s, a, N, state(1, STATE), STATE, N, &kept, err) && !kept); /* a point is inside, or none */
+  assert(slots_put(s, a, N, state(1, STATE), STATE, back, &kept, err) && kept);
+  for (int round = 0; round < 3; round++)
+  {
+    int64_t id = slots_find(s, a, N + 60, 0, &len);
+    assert(id >= 0 && len == N && slots_back(s, id) == back && slots_tokens(s, id) == N);
+    id = slots_find(s, b, N + 60, 0, &len);
+    assert(id >= 0 && len == back && slots_tokens(s, id) == N);
+    assert(slots_find(s, a, N - 1, 0, &len) >= 0 && len == back); /* a prompt that ends inside the reply */
+    assert(slots_find(s, b, N + 60, back, &len) < 0 && slots_find(s, b, back - 1, 0, &len) < 0);
+    assert(slots_find(s, early, N + 60, 0, &len) < 0);
+    if (!round) /* to the folder */
+      assert(slots_put(s, c, N, state(2, STATE), STATE, 0, &kept, err) && kept && slots_in_dir(s) == 1);
+    else if (round == 1) /* another run's */
+    {
+      assert(slots_flush(s, err));
+      slots_destroy(s);
+      s = slots_create(&o, err);
+      assert(s && slots_in_dir(s) == 2);
+      const int64_t ic = slots_find(s, c, N + 60, 0, &len);
+      assert(ic >= 0 && !slots_back(s, ic));
+    }
+  }
+  /* the longest match wins, whole or by a point */
+  assert(slots_put(s, b, back + 50, state(3, STATE), STATE, 0, &kept, err) && kept);
+  assert(slots_find(s, b, N + 60, 0, &len) >= 0 && len == back + 50);
+  assert(slots_put(s, a, N, state(1, STATE), STATE, back, &kept, err) && kept); /* (whichever is kept last) */
+  assert(slots_find(s, b, N + 60, 0, &len) >= 0 && len == back + 50);
+  assert(slots_back(s, -1) == 0 && slots_back(NULL, 0) == 0 && slots_tokens(s, 99) == 0);
+  slots_destroy(s);
+  /* a background spill's .meta holds it too */
+  o.identity = 78, o.async_spill = true;
+  s = slots_create(&o, err);
+  assert(s && slots_put(s, a, N, state(1, STATE), STATE, back, &kept, err) && kept);
+  assert(slots_put(s, c, N, state(2, STATE), STATE, 0, &kept, err) && kept && slots_flush(s, err));
+  slots_destroy(s);
+  s = slots_create(&o, err);
+  assert(s && slots_find(s, b, N + 60, 0, &len) >= 0 && len == back);
+  slots_destroy(s);
+  /* a .meta whose point is not inside its tokens: refused with its .bin */
+  Entry e = {a, N, NULL, NULL, STATE, 1, N, {0}};
+  o.identity = 79, o.async_spill = false, o.days = 0;
+  s = slots_create(&o, err);
+  assert(s);
+  slots_name_of(s, a, N, e.name);
+  uint8_t *st = state(1, STATE);
+  assert(slots_write_bin(s, e.name, st, STATE) && slots_write_meta(s, &e));
+  slots_destroy(s);
+  s = slots_create(&o, err);
+  assert(s && !slots_in_dir(s));
+  slots_destroy(s);
+  free(st), free(a), free(b), free(c), free(early);
+  printf("  a point inside a kept conversation ok\n");
 }
 
 int main(void)
@@ -390,7 +459,7 @@ int main(void)
   int32_t *t9 = conv(9, N);
   uint8_t *b9 = state(9, STATE);
   bool kept9 = false;
-  assert(slots_put(s, t9, N, b9, STATE, &kept9, err) && kept9);
+  assert(slots_put(s, t9, N, b9, STATE, 0, &kept9, err) && kept9);
   b9[STATE / 2] ^= 0x5A; /* (the store's now: a white-box probe of the hand-over) */
   int32_t *p9 = conv(9, N + 50);
   const int64_t id9 = slots_find(s, p9, N + 50, 0, &len);
@@ -411,7 +480,7 @@ int main(void)
   int32_t *t5 = conv(5, N);
   Saved sv = {state(5, 3 * STATE + 11), 3 * STATE + 11, UINT64_MAX};
   bool kept5 = false;
-  assert(slots_put_stream(s, t5, N, sv.bytes, save_pieces, &sv, &kept5, err) && kept5);
+  assert(slots_put_stream(s, t5, N, sv.bytes, save_pieces, &sv, 0, &kept5, err) && kept5);
   assert(slots_in_ram(s) == 0 && slots_in_dir(s) == 1 && files(".bin") == 1 && files(".meta") == 1 &&
          files(".tmp") == 0 && slots_dir_bytes(s) == sv.bytes);
   int32_t *p5 = conv(5, N + 50);
@@ -423,13 +492,13 @@ int main(void)
   free(tk.got);
   Saved cut = {sv.b, sv.bytes, sv.bytes / 2};
   bool kept6 = true;
-  assert(!slots_put_stream(s, t5, N, cut.bytes, save_pieces, &cut, &kept6, err) && !kept6);
+  assert(!slots_put_stream(s, t5, N, cut.bytes, save_pieces, &cut, 0, &kept6, err) && !kept6);
   assert(slots_in_dir(s) == 0 && files(".bin") == 0 && files(".tmp") == 0 && files(".meta") == 0);
   slots_destroy(s);
   SlotsOptions ramonly = opts(NULL, 8, 0, 0, 7);
   assert((s = slots_create(&ramonly, err)));
   bool kept7 = true;
-  assert(slots_put_stream(s, t5, N, sv.bytes, save_pieces, &sv, &kept7, err) && !kept7 && slots_in_ram(s) == 0);
+  assert(slots_put_stream(s, t5, N, sv.bytes, save_pieces, &sv, 0, &kept7, err) && !kept7 && slots_in_ram(s) == 0);
   free(sv.b), free(t5), free(p5);
   slots_destroy(s);
   printf("  a state handed over, not copied: RAM's take-back the buffer put; streamed straight to the folder (none of "
@@ -448,7 +517,7 @@ int main(void)
     assert(chmod(dir, 0500) == 0);
     int32_t *t8 = conv(8, N);
     bool kept8 = true;
-    assert(!slots_put(s, t8, N, state(8, 2 * STATE), 2 * STATE, &kept8, err) && !kept8);
+    assert(!slots_put(s, t8, N, state(8, 2 * STATE), 2 * STATE, 0, &kept8, err) && !kept8);
     assert(chmod(dir, 0700) == 0);
     assert(slots_in_ram(s) == 0 && slots_in_dir(s) == 2);
     for (int k = 2; k <= 3; k++)
@@ -471,7 +540,7 @@ int main(void)
   assert(slots_flush(sa, err));
   int32_t *t_same = conv(1, N);
   bool kept_b = false;
-  assert(slots_put(sb, t_same, N, state(2, STATE), STATE, &kept_b, err) && kept_b && slots_flush(sb, err));
+  assert(slots_put(sb, t_same, N, state(2, STATE), STATE, 0, &kept_b, err) && kept_b && slots_flush(sb, err));
   free(t_same);
   assert(files(".bin") == 2 && files(".meta") == 2);
   slots_destroy(sa), slots_destroy(sb);
@@ -556,7 +625,7 @@ int main(void)
     assert((s = slots_create(&min0, err)));
     int32_t dummy = 1;
     bool kept0 = true;
-    assert(!slots_put(s, &dummy, 0, state(1, STATE), STATE, &kept0, err) && !kept0);
+    assert(!slots_put(s, &dummy, 0, state(1, STATE), STATE, 0, &kept0, err) && !kept0);
     slots_destroy(s);
 
     /* 4) corrupt .meta whose identity field got bit-flipped must be removed (not mistaken for foreign) */
@@ -599,7 +668,7 @@ int main(void)
       assert(chmod(dir, 0500) == 0);
       int32_t *tr1 = conv(1, N);
       bool kept_r = true;
-      assert(!slots_put(s, tr1, N, state(9, STATE), STATE, &kept_r, err) && !kept_r);
+      assert(!slots_put(s, tr1, N, state(9, STATE), STATE, 0, &kept_r, err) && !kept_r);
       assert(chmod(dir, 0700) == 0);
       assert(slots_in_dir(s) == 1 && slots_find(s, tr1, N, 0, &len) >= 0);
       free(tr1);
@@ -616,7 +685,7 @@ int main(void)
     snprintf(blocker, sizeof blocker, "%s/%s.meta", dir, nm);
     assert(mkdir(blocker, 0700) == 0);
     bool kept_m = true;
-    assert(!slots_put(s, tm, N, state(2, STATE), STATE, &kept_m, err) && !kept_m && err[0]);
+    assert(!slots_put(s, tm, N, state(2, STATE), STATE, 0, &kept_m, err) && !kept_m && err[0]);
     assert(files(".bin") == 0 && slots_in_dir(s) == 0 && slots_find(s, tm, N, 0, &len) < 0);
     assert(rmdir(blocker) == 0);
     free(tm);
@@ -681,7 +750,7 @@ int main(void)
       int32_t *t1 = conv(1, N);
       bool kept1 = true;
       /* replacing slot 1 (in RAM) forces evicting slot 2 to read-only dir -> fails before touching disk slot 1 */
-      assert(!slots_put(s, t1, N, state(9, STATE), STATE, &kept1, err) && !kept1);
+      assert(!slots_put(s, t1, N, state(9, STATE), STATE, 0, &kept1, err) && !kept1);
       assert(chmod(dir, 0700) == 0);
       assert(slots_in_dir(s) == 1);
       free(t1);
@@ -814,7 +883,7 @@ int main(void)
       int32_t *tlong = conv(1, N + 100);
       Saved sv0 = {state(1, STATE), STATE, 0};
       bool kept_g = true;
-      assert(!slots_put_stream(s, tlong, N + 100, STATE, save_pieces, &sv0, &kept_g, err) && !kept_g);
+      assert(!slots_put_stream(s, tlong, N + 100, STATE, save_pieces, &sv0, 0, &kept_g, err) && !kept_g);
       assert(chmod(dir, 0700) == 0);
       /* Ghost must NOT remain: only the shorter valid N-token prefix is in dir and findable */
       assert(slots_in_dir(s) == 1 && slots_dir_bytes(s) == STATE);
@@ -959,9 +1028,9 @@ int main(void)
       a[i] = 100 + i, b[i] = i < 10 ? 100 + i : 200 + i, c[i] = i == 5 ? 999 : (i < 12 ? 100 + i : 300 + i),
       q[i] = i < 10 ? 100 + i : 400 + i;
     bool kept_sh = false;
-    assert(slots_put(s, a, 16, state(1, STATE), STATE, &kept_sh, err) && kept_sh);
-    assert(slots_put(s, b, 16, state(2, STATE), STATE, &kept_sh, err) && kept_sh);
-    assert(slots_put(s, c, 16, state(3, STATE), STATE, &kept_sh, err) && kept_sh); /* spills a to dir */
+    assert(slots_put(s, a, 16, state(1, STATE), STATE, 0, &kept_sh, err) && kept_sh);
+    assert(slots_put(s, b, 16, state(2, STATE), STATE, 0, &kept_sh, err) && kept_sh);
+    assert(slots_put(s, c, 16, state(3, STATE), STATE, 0, &kept_sh, err) && kept_sh); /* spills a to dir */
     assert(slots_shared(NULL, q, 16) == 0 && slots_shared(s, NULL, 16) == 0 && slots_shared(s, q, 0) == 0);
     assert(slots_shared(s, q, 16) == 10); /* b & dir-entry a match 10; c matches index 10 but differs at index 5 */
     q[10] = a[10], q[11] = a[11];
@@ -971,6 +1040,8 @@ int main(void)
     slots_destroy(s);
     printf("  0.35.2 hardening: ghost cancel, unified RAM+inflight, prompt reap, touch/poll, broken-.bin drop, LRU tie-break, slots_shared ok\n");
   }
+
+  test_point();
 
   printf("[test_slots] ok\n");
   return 0;

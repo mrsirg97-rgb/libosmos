@@ -1,0 +1,201 @@
+{
+ "source": "osmos workload session-code (v0.39.1)",
+ "tools": [
+  {
+   "type": "function",
+   "function": {
+    "name": "read_file",
+    "description": "Read a file of the repository.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string",
+       "description": "Path from the repository root"
+      }
+     },
+     "required": [
+      "path"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "edit_file",
+    "description": "Replace one exact piece of text in a file.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string",
+       "description": "Path from the repository root"
+      },
+      "old": {
+       "type": "string",
+       "description": "The text to replace; it occurs once"
+      },
+      "new": {
+       "type": "string",
+       "description": "The text to put in its place"
+      }
+     },
+     "required": [
+      "path",
+      "old",
+      "new"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "run",
+    "description": "Run a shell command in the repository.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "command": {
+       "type": "string",
+       "description": "The command"
+      }
+     },
+     "required": [
+      "command"
+     ]
+    }
+   }
+  }
+ ],
+ "messages": [
+  {
+   "role": "system",
+   "content": "You are a coding agent working in a C11 and Python repository. Use the tools to read files and make changes. Keep changes small, and explain each one briefly."
+  },
+  {
+   "role": "user",
+   "content": "Read tools/serve/round_plan.c and explain how a round decides how many tokens each stream drafts."
+  },
+  {
+   "role": "assistant",
+   "content": "I'll read the file first.",
+   "tool_calls": [
+    {
+     "id": "call_2",
+     "type": "function",
+     "function": {
+      "name": "read_file",
+      "arguments": "{\"path\": \"tools/serve/round_plan.c\"}"
+     }
+    }
+   ]
+  },
+  {
+   "role": "tool",
+   "tool_call_id": "call_2",
+   "content": "/* decode round planning: mandatory page guarantee (Tier 1/3/4), lane selection, batched drafting with\n   KV-full graceful degradation, and Tier 2 draft page-budget trim (multi.h) */\n#include <stdio.h>\n#include <string.h>\n\n#include \"multi.h\"\n#include \"osmos/err.h\"\n#include \"osmos/mem/kv_pool.h\"\n#include \"osmos/run/draft.h\"\n\n#define MAX_LANES OSMOS_MAX_LANES\n_Static_assert(MAX_LANES <= DRAFT_RANK_MAX_LANES, \"draft_rank_alloc covers every lane\");\n\n/* pages needed for lane ln's single mandatory next decode token */\nstatic uint32_t lane_next_page_need(const Lane *ln, uint32_t pt)\n{\n  const uint32_t cur = oseq_pages(ln->c->s);\n  const uint32_t want = kv_pages_for((uint64_t)oseq_position(ln->c->s) + 1, pt);\n  return want > cur ? want - cur : 0;\n}\n\n/* a drafting lane's k drafts capped by --draft-max, remaining thinking budget - 1 (while inside reasoning),\n   remaining limit - 1 (feeding ln->t alone already yields the final token), and max_ctx */\nint round_lane_cap(const Multi *m, const Lane *ln, int k)\n{\n  if (ln->think_st == THINK_FORCE || k <= 0)\n    return 0;\n  if (m->sv->draft_max && k > (int)m->sv->draft_max)\n    k = (int)m->sv->draft_max;\n  if (ln->think_st == THINK_IN)\n  {\n    const uint32_t rem = ln->g.think_budget > ln->think_count ? ln->g.think_budget - ln->think_count : 0;\n    const uint32_t tcap = rem > 1 ? rem - 1 : 0;\n    if ((uint32_t)k > tcap)\n      k = (int)tcap;\n  }\n  const long long left = ln->limit - ln->produced - 1;\n  if (k > left)\n    k = left > 0 ? (int)left : 0;\n  const uint32_t pos = (uint32_t)oseq_position(ln->c->s);\n  if (pos + (uint32_t)k + 2 >= m->sv->max_ctx)\n    k = pos + 3 <= m->sv->max_ctx ? (int)(m->sv->max_ctx - pos - 3) : 0;\n  return k > 0 ? k : 0;\n}\n\n/* Step A: guarantee enough free KV pages for every ANSWERING lane's mandatory next token via\n   Tier 1 (idle eviction) -> Tier 3 (lossless READING preemption) -> Tier 4 (youngest ANSWERING) */\nvoid round_ensure_decode_pages(Multi *m)\n{\n  if (!m->kv_pages || m->fatal)\n    return;\n  const uint32_t pt = multi_kv_page_tokens(m);\n  for (;;)\n  {\n    uint32_t need = 0;\n    for (int i = 0; i < m->n; i++)\n      if (m->lane[i].st == ANSWERING)\n        need += lane_next_page_need(&m->lane[i], pt);\n    if (!need || multi_reclaim_idle(m, need, -1) >= need || m->fatal)\n      return;\n    if (multi_preempt_reading(m, 0))\n      continue;\n    if (m->fatal)\n      return;\n    int victim = -1;\n    for (int i = 0; i < m->n; i++)\n    {\n      const Lane *ln = &m->lane[i];\n      if (ln->st != ANSWERING || !oseq_pages(ln->c->s))\n        continue;\n      if (victim < 0 || ln->used > m->lane[victim].used)\n        victim = i;\n    }\n    if (victim < 0)\n      return;\n    multi_refuse_kv_full(m, &m->lane[victim], victim);\n    if (m->fatal)\n      return;\n  }\n}\n\n/* collect active ANSWERING lanes and run batched drafting (oseq_draft_all) with per-lane fallback;\n   on osmos_kv_full degrade gracefully to k = 0 rather than killing an active ANSWERING lane */\nint round_plan_lanes(Multi *m, Lane **go, int32_t (*dr)[OSMOS_MAX_BLOCK], float (*cf)[OSMOS_MAX_BLOCK], int *k,\n                     uint32_t *need1_out)\n{\n  OsmosSeq *ds[MAX_LANES];\n  int32_t ys[MAX_LANES];\n  int n = 0, nd = 0, at[MAX_LANES];\n  for (int i = 0; i < m->n; i++)\n  {\n    Lane *ln = &m->lane[i];\n    if (ln->st != ANSWERING)\n      continue;\n    k[n] = 0, go[n] = ln;\n    n++;\n  }\n  const int slack = (int)m->sv->round_tokens - n;\n  const uint32_t pt = multi_kv_page_tokens(m), block = osmos_block(m->sv->e);\n  uint32_t need1 = 0;\n  if (m->kv_pages)\n    for (int j = 0; j < n; j++)\n      need1 += lane_next_page_need(go[j], pt);\n  uint32_t free_p = m->kv_pages ? multi_kv_free(m, NULL) : 0;\n  if (m->kv_pages && free_p < need1)\n    free_p = multi_reclaim_idle(m, need1, -1);\n  if (m->fatal)\n    return *need1_out = 0, 0;\n  uint32_t need_draft = need1;\n  const bool skip_draft =\n      m->sv->draft_max_lanes && (uint32_t)n > m->sv->draft_max_lanes && !m->sv->draft_max && m->sv->draft_cum == 0.0f;\n  for (int j = 0; !skip_draft && j < n; j++)\n  {\n    int cap_j = block ? round_lane_cap(m, go[j], (int)block) : 0;\n    if (!go[j]->g.spec || !oseq_draft_ready(go[j]->c->s) || slack <= 0 || cap_j <= 0)\n      continue;\n    if (m->kv_pages)\n    {\n      const uint64_t pos = (uint64_t)(uint32_t)oseq_position(go[j]->c->s);\n      const uint32_t p1 = kv_pages_for(pos + 1, pt), pd = kv_pages_for(pos + (uint32_t)cap_j + 1, pt);\n      const uint32_t extra = pd > p1 ? pd - p1 : 0;\n      if (extra > 0)\n      {\n        /* never evict a warm IDLE conversation just for an optional speculative page boundary;\n           clamp cap_j to tokens fitting inside already-available pages instead of skipping drafting */\n        const uint32_t spare_j = free_p > need_draft ? free_p - need_draft : 0;\n        const uint32_t allow = extra < spare_j ? extra : spare_j;\n        if (allow < extra)\n        {\n          const uint64_t max_pos = (uint64_t)(p1 + allow) * pt;\n          cap_j = max_pos > pos + 1 ? (int)(max_pos - (pos + 1)) : 0;\n          if (cap_j <= 0)\n            continue;\n        }\n        need_draft += allow;\n      }\n    }\n    at[nd] = j, ds[nd] = go[j]->c->s, ys[nd++] = go[j]->t;\n  }\n  int cnt[MAX_LANES];\n  char err[OSMOS_ERR] = \"\";\n  const float cum_min = m->sv->draft_cum > 0.0f\n                            ? m->sv->draft_cum\n                            : draft_lane_cum_min_for((uint32_t)n, block, m->sv->whole, m->sv->discrete,\n                                                     m->sv->resident_frac, OSMOS_DRAFT_CUM_MIN);\n  const float conf_min = cum_min < OSMOS_DRAFT_CONF_MIN ? cum_min : OSMOS_DRAFT_CONF_MIN;\n  if (nd && !oseq_draft_all(ds, ys, (uint32_t)nd, conf_min, cum_min, dr, cf, cnt, err))\n  {\n    if (osmos_kv_full(m->sv->e))\n      return *need1_out = need1, n; /* drafting is optional: skip drafts on KV pressure, keep every lane alive */\n    bool bad[MAX_LANES] = {false};\n    int k_ok[MAX_LANES] = {0};\n    int32_t dr_ok[MAX_LANES][OSMOS_MAX_BLOCK];\n    float cf_ok[MAX_LANES][OSMOS_MAX_BLOCK];\n    if (nd == 1)\n      bad[at[0]] = true, snprintf(go[at[0]]->c->err, sizeof go[at[0]]->c->err, \"%s\", err);\n    else\n      for (int d = 0; d < nd; d++)\n      {\n        cnt[d] = oseq_draft(ds[d], ys[d], conf_min, cum_min, dr[d], cf[d], go[at[d]]->c->err);\n        if (cnt[d] < 0)\n        {\n          if (osmos_kv_full(m->sv->e))\n            osmos_clear(go[at[d]]->c->err), cnt[d] = 0;\n          else\n            bad[at[d]] = true;\n        }\n        if (!bad[at[d]] && cnt[d] > 0)\n        {\n          const size_t c_n = (size_t)cnt[d];\n          k_ok[at[d]] = cnt[d];\n          memcpy(dr_ok[at[d]], dr[d], c_n * sizeof dr[0][0]);\n          memcpy(cf_ok[at[d]], cf[d], c_n * sizeof cf[0][0]);\n        }\n      }\n    int kept = 0;\n    uint32_t need1_kept = 0;\n    for (int j = 0; j < n; j++)\n    {\n      if (bad[j])\n      {\n        lane_fail(m, go[j]);\n        if (m->fatal)\n          break; /* FATAL is terminal: never emit ERR lines for remaining lanes after FATAL */\n      }\n      else\n      {\n        go[kept] = go[j], k[kept] = k_ok[j];\n        if (k_ok[j] > 0)\n        {\n          const size_t c_n = (size_t)k_ok[j];\n          memcpy(dr[kept], dr_ok[j], c_n * sizeof dr[0][0]);\n          memcpy(cf[kept], cf_ok[j], c_n * sizeof cf[0][0]);\n        }\n        if (m->kv_pages)\n          need1_kept += lane_next_page_need(go[kept], pt);\n        kept++;\n      }\n    }\n    *need1_out = need1_kept;\n    return m->fatal ? 0 : kept;\n  }\n  for (int j = nd - 1; j >= 0; j--)\n  {\n    k[at[j]] = cnt[j];\n    if (at[j] != j && cnt[j] > 0)\n    {\n      const size_t c_n = (size_t)cnt[j];\n      memcpy(dr[at[j]], dr[j], c_n * sizeof dr[0][0]);\n      memcpy(cf[at[j]], cf[j], c_n * sizeof cf[0][0]);\n    }\n  }\n  *need1_out = need1;\n  return n;\n}\n\n/* Tier 2 verify page budget: trim lowest-confidence marginal draft pages first if spare KV pages are tight */\nvoid round_trim_draft_pages(const Multi *m, Lane *const *go, int n, uint32_t need1,\n                            const float (*cf)[OSMOS_MAX_BLOCK], int *take)\n{\n  if (!m->kv_pages || n <= 0)\n    return;\n  const uint32_t pt = multi_kv_page_tokens(m);\n  const uint32_t free_p = multi_kv_free(m, NULL);\n  const uint32_t spare = free_p > need1 ? free_p - need1 : 0;\n  uint32_t p1[MAX_LANES], extra[MAX_LANES], total_extra = 0;\n  uint64_t pos[MAX_LANES];\n  for (int j = 0; j < n; j++)\n  {\n    pos[j] = (uint64_t)(uint32_t)oseq_position(go[j]->c->s);\n    p1[j] = kv_pages_for(pos[j] + 1, pt);\n    if (!take[j])\n    {\n      extra[j] = 0;\n      continue;\n    }\n    const uint32_t pk = kv_pages_for(pos[j] + 1 + (uint32_t)take[j], pt);\n    extra[j] = pk > p1[j] ? pk - p1[j] : 0;\n    total_extra += extra[j];\n  }\n  while (total_extra > spare)\n  {\n    int worst = -1;\n    float worst_cum = 2.0f;\n    for (int j = 0; j < n; j++)\n    {\n      if (!extra[j])\n        continue;\n      float c = 1.0f;\n      if (cf)\n      {\n        for (int d = 0; d < take[j]; d++)\n        {\n          const float p = cf[j][d];\n          c = (p >= 0.0f && p <= 1.0f) ? c * p : 0.0f;\n        }\n      }\n      if (worst < 0 || c < worst_cum || (c == worst_cum && j > worst))\n        worst = j, worst_cum = c;\n    }\n    if (worst < 0)\n      break;\n    extra[worst]--;\n    total_extra--;\n    const uint64_t max_pos = (uint64_t)(p1[worst] + extra[worst]) * pt;\n    take[worst] = max_pos > pos[worst] + 1 ? (int)(max_pos - (pos[worst] + 1)) : 0;\n  }\n}\n"
+  },
+  {
+   "role": "assistant",
+   "content": "Each round starts from the drafter's own proposal, then trims it: a stream near its token limit drafts less, and the rows of all streams together must fit the step. The plan depends only on counts, never on timing."
+  },
+  {
+   "role": "user",
+   "content": "Now write a Python function `trim(drafts, limit)` that does the same trimming: drop drafts from the longest stream first until the total fits the limit. Include doctests."
+  },
+  {
+   "role": "assistant",
+   "content": "```python\ndef trim(drafts, limit):\n    \"\"\"Drop drafts from the longest stream until the total fits.\n\n    >>> trim([3, 1, 2], 4)\n    [1, 1, 2]\n    >>> trim([2, 2], 9)\n    [2, 2]\n    \"\"\"\n    out = list(drafts)\n    while sum(out) > limit:\n        out[out.index(max(out))] -= 1\n    return out\n```"
+  },
+  {
+   "role": "user",
+   "content": "Look at the helpers in tools/serve/drive.py. I want a `resolve_exe` function there that finds osmos-api next to osmos-serve. Where should it go?"
+  },
+  {
+   "role": "assistant",
+   "content": "",
+   "tool_calls": [
+    {
+     "id": "call_8",
+     "type": "function",
+     "function": {
+      "name": "read_file",
+      "arguments": "{\"path\": \"tools/serve/drive.py\"}"
+     }
+    }
+   ]
+  },
+  {
+   "role": "tool",
+   "tool_call_id": "call_8",
+   "content": "#!/usr/bin/env python3\n\"\"\"tools/serve/drive.py - hardened driver and shared helpers for osmos-serve's stdin/stdout protocol.\n\n    python3 tools/serve/drive.py --exe bin/osmos-serve -- <engine args>  <  requests (one per line: max_new spec ids_file)\n\"\"\"\nimport argparse\nimport glob\nimport json\nimport os\nimport signal\nimport subprocess\nimport sys\nimport tempfile\nimport threading\nimport time\n\nFNV_SEED, FNV_PRIME, MASK = 1469598103934665603, 1099511628211, (1 << 64) - 1\n\n\nclass EngineStartError(SystemExit):\n    \"\"\"Engine failed to emit READY; exits with documented status 2.\"\"\"\n\n    def __init__(self, msg=\"the engine did not start\"):\n        print(f\"drive: {msg}\", file=sys.stderr, flush=True)\n        super().__init__(2)\n\n\ndef hash_tokens(toks):\n    h = FNV_SEED\n    for t in toks:\n        h = ((h ^ t) * FNV_PRIME) & MASK\n    return h\n\n\ndef fnv_bytes(data):\n    h = FNV_SEED\n    for b in data:\n        h = ((h ^ b) * FNV_PRIME) & MASK\n    return f\"{h:016x}\"\n\n\ndef read_ids(path):\n    with open(path, encoding=\"utf-8\") as f:\n        return [int(x) for x in f.read().replace(\"\\n\", \",\").split(\",\") if x.strip()]\n\n\ndef pct(xs, p):\n    \"\"\"Percentile p in [0, 100] over non-None values.\"\"\"\n    s = sorted(x for x in xs if x is not None)\n    if not s:\n        return 0.0\n    return s[min(len(s) - 1, int(round(p / 100.0 * (len(s) - 1))))]\n\n\ndef gpu_mib():\n    \"\"\"Total AMD VRAM + GTT used in MiB across the first DRM card exposing mem_info_vram_used, or -1.\"\"\"\n    for vram_p in sorted(glob.glob(\"/sys/class/drm/card*/device/mem_info_vram_used\")):\n        dev = os.path.dirname(vram_p)\n        gtt_p = os.path.join(dev, \"mem_info_gtt_used\")\n        try:\n            with open(vram_p, encoding=\"utf-8\") as vf:\n                vram = int(vf.read().strip())\n            gtt = 0\n            if os.path.exists(gtt_p):\n                with open(gtt_p, encoding=\"utf-8\") as gf:\n                    gtt = int(gf.read().strip())\n            return (vram + gtt) // 1048576\n        except OSError:\n            continue\n    return -1\n\n\ndef install_signal_cleanup():\n    \"\"\"Translate SIGTERM/SIGINT into KeyboardInterrupt so context managers tear down child GPU engines.\"\"\"\n    def _stop(sig, _frame):\n        raise KeyboardInterrupt(f\"signal {sig}\")\n\n    signal.signal(signal.SIGTERM, _stop)\n    signal.signal(signal.SIGINT, _stop)\n\n\ndef default_slot_parent(given=None):\n    \"\"\"Return explicit --slot-parent (creating nothing if invalid), else ~/bench if it exists, else tempdir.\"\"\"\n    if given:\n        return os.path.expanduser(given)\n    bench = os.path.expanduser(\"~/bench\")\n    return bench if os.path.isdir(bench) else tempfile.gettempdir()\n\n\ndef resolve_config_path(path):\n    p = os.path.expanduser(path)\n    return os.path.join(p, \"osmos.json\") if os.path.isdir(p) else p\n\n\ndef _abs_from(base, val):\n    if not isinstance(val, str) or not val or os.path.isabs(val):\n        return val\n    return os.path.normpath(os.path.join(base, val))\n\n\ndef load_pack_config(config_path):\n    \"\"\"Load osmos.json (accepting a pack dir or file) and resolve all relative paths beside it.\"\"\"\n    path = resolve_config_path(config_path)\n    base = os.path.dirname(os.path.abspath(path))\n    with open(path, encoding=\"utf-8\") as f:\n        cfg = json.load(f)\n    for k in (\"model\", \"engram\", \"overlay\", \"adapter\", \"picks\", \"lsa\", \"npu\", \"calib\"):\n        if k in cfg:\n            cfg[k] = _abs_from(base, cfg[k])\n    if cfg.get(\"drafter\") and cfg[\"drafter\"] != \"inline\":\n        cfg[\"drafter\"] = _abs_from(base, cfg[\"drafter\"])\n    if isinstance(cfg.get(\"recur\"), dict) and cfg[\"recur\"].get(\"path\"):\n        cfg[\"recur\"] = dict(cfg[\"recur\"], path=_abs_from(base, cfg[\"recur\"][\"path\"]))\n    if isinstance(cfg.get(\"vision\"), dict):\n        v = dict(cfg[\"vision\"])\n        for k in (\"mmproj\", \"rows\"):\n            if k in v:\n                v[k] = _abs_from(base, v[k])\n        cfg[\"vision\"] = v\n    if isinstance(cfg.get(\"slots\"), dict) and cfg[\"slots\"].get(\"dir\"):\n        cfg[\"slots\"] = dict(cfg[\"slots\"], dir=_abs_from(base, cfg[\"slots\"][\"dir\"]))\n    return cfg, path\n\n\ndef drop_flag(args, *flags):\n    \"\"\"Return a copy of argv list with any of `flags` (both `--flag val` and `--flag=val`) removed.\"\"\"\n    out, skip, flag_set = [], False, set(flags)\n    prefixes = tuple(f + \"=\" for f in flag_set)\n    for x in args:\n        if skip:\n            skip = False\n            continue\n        if x in flag_set:\n            skip = True\n            continue\n        if x.startswith(prefixes):\n            continue\n        out.append(x)\n    return out\n\n\ndef override_flag(args, flag, val):\n    \"\"\"Replace any existing occurrences of `flag` in `args` and append `[flag, str(val)]` (a --dspark given also drops\n    the pack's --drafter-feature: its drafter's, not the one given).\"\"\"\n    drop = (flag, \"--drafter-feature\") if flag == \"--dspark\" else (flag,)\n    return drop_flag(args, *drop) + [flag, str(val)]\n\n\ndef with_drafter(cfg, drafter):\n    \"\"\"A copy of a pack's config with another drafter: the pack's drafter_feature (its drafter's) dropped.\"\"\"\n    out = {k: v for k, v in cfg.items() if k != \"drafter_feature\"}\n    out[\"drafter\"] = drafter\n    return out\n\n\ndef pack_serve_args(cfg, include_drafter=True):\n    \"\"\"Translate a loaded osmos.json dict into base osmos-serve CLI flags (excluding context/budget/parallel/slots).\"\"\"\n    args = []\n    if cfg.get(\"model\"):\n        args += [\"--model\", str(cfg[\"model\"])]\n    if cfg.get(\"engram\"):\n        args += [\"--engram\", str(cfg[\"engram\"])]\n    if cfg.get(\"stream_ngram\"):\n        args.append(\"--stream-ngram\")\n    if cfg.get(\"picks\"):\n        args += [\"--picks\", str(cfg[\"picks\"])]\n    if include_drafter and cfg.get(\"drafter\"):\n        args += [\"--dspark\", str(cfg[\"drafter\"])]\n        if cfg.get(\"drafter_feature\"):\n            args += [\"--drafter-feature\", str(cfg[\"drafter_feature\"])]\n    if cfg.get(\"overlay\"):\n        args += [\"--overlay\", str(cfg[\"overlay\"])]\n    if cfg.get(\"adapter\"):\n        args += [\"--adapter\", str(cfg[\"adapter\"])]\n        if cfg.get(\"adapter_strength\"):\n            args += [\"--adapter-strength\", str(cfg[\"adapter_strength\"])]\n        if cfg.get(\"adapter_rank\"):\n            args += [\"--adapter-rank\", str(cfg[\"adapter_rank\"])]\n        if cfg.get(\"adapter_layers\"):\n            args += [\"--adapter-layers\", str(cfg[\"adapter_layers\"])]\n    if cfg.get(\"lsa\"):\n        args += [\"--lsa\", str(cfg[\"lsa\"])]\n    if cfg.get(\"no_guess\"):\n        args.append(\"--no-guess\")\n    if cfg.get(\"kv_q8\"):\n        args.append(\"--kv-q8\")\n    if cfg.get(\"kv_q4\"):\n        args.append(\"--kv-q4\")\n    if cfg.get(\"devices\"):\n        args += [\"--devices\", str(cfg[\"devices\"])]\n    if cfg.get(\"cpu_threads\"):\n        args += [\"--cpu-threads\", str(cfg[\"cpu_threads\"])]\n    if cfg.get(\"int8\") is False:\n        args.append(\"--no-int8\")\n    if cfg.get(\"int4\") == \"dense\":\n        args.append(\"--int4-dense\")\n    elif cfg.get(\"int4\"):\n        args.append(\"--int4\")\n    if cfg.get(\"dense_quant\") == \"q8\":\n        args.append(\"--q8-dense\")\n    elif cfg.get(\"dense_quant\") == \"q5k\":\n        args.append(\"--q5k-dense\")\n    if cfg.get(\"calib\"):\n        args += [\"--calib\", str(cfg[\"calib\"])]\n    if cfg.get(\"draft_depth\") is False:\n        args.append(\"--no-draft-depth\")\n    if include_drafter and cfg.get(\"drafter\") and cfg.get(\"draft_widths\"):\n        args.append(\"--draft-widths\")\n    if cfg.get(\"keep\"):\n        args += [\"--keep\", str(cfg[\"keep\"])]\n    if cfg.get(\"draft_max\"):\n        args += [\"--draft-max\", str(cfg[\"draft_max\"])]\n    if cfg.get(\"draft_cum\"):\n        args += [\"--draft-cum\", str(cfg[\"draft_cum\"])]\n    if cfg.get(\"rope_stages\"):\n        args += [\"--rope-stages\", str(cfg[\"rope_stages\"])]\n    if cfg.get(\"npu\"):\n        args += [\"--npu\", str(cfg[\"npu\"])]\n        if cfg.get(\"npu_share\"):\n            args += [\"--npu-share\", str(cfg[\"npu_share\"])]\n    if isinstance(cfg.get(\"recur\"), dict) and cfg[\"recur\"].get(\"path\"):\n        rc = cfg[\"recur\"]\n        args += [\"--recur\", str(rc[\"path\"]), \"--recur-passes\", str(rc.get(\"passes\", 2))]\n        if rc.get(\"cd\"):\n            args += [\"--recur-cd\", str(rc[\"cd\"])]\n        if rc.get(\"cd_ref\"):\n            args += [\"--recur-cd-ref\", str(rc[\"cd_ref\"])]\n        if rc.get(\"prompt_split\"):\n            args.append(\"--recur-prompt-split\")\n    return args\n\n\nclass Checker:\n    \"\"\"Shared pass/fail reporter for tools/serve/*_test.py.\"\"\"\n\n    def __init__(self, name=\"\"):\n        self.name = name\n        self.failed = []\n\n    def check(self, what, ok):\n        print(f\"  {'ok  ' if ok else 'FAIL'} {what}\", flush=True)\n        if not ok:\n            self.failed.append(what)\n        return ok\n\n    def exit_code(self, ok_msg=\"every check passed\"):\n        prefix = f\"[{self.name}] \" if self.name else \"\"\n        if self.failed:\n            print(f\"{prefix}FAILED ({len(self.failed)}): {'; '.join(self.failed)}\", flush=True)\n            return 1\n        print(f\"{prefix}{ok_msg}\", flush=True)\n        return 0\n\n\ndef _parse_int(tok):\n    try:\n        return int(tok)\n    except ValueError:\n        return None\n\n\ndef _parse_done(f, framed):\n    off = 1 if framed else 0\n    if len(f) < 9 + off:\n        return {\"done\": f, \"finish\": f[5 + off] if len(f) > 5 + off else \"?\", \"reused\": 0, \"accepted\": 0, \"drafted\": 0}\n    return {\n        \"done\": f,\n        \"produced\": int(f[1 + off]),\n        \"prompt_len\": int(f[2 + off]),\n        \"prompt_ms\": float(f[3 + off]),\n        \"decode_ms\": float(f[4 + off]),\n        \"finish\": f[5 + off],\n        \"accepted\": int(f[6 + off]),\n        \"drafted\": int(f[7 + off]),\n        \"reused\": int(f[8 + off]),\n    }\n\n\ndef _stop_proc(p, timeout=30, drain_stdout=True):\n    if p is None:\n        return None\n    drainer = None\n    try:\n        if drain_stdout and p.stdout and not p.stdout.closed:\n            def _drain():\n                try:\n                    for _ in p.stdout:\n                        pass\n                except (OSError, ValueError):\n                    pass\n            drainer = threading.Thread(target=_drain, daemon=True)\n            drainer.start()\n        if p.poll() is None and p.stdin and not p.stdin.closed:\n            try:\n                p.stdin.write(\"QUIT\\n\")\n                p.stdin.flush()\n            except OSError:\n                pass\n        if p.poll() is None:\n            try:\n                p.wait(timeout=timeout)\n            except subprocess.TimeoutExpired:\n                p.terminate()\n                try:\n                    p.wait(timeout=10)\n                except subprocess.TimeoutExpired:\n                    p.kill()\n                    p.wait(timeout=5)\n    finally:\n        for stream in (p.stdin, p.stdout):\n            if stream and not stream.closed:\n                try:\n                    stream.close()\n                except OSError:\n                    pass\n        if drainer is not None:\n            drainer.join(timeout=2)\n    return p.returncode\n\n\nclass Engine:\n    \"\"\"Single-conversation unframed osmos-serve driver (supports `with Engine(...) as e:`).\"\"\"\n\n    def __init__(self, exe, args, env=None):\n        self.p = subprocess.Popen(\n            [exe, *args, \"--serve\"],\n            stdin=subprocess.PIPE,\n            stdout=subprocess.PIPE,\n            text=True,\n            bufsize=1,\n            env=env,\n        )\n        self.notes = []\n        self.fatal = None\n        self._closed = False\n        try:\n            for line in self.p.stdout:\n                s = line.strip()\n                if s.startswith(\"NOTE \"):\n                    self.notes.append(s)\n                elif s.startswith(\"FATAL \"):\n                    self.fatal = s\n                elif s.startswith(\"READY \"):\n                    return\n            rc = _stop_proc(self.p, timeout=5)\n            self._closed = True\n            detail = self.fatal or f\"exit {rc}\"\n            raise EngineStartError(f\"the engine did not start ({detail})\")\n        except BaseException:\n            self.close()\n            raise\n\n    def __enter__(self):\n        return self\n\n    def __exit__(self, exc_type, exc, tb):\n        self.close()\n        return False\n\n    def gen(self, ids, max_new, spec=0, extra=\"\"):\n        t0 = time.monotonic()\n        self.p.stdin.write(f\"GEN {max_new} spec={spec}{extra} {','.join(map(str, ids))}\\n\")\n        self.p.stdin.flush()\n        out = {\"tokens\": [], \"times\": [], \"pp\": [], \"first_s\": None}\n        for line in self.p.stdout:\n            s = line.strip()\n            f = s.split()\n            if not f:\n                continue\n            if f[0] == \"T\" and len(f) >= 2:\n                now = time.monotonic()\n                if out[\"first_s\"] is None:\n                    out[\"first_s\"] = now - t0\n                out[\"tokens\"].append(int(f[-1]))\n                out[\"times\"].append(now)\n            elif f[0] == \"PP\":\n                out[\"pp\"].append(s)\n            elif f[0] == \"DONE\":\n                out.update(_parse_done(f, framed=False), s=time.monotonic() - t0)\n                return out\n            elif f[0] == \"ERR\":\n                out.update(err=s, s=time.monotonic() - t0)\n                return out\n            elif f[0] == \"FATAL\":\n                self.fatal = s\n                out.update(err=s, fatal=s, s=time.monotonic() - t0)\n                return out\n            elif f[0] == \"NOTE\":\n                self.notes.append(s)\n        raise RuntimeError(f\"the engine ended unexpectedly ({self.fatal or f'rc={self.p.poll()}'})\")\n\n    def img(self, h, path):\n        self.p.stdin.write(f\"IMG {h} {path}\\n\")\n        self.p.stdin.flush()\n        for line in self.p.stdout:\n            s = line.strip()\n            if s.startswith(\"NOTE \"):\n                self.notes.append(s)\n                continue\n            return s\n        raise RuntimeError(\"the engine ended during IMG\")\n\n    def close(self):\n        if self._closed:\n            return self.p.returncode if self.p else 0\n        self._closed = True\n        return _stop_proc(self.p, timeout=600)\n\n    def quit(self):\n        return self.close()\n\n\nclass Multi:\n    \"\"\"Framed osmos-serve --parallel N driver (supports `with Multi(...) as m:`).\"\"\"\n\n    def __init__(self, exe, args, env=None):\n        self.p = subprocess.Popen(\n            [exe, *args, \"--serve\"],\n            stdin=subprocess.PIPE,\n            stdout=subprocess.PIPE,\n            text=True,\n            bufsize=1,\n            env=env,\n        )\n        self.notes = []\n        self.req = {}\n        self.imgs = {}\n        self.img_errs = {}\n        self.unframed_errs = []\n        self.cv = threading.Condition()\n        self._send_mu = threading.Lock()\n        self.log = []\n        self.closed = False\n        self.fatal = None\n        self.t = None\n        self._proc_closed = False\n        try:\n            for line in self.p.stdout:\n                s = line.strip()\n                if s.startswith(\"NOTE \"):\n                    self.notes.append(s)\n                elif s.startswith(\"FATAL \"):\n                    self.fatal = s\n                elif s.startswith(\"READY \"):\n                    break\n            else:\n                rc = _stop_proc(self.p, timeout=5)\n                self._proc_closed = True\n                raise EngineStartError(f\"the engine did not start ({self.fatal or f'exit {rc}'})\")\n            self.t = threading.Thread(target=self._read, daemon=True)\n            self.t.start()\n        except BaseException:\n            self.close()\n            raise\n\n    def __enter__(self):\n        return self\n\n    def __exit__(self, exc_type, exc, tb):\n        self.close()\n        return False\n\n    def _read(self):\n        try:\n            for line in self.p.stdout:\n                s = line.strip()\n                if not s:\n                    continue\n                if s.startswith(\"NOTE \"):\n                    with self.cv:\n                        self.notes.append(s)\n                        self.cv.notify_all()\n                    continue\n                if s.startswith(\"FATAL \"):\n                    with self.cv:\n                        self.fatal = s\n                        self.cv.notify_all()\n                    continue\n                f = s.split()\n                kind = f[0]\n                if kind not in (\"T\", \"PP\", \"DONE\", \"ERR\", \"IMG\"):\n                    continue\n                now = time.monotonic()\n                rid = _parse_int(f[1]) if len(f) >= 2 else None\n                with self.cv:\n                    self.log.append((now, kind, rid if rid is not None else -1))\n                    if kind == \"IMG\":\n                        if rid is not None and len(f) >= 6:\n                            self.imgs[(rid, f[2])] = (int(f[3]), int(f[4]), int(f[5]))\n                        self.cv.notify_all()\n                        continue\n                    if kind == \"ERR\" and rid is None:\n                        self.unframed_errs.append(s)\n                        self.cv.notify_all()\n                        continue\n                    r = self.req.get(rid) if rid is not None else None\n                    if r is None:\n                        if kind == \"ERR\":\n                            if rid is not None:\n                                self.img_errs[rid] = s\n                            self.unframed_errs.append(s)\n                        self.cv.notify_all()\n                        continue\n                    if kind == \"T\" and len(f) >= 3:\n                        r[\"tokens\"].append(int(f[2]))\n                        r[\"times\"].append(now)\n                    elif kind == \"PP\":\n                        r[\"pp\"].append(f)\n                    elif kind == \"DONE\":\n                        r.update(_parse_done(f, framed=True), s=now - r[\"t0\"])\n                    elif kind == \"ERR\":\n                        r.update(err=s, s=now - r[\"t0\"])\n                    self.cv.notify_all()\n        except Exception as e:  # noqa: BLE001\n            with self.cv:\n                self.fatal = self.fatal or f\"reader error: {e}\"\n        finally:\n            with self.cv:\n                self.closed = True\n                self.cv.notify_all()\n\n    def send(self, rid, ids, max_new, spec=0, extra=\"\"):\n        line = f\"GEN {max_new} rid={rid} spec={spec}{extra} {','.join(map(str, ids))}\\n\"\n        with self._send_mu:\n            now = time.monotonic()\n            with self.cv:\n                self.req[rid] = {\"tokens\": [], \"times\": [], \"pp\": [], \"t0\": now}\n            self.p.stdin.write(line)\n            self.p.stdin.flush()\n            return now\n\n    def send_many(self, items):\n        \"\"\"Atomically write multiple GEN lines in deterministic order before flushing.\"\"\"\n        lines = []\n        with self._send_mu:\n            now = time.monotonic()\n            with self.cv:\n                for it in items:\n                    if len(it) == 4:\n                        rid, ids, max_new, spec = it\n                        extra = \"\"\n                    else:\n                        rid, ids, max_new, spec, extra = it\n                    self.req[rid] = {\"tokens\": [], \"times\": [], \"pp\": [], \"t0\": now}\n                    lines.append(f\"GEN {max_new} rid={rid} spec={spec}{extra} {','.join(map(str, ids))}\\n\")\n            self.p.stdin.write(\"\".join(lines))\n            self.p.stdin.flush()\n            return now\n\n    def send_img(self, rid, h, path):\n        line = f\"IMG {'' if rid is None else f'rid={rid} '}{h} {path}\\n\"\n        with self._send_mu:\n            if rid is not None:\n                with self.cv:\n                    self.img_errs.pop(rid, None)\n            self.p.stdin.write(line)\n            self.p.stdin.flush()\n\n    def wait_img(self, rid, h, timeout=600):\n        with self.cv:\n            if not self.cv.wait_for(\n                lambda: (rid, h) in self.imgs or rid in self.img_errs or self.closed or self.fatal is not None,\n                timeout,\n            ):\n                raise RuntimeError(f\"IMG rid={rid} {h}: timed out after {timeout} s\")\n            if (rid, h) in self.imgs:\n                return self.imgs[(rid, h)]\n            if rid in self.img_errs:\n                raise RuntimeError(f\"IMG rid={rid} {h}: {self.img_errs[rid]}\")\n            raise RuntimeError(f\"IMG rid={rid} {h}: engine closed ({self.fatal})\")\n\n    def wait_unframed_err(self, count=1, timeout=60):\n        with self.cv:\n            if not self.cv.wait_for(lambda: len(self.unframed_errs) >= count or self.closed, timeout):\n                raise RuntimeError(f\"expected {count} unframed ERR(s), timed out\")\n            return list(self.unframed_errs)\n\n    def stop(self, rid):\n        with self._send_mu:\n            self.p.stdin.write(f\"STOP {rid}\\n\")\n            self.p.stdin.flush()\n\n    def wait(self, rid, until=lambda r: \"done\" in r or \"err\" in r, timeout=3600):\n        with self.cv:\n            ok = self.cv.wait_for(lambda: until(self.req[rid]) or self.closed or self.fatal is not None, timeout)\n            if not ok:\n                raise RuntimeError(f\"request {rid}: no answer in {timeout} s\")\n            r = self.req[rid]\n            if not until(r):\n                raise RuntimeError(f\"request {rid}: engine ended early ({self.fatal or f'rc={self.p.poll()}'})\")\n            return r\n\n    def close(self):\n        if self._proc_closed:\n            return self.p.returncode if self.p else 0\n        self._proc_closed = True\n        rc = _stop_proc(self.p, timeout=600, drain_stdout=self.t is None)\n        if self.t is not None:\n            self.t.join(timeout=10)\n        return rc\n\n    def quit(self):\n        return self.close()\n\n\nif __name__ == \"__main__\":\n    install_signal_cleanup()\n    ap = argparse.ArgumentParser(description=\"Drive osmos-serve's single-conversation stdin/stdout protocol.\")\n    ap.add_argument(\"--exe\", default=\"bin/osmos-serve\")\n    ap.add_argument(\"args\", nargs=argparse.REMAINDER)\n    a = ap.parse_args()\n    args = a.args[1:] if a.args[:1] == [\"--\"] else a.args\n    with Engine(a.exe, args) as e:\n        for req in sys.stdin:\n            if not req.strip():\n                continue\n            max_new, spec, path = req.split()\n            r = e.gen(read_ids(path), int(max_new), int(spec))\n            if \"err\" in r:\n                print(r[\"err\"], flush=True)\n                continue\n            first_s = f\"{r['first_s']:.2f} s\" if r[\"first_s\"] is not None else \"n/a\"\n            dr_s = f\", drafted {r['drafted']}, accepted {r['accepted']}\" if r.get(\"drafted\") else \"\"\n            print(f\"{path}: {len(r['tokens'])} tokens, hash {hash_tokens(r['tokens']):016x}, reused {r['reused']}, \"\n                  f\"finish {r['finish']}, first token {first_s}, all {r['s']:.1f} s{dr_s}\", flush=True)\n"
+  },
+  {
+   "role": "assistant",
+   "content": "Beside `resolve_config_path`: both turn a user's path into the one to use, and neither starts a process."
+  },
+  {
+   "role": "user",
+   "content": "Add it, and raise a clear error when neither place has the binary."
+  },
+  {
+   "role": "assistant",
+   "content": "I'll add it after `resolve_config_path`.",
+   "tool_calls": [
+    {
+     "id": "call_12",
+     "type": "function",
+     "function": {
+      "name": "edit_file",
+      "arguments": "{\"path\": \"tools/serve/drive.py\", \"old\": \"def _abs_from(base, val):\", \"new\": \"def resolve_exe(serve_exe, name=\\\"osmos-api\\\"):\\n    beside = os.path.join(os.path.dirname(serve_exe), name)\\n    for p in (beside, os.path.join(\\\"bin\\\", name)):\\n        if os.access(p, os.X_OK):\\n            return p\\n    raise FileNotFoundError(f\\\"no {name} beside {serve_exe} or in bin/: run make api\\\")\\n\\n\\ndef _abs_from(base, val):\"}"
+     }
+    }
+   ]
+  },
+  {
+   "role": "tool",
+   "tool_call_id": "call_12",
+   "content": "edited tools/serve/drive.py"
+  },
+  {
+   "role": "assistant",
+   "content": "",
+   "tool_calls": [
+    {
+     "id": "call_14",
+     "type": "function",
+     "function": {
+      "name": "run",
+      "arguments": "{\"command\": \"python3 tools/serve/test_drive.py\"}"
+     }
+    }
+   ]
+  },
+  {
+   "role": "tool",
+   "tool_call_id": "call_14",
+   "content": "........\n----------------------------------------------------------------------\nRan 8 tests in 0.412s\n\nOK"
+  },
+  {
+   "role": "assistant",
+   "content": "Added, and the existing tests pass."
+  },
+  {
+   "role": "user",
+   "content": "Write unit tests for resolve_exe: beside the server, the fallback, and the error. Use temporary directories."
+  }
+ ],
+ "steps": [
+  2,
+  4,
+  6,
+  8,
+  10,
+  12,
+  14,
+  16,
+  18
+ ]
+}

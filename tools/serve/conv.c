@@ -28,22 +28,27 @@ bool conv_restart(Conv *c, const Server *sv)
   return oseq_reset(c->s, c->err);
 }
 
+static bool point_room(Point *pt, uint64_t bytes)
+{
+  if (bytes <= pt->cap)
+    return true;
+  void *q = realloc(pt->buf, bytes);
+  if (!q)
+    return false;
+  pt->buf = q, pt->cap = bytes;
+  return true;
+}
+
 void conv_take_point_back(Conv *c, Point *pt, uint32_t back, const char *what)
 {
   pt->n = 0;
   if (back && back >= c->held.n)
     return;
   const uint64_t bytes = back ? oseq_mark_bytes_back(c->s, back) : oseq_mark_bytes(c->s);
-  if (bytes > pt->cap)
+  if (!point_room(pt, bytes))
   {
-    void *q = realloc(pt->buf, bytes);
-    if (!q)
-    {
-      out("NOTE a conversation's %s point (%.2f GiB) not kept: no memory for it\n", what,
-          (double)bytes / SERVE_GIB);
-      return;
-    }
-    pt->buf = q, pt->cap = bytes;
+    out("NOTE a conversation's %s point (%.2f GiB) not kept: no memory for it\n", what, (double)bytes / SERVE_GIB);
+    return;
   }
   char err[OSMOS_ERR] = "";
   const bool ok = back ? oseq_mark_save_back(c->s, back, pt->buf, bytes, err)
@@ -117,16 +122,54 @@ bool conv_failed(Conv *c, const Server *sv, char fatal_why[OSMOS_ERR])
   return false;
 }
 
+/* a conversation kept with its prompt's point: this, its whole state, the point's */
+typedef struct KeptHead
+{
+  uint64_t state, point;
+} KeptHead;
+
+typedef struct KeptLoad
+{
+  Conv *c;
+  uint32_t back; /* the point's tokens (0: the state alone) */
+} KeptLoad;
+
+/* a reply held on past its prompt's point is kept with it (two maths went back to theirs first: none held) */
+static uint32_t kept_back(const Conv *c)
+{
+  return c->held.n > c->prompt_len && c->prompt.n < c->held.n ? c->prompt.n : 0;
+}
+
 static bool conv_save(void *ctx, StateSink sink, void *sink_ctx)
 {
   Conv *c = ctx;
   return oseq_save_to(c->s, sink, sink_ctx, c->err);
 }
 
-static bool conv_load(void *ctx, uint64_t bytes, StateSource src, void *src_ctx)
+static bool conv_save_back(void *ctx, StateSink sink, void *sink_ctx)
 {
   Conv *c = ctx;
-  return oseq_load_from(c->s, bytes, src, src_ctx, c->err);
+  const KeptHead h = {oseq_state_bytes(c->s), c->prompt.bytes};
+  return sink(sink_ctx, &h, sizeof h) && oseq_save_to(c->s, sink, sink_ctx, c->err) &&
+         sink(sink_ctx, c->prompt.buf, c->prompt.bytes);
+}
+
+static bool conv_load(void *ctx, uint64_t bytes, StateSource src, void *src_ctx)
+{
+  const KeptLoad *k = ctx;
+  Conv *c = k->c;
+  if (!k->back)
+    return oseq_load_from(c->s, bytes, src, src_ctx, c->err);
+  KeptHead h;
+  if (bytes < sizeof h || !src(src_ctx, &h, sizeof h) || h.state > bytes - sizeof h ||
+      h.point != bytes - sizeof h - h.state || !h.point)
+    return osmos_fail(c->err, "a kept conversation's parts not its size"), false;
+  if (!point_room(&c->prompt, h.point))
+    return osmos_fail(c->err, "out of memory (a kept conversation's point)"), false;
+  if (!oseq_load_from(c->s, h.state, src, src_ctx, c->err) || !src(src_ctx, c->prompt.buf, h.point))
+    return false;
+  c->prompt.bytes = h.point, c->prompt.n = k->back;
+  return true;
 }
 
 /* the sequence as it stands, its held tokens all of prompt math, to the store: whether it is kept there */
@@ -134,22 +177,30 @@ static bool put_aside(Conv *c, const Server *sv)
 {
   if (!c->held.n || !slots_keeps(sv->slots, c->held.n) || slots_touch(sv->slots, c->held.v, c->held.n))
     return false;
-  const uint64_t ev0 = slots_evictions(sv->slots), bytes = oseq_state_bytes(c->s);
+  const uint32_t back = kept_back(c);
+  const uint64_t ev0 = slots_evictions(sv->slots), state = oseq_state_bytes(c->s);
+  const uint64_t head = back ? sizeof(KeptHead) : 0, bytes = head + state + (back ? c->prompt.bytes : 0);
   char serr[OSMOS_ERR] = "";
   bool kept = false, ok;
-  void *st = slots_room(sv->slots, bytes, serr) ? malloc(bytes) : NULL;
+  uint8_t *st = slots_room(sv->slots, bytes, serr) ? malloc(bytes) : NULL;
   c->err[0] = '\0';
   if (st)
   {
-    if (oseq_save(c->s, st, bytes, c->err))
-      ok = slots_put(sv->slots, c->held.v, c->held.n, st, bytes, &kept, serr);
+    if (back)
+    {
+      memcpy(st, &(KeptHead){state, c->prompt.bytes}, head);
+      memcpy(st + head + state, c->prompt.buf, c->prompt.bytes);
+    }
+    if (oseq_save(c->s, st + head, state, c->err))
+      ok = slots_put(sv->slots, c->held.v, c->held.n, st, bytes, back, &kept, serr);
     else
       free(st), ok = false;
   }
   else
   {
     serr[0] = '\0';
-    ok = slots_put_stream(sv->slots, c->held.v, c->held.n, bytes, conv_save, c, &kept, serr);
+    ok = slots_put_stream(sv->slots, c->held.v, c->held.n, bytes, back ? conv_save_back : conv_save, c, back, &kept,
+                          serr);
   }
   if (!ok)
     out("NOTE slots: a conversation of %u tokens not set aside (%s%s)\n", c->held.n, c->err, serr);
@@ -369,7 +420,8 @@ bool conv_continue_match(Conv *c, const Server *sv, const int32_t *p, uint32_t n
   c->via = "slot";
   char serr[OSMOS_ERR] = "";
   c->err[0] = '\0';
-  if (!slots_read_stream(sv->slots, id, conv_load, c, serr))
+  KeptLoad load = {c, slots_back(sv->slots, id)};
+  if (!slots_read_stream(sv->slots, id, conv_load, &load, serr))
   {
     out("NOTE slots: a kept conversation of %u tokens not taken back (%s%s)\n", len, serr, c->err);
     if (!conv_restart(c, sv))
@@ -379,6 +431,14 @@ bool conv_continue_match(Conv *c, const Server *sv, const int32_t *p, uint32_t n
   if (!ids_push_n(&c->held, p, len))
     return osmos_fail(c->err, "out of memory (a kept conversation's tokens)"), false;
   c->prompt_len = len;
+  if (load.back == len) /* matched up to its point alone: back to it, the reply past it another */
+  {
+    bool loaded = false;
+    if (!go_back(c, sv, &c->prompt, &loaded))
+      return false;
+    if (!loaded)
+      return c->via = "none", share_from(c, sv, p, n, k_share), true;
+  }
   if (apart)
     conv_take_point(c, &c->prompt, "prompt's");
   share_from(c, sv, p, n, k_share);

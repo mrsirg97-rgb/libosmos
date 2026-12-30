@@ -166,12 +166,12 @@ bool slots_write_bin(Slots *s, const char *name, const void *buf, uint64_t bytes
 
 /* zero-copy streaming .meta write: incremental FNV over Meta + tokens, written directly without temp buffer */
 bool slots_write_meta_fd(int dirfd, uint64_t identity, const char *name, uint64_t seq, const int32_t *tokens,
-                         uint32_t n, uint64_t bytes, uint64_t used)
+                         uint32_t n, uint64_t bytes, uint64_t used, uint32_t back)
 {
   char target[SLOTS_NAME_CAP + 16], tmp[SLOTS_NAME_CAP + 64];
   if (!join_name(name, ".meta", target, sizeof target))
     return false;
-  const Meta m = {SLOTS_META_MAGIC, identity, bytes, used, n, 0};
+  const Meta m = {SLOTS_META_MAGIC, identity, bytes, used, n, back};
   const uint64_t tb = (uint64_t)n * sizeof *tokens;
   uint64_t sum = fnv(&m, sizeof m, FNV_SEED);
   sum = fnv(tokens, tb, sum);
@@ -185,7 +185,8 @@ bool slots_write_meta_fd(int dirfd, uint64_t identity, const char *name, uint64_
 
 bool slots_write_meta(Slots *s, const Entry *e)
 {
-  return slots_write_meta_fd(s->dirfd, s->o.identity, e->name, ++s->tmp_seq, e->tokens, e->n, e->bytes, e->used);
+  return slots_write_meta_fd(s->dirfd, s->o.identity, e->name, ++s->tmp_seq, e->tokens, e->n, e->bytes, e->used,
+                             e->back);
 }
 
 FILE *slots_open_bin_read(const Slots *s, const char *name)
@@ -219,8 +220,8 @@ static bool read_meta(const Slots *s, const char *fn, Meta *m, int32_t **tokens,
   FILE *f = fdopen(fd, "rb");
   if (!f)
     return close(fd), false;
-  bool ok = fread(m, sizeof *m, 1, f) == 1 && m->magic == SLOTS_META_MAGIC && m->pad == 0 && m->bytes > 0 &&
-            m->n > 0 && m->n <= SLOTS_META_MAX_TOKENS;
+  bool ok = fread(m, sizeof *m, 1, f) == 1 && m->magic == SLOTS_META_MAGIC && m->bytes > 0 &&
+            m->n > 0 && m->back < m->n && m->n <= SLOTS_META_MAX_TOKENS;
   const uint64_t tb = ok ? (uint64_t)m->n * sizeof **tokens : 0;
   ok = ok && (uint64_t)st.st_size == sizeof *m + tb + sizeof(uint64_t);
   *tokens = ok ? malloc(tb) : NULL;
@@ -328,7 +329,7 @@ bool slots_index_dir(Slots *s, char *err)
     if (clamped_used > s->last_stamp)
       s->last_stamp = clamped_used;
     Entry *e = &s->e[s->n++];
-    *e = (Entry){t, m.n, NULL, NULL, m.bytes, clamped_used, {0}};
+    *e = (Entry){t, m.n, NULL, NULL, m.bytes, clamped_used, m.back, {0}};
     memcpy(e->name, stem, ls + 1);
     s->dir_bytes += m.bytes;
   }

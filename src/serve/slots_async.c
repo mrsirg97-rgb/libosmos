@@ -64,7 +64,8 @@ static void *writer_main(void *arg)
     if (!cancelled)
     {
       ok = slots_write_bin_fd(w->dirfd, j->name, j->seq_bin, j->state, j->bytes) &&
-           slots_write_meta_fd(w->dirfd, w->identity, j->name, j->seq_meta, j->tokens, j->n, j->bytes, j->used);
+           slots_write_meta_fd(w->dirfd, w->identity, j->name, j->seq_meta, j->tokens, j->n, j->bytes, j->used,
+                               j->back);
       if (!ok)
         slots_unlink_entry_fd(w->dirfd, j->name);
     }
@@ -300,6 +301,7 @@ bool slots_async_enqueue(Slots *s, uint32_t *idx)
   j->state = e->state;
   j->bytes = e->bytes;
   j->used = e->used;
+  j->back = e->back;
   j->seq_bin = ++s->tmp_seq;
   j->seq_meta = ++s->tmp_seq;
 

@@ -574,12 +574,11 @@ void api_anthropic_messages(Api *a, Http *h)
     char perr[OSMOS_ERR] = "";
     bool parsed;
     Json *m = reply_message(&s, &rq, a->boot_tag, r->rid, &parsed, perr);
-    if (m && !parsed && !strcmp(r->finish, "stop"))
+    if (m && !parsed && !strcmp(r->finish, "stop") && !reply_unasked_call(&s, &rq, m))
     {
       engine_mark_error(&a->engine, r);
-      const char *shp = answer_shape_ptr(&s);
-      const bool called = s.text.n && memmem(shp, s.text.n, a->d->calls_open, strlen(a->d->calls_open)) != NULL;
-      snprintf(err, sizeof err, "the model's %s did not parse (%.200s)", called ? "tool call" : "answer", perr);
+      snprintf(err, sizeof err, "the model's %s did not parse (%.200s)",
+               reply_called(&s) ? "tool call" : "answer", perr);
       if (rq.stream && s.opened)
         anth_send_sse_error(h, 500, err);
       else

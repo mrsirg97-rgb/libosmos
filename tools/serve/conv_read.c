@@ -132,19 +132,27 @@ static void conv_read_point(Conv *c, uint32_t n)
     conv_take_point(c, &c->read, "read's");
 }
 
+/* one math, no mark a token back: the prompt's point at its very end, as no read is split for it (the same prompt asked
+   again is not served by it) */
+static void conv_end_point(Conv *c, const Server *sv, uint32_t n)
+{
+  if (n > 1 && c->prompt.n != n - 1 && !osmos_reads_apart(sv->e) && !osmos_can_mark_back(sv->e))
+    conv_take_point(c, &c->prompt, "prompt's");
+}
+
 bool conv_read(Conv *c, const Server *sv, const Gen *g, uint32_t k, uint32_t n, uint32_t mark, bool seed,
                uint32_t *row)
 {
   if (!k)
     return osmos_fail(c->err, "empty prompt read"), false;
   const bool apart = osmos_reads_apart(sv->e);
-  const bool cache = !(c->no_cache || sv->no_cache_prompt);
+  const bool cache = !(c->no_cache || sv->no_cache_prompt), back1 = osmos_can_mark_back(sv->e);
   if (mark && mark < n - 1 && mark == c->prompt.n && mark != c->user.n)
   {
     const Point t = c->user;
     c->user = c->prompt, c->prompt = t, c->prompt.n = 0;
   }
-  if (apart && cache && n > 1 && c->held.n == n - 1 && c->prompt.n != n - 1)
+  if (cache && n > 1 && c->held.n == n - 1 && c->prompt.n != n - 1)
     conv_take_point(c, &c->prompt, "prompt's");
   const uint32_t end = c->held.n + k;
   uint32_t len = 0, at_end;
@@ -162,8 +170,8 @@ bool conv_read(Conv *c, const Server *sv, const Gen *g, uint32_t k, uint32_t n, 
     if (!oseq_prompt(c->s, conv_prompt_end(c, n, mark)))
       return osmos_fail(c->err, "the prompt's end not past its mark"), false;
   }
-  const bool need_prompt = apart && cache && n > 1 && n - 1 > c->held.n && n - 1 <= end;
-  if (need_prompt && end == n && osmos_can_mark_back(sv->e))
+  const bool need_prompt = (apart || back1) && cache && n > 1 && n - 1 > c->held.n && n - 1 <= end;
+  if (need_prompt && end == n && back1)
   {
     const uint32_t at0 = c->held.n;
     len = end - at0;
@@ -194,6 +202,8 @@ bool conv_read(Conv *c, const Server *sv, const Gen *g, uint32_t k, uint32_t n, 
     }
   }
   *row = len - 1;
+  if (cache && end == n)
+    conv_end_point(c, sv, n);
   if (cache)
     conv_read_point(c, n);
   return true;
@@ -285,9 +295,8 @@ bool conv_read_batch(Conv **cs, const Gen *const *gs, const uint32_t *ks, uint32
     return osmos_fail(err, "invalid batch prefill lane count"), false;
   for (uint32_t i = 0; i < nb; i++)
     row_out[i] = UINT32_MAX;
-  if (!osmos_reads_apart(sv->e))
-    return batch_phase(cs, gs, ks, nb, sv, true, NULL, row_out, err);
   bool cache[OSMOS_MAX_RUNS] = {false}, mark_back[OSMOS_MAX_RUNS] = {false};
+  const bool apart = osmos_reads_apart(sv->e), back1 = osmos_can_mark_back(sv->e);
   bool any_mark_split = false;
   for (uint32_t i = 0; i < nb; i++)
   {
@@ -295,16 +304,20 @@ bool conv_read_batch(Conv **cs, const Gen *const *gs, const uint32_t *ks, uint32
     cache[i] = !(cs[i]->no_cache || sv->no_cache_prompt);
     if (cache[i] && n > 1 && held == n - 1 && cs[i]->prompt.n != n - 1)
       conv_take_point(cs[i], &cs[i]->prompt, "prompt's");
-    if (cache[i] && end == n && n > 1 && held < n - 1)
+    if ((apart || back1) && cache[i] && end == n && n > 1 && held < n - 1)
       mark_back[i] = true, any_mark_split = true;
   }
-  if (!any_mark_split || osmos_can_mark_back(sv->e))
+  if (!any_mark_split || back1)
   {
     if (!batch_phase(cs, gs, ks, nb, sv, true, any_mark_split ? mark_back : NULL, row_out, err))
       return false;
     for (uint32_t i = 0; i < nb; i++)
+    {
+      if (cache[i] && cs[i]->held.n == gs[i]->n)
+        conv_end_point(cs[i], sv, gs[i]->n);
       if (cache[i])
         conv_read_point(cs[i], gs[i]->n);
+    }
     return true;
   }
   uint32_t k1[OSMOS_MAX_RUNS] = {0}, k2[OSMOS_MAX_RUNS] = {0};

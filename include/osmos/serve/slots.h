@@ -34,7 +34,7 @@ bool slots_room(Slots *s, uint64_t bytes, char err[OSMOS_ERR]);
 /* whether a conversation of n tokens would be kept (min_tokens): asked before slots_room, which moves others for it */
 bool slots_keeps(const Slots *s, uint32_t n);
 /* tokens copied; state malloc'd and the store's from the call (kept, or freed: not kept or a failure) */
-bool slots_put(Slots *s, const int32_t *tokens, uint32_t n, void *state, uint64_t bytes, bool *kept,
+bool slots_put(Slots *s, const int32_t *tokens, uint32_t n, void *state, uint64_t bytes, uint32_t back, bool *kept,
                char err[OSMOS_ERR]);
 /* a state given in pieces to a sink (a sequence's save: oseq_save_to), or taken from a source (its load) */
 typedef bool (*SlotsSave)(void *ctx, StateSink sink, void *sink_ctx);
@@ -43,8 +43,12 @@ typedef bool (*SlotsLoad)(void *ctx, uint64_t bytes, StateSource src, void *src_
    `bytes`, written under a temporary name then renamed, its .meta after. not kept (true, *kept false) with no folder
    or under min_tokens; false for a save or a write that failed (nothing left of it) */
 bool slots_put_stream(Slots *s, const int32_t *tokens, uint32_t n, uint64_t bytes, SlotsSave save, void *ctx,
-                      bool *kept, char err[OSMOS_ERR]);
+                      uint32_t back, bool *kept, char err[OSMOS_ERR]);
 int64_t slots_find(const Slots *s, const int32_t *prompt, uint32_t n, uint32_t beyond, uint32_t *len);
+/* conversation id's point (slots_put's back; 0: none), and all the tokens its state holds: what a load of it takes,
+   though slots_find matched its point alone. 0 for no such id */
+uint32_t slots_back(const Slots *s, int64_t id);
+uint32_t slots_tokens(const Slots *s, int64_t id);
 /* if exact (tokens, n) is already kept (RAM, spilling, or folder), bump its LRU recency and return true */
 bool slots_touch(Slots *s, const int32_t *tokens, uint32_t n);
 /* reap any completed background spills so finished spill buffers are freed promptly during read/idle periods */
@@ -90,13 +94,15 @@ slots_destroy
 
 slots_put
   a conversation set aside: its n tokens (copied) and its state (taken). n under min_tokens: not kept (*kept false,
-  true returned). a kept conversation with the same tokens is replaced. then RAM past cap: the least recently used
+  true returned). back: the tokens before a point its state can go back to once loaded (0: none; under n).
+  a kept conversation with the same tokens is replaced. then RAM past cap: the least recently used
   to the folder (without a folder, dropped); the folder past gb: its least recently used removed, not the one just
   written. false for a write that failed (the conversation then not kept).
 
 slots_find
-  the kept conversation (RAM or folder) whose tokens are a prefix of prompt[0 .. n) and longer than `beyond` (what
-  the caller holds already), the longest; its id and its length in *len. -1 when none.
+  the kept conversation (RAM or folder) whose tokens - all of them, or those before its point - are a prefix of
+  prompt[0 .. n) and longer than `beyond` (what the caller holds already), the longest; its id and the length matched
+  in *len. -1 when none.
 
 slots_shared
   how many of prompt[0 .. n)'s first tokens some kept conversation (RAM or folder) starts with too, the most over all

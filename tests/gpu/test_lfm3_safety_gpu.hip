@@ -90,15 +90,25 @@ static void test_lfm3_draft_widths() {
   fake.ledger = disc;
   CHECK(lfm3_draft_widths(&fake).n == 0u && lfm3_draft_max_lanes(&fake) == 0u);
   ledger_destroy(disc);
-  // Unified HIP with DFlash2 (non-int4) returns valid strictly ascending verify staircase and max_lanes == 2
+  // Unified HIP with DFlash2 (non-int4) returns valid strictly ascending verify staircase; max_lanes by the feed-forward's
+  // type: 4 on Q8_0, 2 on Q4_0 and on what was not measured, whatever the head (both packs' is Q8_0)
   OsmosLedger* uni = ledger_create_room(1ull << 30, 0);
   CHECK(uni);
   fake.ledger = uni;
   const DraftWidths dw = lfm3_draft_widths(&fake);
   const uint32_t ml = lfm3_draft_max_lanes(&fake);
+  static Lfm3Weights w = {};
+  GgufTensor gate = {};
+  w.layer[0].ffn_gate = &gate;
+  fake.w = &w, fake.head_type = QTYPE_Q8_0;
+  const uint32_t types[3] = {QTYPE_Q8_0, QTYPE_Q4_0, QTYPE_BF16};
+  uint32_t by_type[3];
+  for (int i = 0; i < 3; i++)
+    gate.type = types[i], by_type[i] = lfm3_draft_max_lanes(&fake);
+  fake.w = nullptr;
   ledger_destroy(uni);
 #ifdef __HIP_PLATFORM_AMD__
-  CHECK(ml == 2u);
+  CHECK(ml == 2u && by_type[0] == 4u && by_type[1] == 2u && by_type[2] == 2u);
   CHECK(dw.n >= 2u && dw.n <= DRAFT_WIDTHS_MAX && dw.step > 0u && dw.step_us > 0u && dw.base_us > 0u);
   for (uint32_t i = 0; i < dw.n; i++) {
     CHECK(dw.w[i].rows > 0u && dw.w[i].us > 0u);
@@ -112,7 +122,7 @@ static void test_lfm3_draft_widths() {
   const uint32_t pick = draft_width_budget(&dw, 8, 8, avail, cap, conf, 8, 64);
   CHECK(pick == 8u);  // 8 base rows + 8 drafts = 16 rows (exact wide_kernel tile sweet spot)
 #else
-  CHECK(ml == 0u && dw.n == 0u);
+  CHECK(ml == 0u && dw.n == 0u && !by_type[0] && !by_type[1] && !by_type[2]);
 #endif
   printf("  lfm3_draft_widths & lfm3_draft_max_lanes guards & staircase budget ok\n");
 }
