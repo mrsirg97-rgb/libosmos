@@ -1,5 +1,48 @@
 # Changelog
 
+## [0.39.2]: Strix Halo Low-Power & Multi-Stream Efficiency Pass Across All 8 Families — Zero-Spill HIP Kernels, Inkling-2-Mini `+25–33%`, LFM3 Drafted `+16–28%`, Scope-Owned `hy4` Overlap & Split `140W` / `70W` Benchmarks
+
+HIP (`gfx1151`) low-power and multi-stream efficiency release targeting kernel register spills, narrow-batch SwiGLU fusion, launch overhead, stream overlap, and multi-lane drafting efficiency across all 8 `libosmos` model families. All CUDA (`sm_120`) paths remain untouched and `#ifdef`-guarded, and **100% 0-ULP bit-exact parity** holds across stream counts (`S=1/2/4/8`), `plain == drafted`, `140W == 70W`, and `v0.39.1` reference hashes (`0` token diffs, `0` leaked GPU bytes).
+
+### Kernel & Per-Family Changes
+
+- **HIP `n <= 64` fused `tile_swiglu_kernel` & `<1,2,2,4>` `gemm_swiglu` (`kernels/{mm.h,mm.hip}`, `tests/gpu/test_mm_gpu.hip`):**
+  - Added HIP `n <= 64` `tile_swiglu_kernel` (including sequential 4-block `wg` then `wu` sweeps for `Q8_0`, `-18.3%` kernel time, `0` spills) and `Q8_0`/`Q4_0` `<1,2,2,4>` `gemm_swiglu` specializations, eliminating intermediate F32 gate/up round-trips on narrow batches.
+- **HIP `narrow_r1_kernel` & `q4x` shared SwiGLU fusion (`kernels/{mv.h,mv.hip}`, `src/q4x/hip_q4x_moe.c`, `tests/gpu/test_mv_gpu.hip`):**
+  - Added HIP `narrow_r1_kernel` for `rows <= 4` and fused `n <= 16` `q4x` shared-expert SwiGLU, lifting `qwen4-35b-a3b-fp8` by `+0.9–2.2%` (`140W`) and `+1.2–3.7%` (`70W`) while holding `98.2–99.7%` of `140W` speed at `46.1 W` (`0.29 J/tok` at `S=8`).
+- **Zero-spill HIP `fa_split_many`, `group_ct<1>` routing & `ink2` `n >= 1` fused SwiGLU (`kernels/{attn_core.hip,attn_core_kernel.h,mm.hip}`, `src/ink2/hip_ink2_moe.c`, `tests/gpu/{test_attn_core_gpu,test_ink2_safety_gpu}.hip`):**
+  - Eliminated 24/25 `fa_split_many_kernel` spills (`kQHalf = !kQLds`: `25/66` max `112 B` → `1/54` max `8 B`), enabled `group_ct<1>` routing, and extended `ink2` fused SwiGLU to `n >= 1`.
+  - Lifts `inkling-2-mini` multi-stream decode by **`+28.9%` to `+31.9%`** plain and **`+12.1%` to `+31.5%`** drafted at `140W` (`105.0 → 138.0 tok/s` at `S=8`), and **`+30.2%` to `+33.2%`** plain / **`+12.3%` to `+32.4%`** drafted at `70W` (`96.6 → 127.8 tok/s`, `0.44 J/tok`).
+- **`hy4` scope-owned `s2` shared-expert overlap & mid-step Engram SSD pacing (`src/hy4/{hy4_impl.h,hip_hy4_{engram,make,mat,mgpu,moe,resident,step}.c}`, `tests/gpu/test_hy4_safety_gpu.hip`):**
+  - Added scope-owned secondary stream (`s2`) overlapping the `hy4` shared expert with routed MoE work (`95.5%` overlap) and `n >= 8` mid-step Engram SSD pacing (`eg_pace_ev`) for smoother `S=4/8` multi-stream scaling (`+0.85–0.91%` at `S=4` drafted, `95–99%` speed retained at `48.8 W`).
+- **Zero-spill HIP `ds4` dot4/indexer, `fwd_mat_group` batching & error-path `s2` drain (`kernels/{attn_score_dot4.hip,attn_score.hip,attn_core_latent.h,mm.h}`, `src/ds4/{ds4_impl.h,hip_ds4_{attn,ffn,mat}.c}`, `tests/gpu/test_ds4_safety_gpu.hip`):**
+  - Marked `index_score_dot4_body`, HIP `dot4_fallback_row`, `index_score_body`, and `attn_ds4` body helpers `always_inline` on HIP (preserving CUDA `__noinline__`) to remove AMDGPU ABI callee-save stack frames: **`12/12` spilling `attn_score_dot4` kernels (up to `748 B`) → `0/12` (`0 B`)** (`-31%` on `index_score_dot4<1,1>`, VGPRs `256 → 176` on `<8,4>`) and **`3/5` spilling `attn_score` kernels (up to `96 B`) → `0/5` (`0 B`)**.
+  - Added `fwd_mat_group` in `hip_ds4_mat.c` merging `BF16` `comp_kv + comp_gate + ix_proj` via `mv_slabs` to cut launches/token, and drained `f->s2` on error paths.
+- **`lfm3` HIP `draft_max_lanes` + opt-in `draft_widths` & `m5` `Q8_0` screen cap (`include/osmos/lfm3/forward.h`, `src/lfm3/hip_lfm3_draft_make.c`, `src/run/hip_engine_lfm3.c`, `src/m5/hip_m5_head.c`, `tests/gpu/{test_lfm3_safety_gpu,test_m5_head_gpu}.hip`):**
+  - Added `lfm3_draft_max_lanes` (`2` on unified HIP non-int4 DFlash2, overridable via `--draft-max`/`--draft-cum`) and opt-in `lfm3_draft_widths` (stays opt-in via `--draft-widths` / `"draft_widths": true`), turning `osmos1.7b-q4` `S=4/8` drafted from a multi-stream drag into **`+15.5% / +15.9%` (`140W`, `758.5 tok/s`)** and **`+19.6% / +27.6%` (`70W`, `712.5 tok/s`, `0.08 J/tok`)** wins while keeping `S=1/2` DFlash2 gains intact.
+  - Raised `m5_head_defer` `Q4_0` screening cap for `Q8_0` heads from `12` to `16` rows (exact `wide_kernel` tile boundary), lifting `nemochonk-nano-q8` `S=4/8` drafted across both `140W` (`185.1 tok/s`) and `70W` (`165.3 tok/s` at `44.5 W`, `0.27 J/tok`).
+- **Docs & Charts (`README.md`, `tools/docs/make_charts.py`, `docs/charts/{low_power_70w,multi_stream_scaling}-{light,dark}.png`):**
+  - Split AMD Strix Halo benchmarks into **Performance (140W)** and **Low Power (70W)** sections with new 8-family `70W` scaling, speed-retention, and `J/tok` charts, and added a collapsible catalog of all 21 installable packs.
+
+### Verification (AMD Strix Halo `gfx1151`, `v0.39.1 → v0.39.2`)
+
+- **All 8 families (`decode_bench.py`, 2K prompt / 128 decode, `--against` `v0.39.1` `140W` hashes — `0` token diffs across all 64 `140W` and `70W` runs):**
+
+  | Pack (Family) | `140W` Drafted `1 / 4 / 8` (`Δ vs v0.39.1`) | `70W` Drafted `1 / 4 / 8` (`Δ vs v0.39.1`) | Retained (`S=1 / S=8`) | Avg W (`70W / 140W`) | `J/tok` @ `S=8` (`70W / 140W`) |
+  | --- | ---: | ---: | ---: | ---: | ---: |
+  | `osmos1.7b-q4` (`lfm3`) | 176.4 / 581.8 (`+15.5%`) / **758.5** (`+15.9%`) | 169.8 / 550.1 (`+19.6%`) / **712.5** (`+27.6%`) | 96.2% / 93.9% | `59.5 / 104.2 W` | **0.08** / 0.14 (`-39%`) |
+  | `minicpm5` (`mc5`) | 98.1 / 204.9 (`+0.7%`) / **277.8** (`+0.8%`) | 94.2 / 202.7 (`+0.9%`) / **272.8** (`+0.7%`) | 96.1% / 98.2% | `50.9 / 82.3 W` | **0.19** / 0.30 (`-37%`) |
+  | `nemochonk-nano --q8-dense` (`m5`) | 57.4 / 136.9 (`+0.5%`) / **185.1** (`+0.2%`) | 55.0 / 130.4 (`+0.6%`) / **165.3** (`+0.2%`) | 95.9% / 89.3% | `44.5 / 74.0 W` | **0.27** / 0.40 (`-33%`) |
+  | `qwen4-35b-a3b-fp8`\* (`q4x`) | 55.8 (`+2.2%`) / 105.9 / **161.4** (`+0.6%`) | 55.5 (`+1.8%`) / 105.9 / **158.4** (`+0.4%`) | 99.4% / 98.2% | `46.1 / 77.3 W` | **0.29** / 0.48 (`-39%`) |
+  | `inkling-2-mini` (`ink2`) | 35.9 (`+12.1%`) / 106.5 (`+30.2%`) / **138.0** (`+31.5%`) | 35.2 (`+12.3%`) / 101.5 (`+29.9%`) / **127.8** (`+32.4%`) | 98.1% / 92.6% | `56.0 / 95.4 W` | **0.44** / 0.69 (`-37%`) |
+  | `muse-glimmer-1.5` (`mg`) | 67.0 / 141.5 / **151.6** (`+0.5%`) | 63.9 / 119.1 / **115.9** | 95.4% / 76.5% | `54.9 / 113.3 W` | **0.47** / 0.75 (`-37%`) |
+  | `osmos-evo-1214-s --q5k-dense` (`ds4`) | 32.0 / 60.0 (`+0.6%`) / **78.8** (`+0.2%`) | 31.8 / 55.7 (`+0.6%`) / **71.3** (`+0.2%`) | 99.4% / 90.5% | `50.7 / 91.0 W` | **0.71** / 1.16 (`-38%`) |
+  | `hy4.1-flash` (`hy4`) | 24.9 (`+0.6%`) / 62.2 (`+0.9%`) / **62.3** (`+0.4%`) | 24.2 / 59.2 (`+0.9%`) / **57.5** (`59.7` clean) | 97.2% / 92.2% | `48.8 / 84.6 W` | **0.85** / 1.36 (`-37%`) |
+
+  *\*`qwen4-35b-a3b-fp8` `S=4/8` report clean post-prefill decode (`prompts150/qwen` early EOS).*
+
+- **Suites & sanitizers:** Clean `NPU=1` release build (`all`, `gpu-build`, `serve`, `api`), `make tests`, `make asan` (ASan + LSan + UBSan), `make tsan`, `tools/serve/test_drive.py`, `tools/install/test_install.py` (`123/123`), `make api-test` (`296/296`), and all 19 runnable GPU kernel, safety, draft, error, and ledger suites (`test_mm_gpu`, `test_mv_gpu`, `test_mv_f32_wide_gpu`, `test_attn_core_gpu` `189/189`, `test_attn_core_latent_gpu`, `test_attn_core_qwen_gpu`, `test_{ink2,hy4,ds4,lfm3,q4x,mg,mc5}_safety_gpu`, `test_ink2_batch_gpu`, `test_hy4_moe_gpu`, `test_m5_head_gpu`, `test_engine_{errors,draft_all,ledger}_gpu` — `0` leaked GPU bytes across all 8 families).
+
 ## [0.39.1]: NPU Linux 7.4 `amdxdna` `-EFAULT` Diagnostics & Imported DMA-BUF Pre-Faulting
 
 Addresses [#188](https://github.com/mrsirg97-rgb/libosmos/issues/188) (thanks to `@nackenlanger` for reporting the Linux 7.4 NPU `-EFAULT` failure and tracking down the upstream `amdxdna` commits `df4d5352063a`, `e32e83a6c5ec`, and `amd/xdna-driver#1915`):
