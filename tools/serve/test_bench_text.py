@@ -108,10 +108,48 @@ class BenchText(unittest.TestCase):
         with open(self.serve, "ab") as f:
             for v, h in ((b"24.0.0git", b"d6f6cb691863e925"), (b"23.0.0git", b"8f497e0992fb7513"), (b"24.0.0git", b"d6f6cb691863e925")):
                 f.write(b"\0clang version " + v + b" (https://github.com/ROCm/llvm-project.git " + h + b")\0")
-        self.assertEqual(bench_text.compilers(self.serve), ["clang 23.0.0git 8f497e09", "clang 24.0.0git d6f6cb69"])
+            f.write(b"\0Ubuntu clang version 20.1.2 (0ubuntu1)\0")
+        self.assertEqual(bench_text.compilers(self.serve),
+                         ["clang 20.1.2", "clang 23.0.0git 8f497e09", "clang 24.0.0git d6f6cb69"])
         got = bench_text.provenance({}, self.serve, [])
         self.assertEqual(got["compilers"], bench_text.compilers(self.serve))
         self.assertIsNone(got["hip_runtime"])
+
+    def test_prose_supports_4096_token_prompts_across_8_streams(self):
+        t = bench_text.load("prose", "/m.gguf", self.serve)
+        self.assertGreaterEqual(len(t.ids), 4096)
+        got = bench_text.slices(t.ids, 8, 4096, 2048)
+        self.assertEqual([len(p) for p in got], [4096] * 8)
+        self.assertEqual(len({tuple(p) for p in got}), 8)
+
+    def test_session_bench_plain_strips_draft_widths(self):
+        cfg_path = os.path.join(self.dir, "osmos.json")
+        with open(cfg_path, "w", encoding="utf-8") as f:
+            json.dump({"pack": "p", "model": "/m.gguf", "drafter": "/d.gguf", "draft_widths": True,
+                       "max_context": 4096}, f)
+        fake_api = os.path.join(self.dir, "check-api")
+        with open(fake_api, "w", encoding="utf-8") as f:
+            f.write("#!/usr/bin/env python3\nimport json, sys\ncfg = json.load(open(sys.argv[sys.argv.index('--config')+1]))\n"
+                    "assert 'drafter' not in cfg and 'draft_widths' not in cfg, cfg\n")
+        os.chmod(fake_api, 0o755)
+        with session_bench.Api(fake_api, cfg_path, 0, True, None, {}) as api:
+            self.assertEqual(api.p.wait(10), 0)
+
+    def test_decode_bench_fails_upfront_when_json_missing_api(self):
+        os.unlink(self.api)
+        with open(self.serve, "w", encoding="utf-8") as f:
+            f.write("#!/usr/bin/env python3\nimport sys\nsys.exit('SERVE_SHOULD_NOT_RUN')\n")
+        os.chmod(self.serve, 0o755)
+        with open(os.path.join(self.dir, "calib16k.txt"), "w", encoding="utf-8") as f:
+            f.write(",".join(str(i) for i in range(4000)))
+        out = os.path.join(self.dir, "out.json")
+        r = subprocess.run([sys.executable, BENCH, "--exe", self.serve, "--model", "/m.gguf", "--prompts", self.dir,
+                            "--streams", "1", "--decode", "4", "--json", out],
+                           cwd=self.dir, capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("osmos-api", r.stderr)
+        self.assertNotIn("SERVE_SHOULD_NOT_RUN", r.stdout + r.stderr)
+        self.assertFalse(os.path.exists(out))
 
     def test_session_steps_end_where_the_model_answers(self):
         fx = json.loads(bench_text.read("session-code.json"))

@@ -23,6 +23,7 @@ extern "C" {
 #include "osmos/err.h"
 #include "osmos/gpu/ops.h"
 #include "osmos/gpu/quant.h"
+#include "osmos/gpu/w4a4.h"
 #include "osmos/model/engram.h"
 #include "osmos/model/gguf.h"
 #include "osmos/model/qtype.h"
@@ -272,8 +273,70 @@ static void check_mat_group() {
   }
   int32_t over = -1;
   CHECK(hipMemcpy(&over, ovf, 4, hipMemcpyDeviceToHost) == hipSuccess && over == 0);
+
+  // W4A4 m = 5 (> W4A4_JOINT_MAX = 4): fwd_mat_group chunks into groups of 4 + 1, 0-ULP vs fwd_mat_ready
+  {
+    GgufTensor t[M] = {};
+    Gguf g = {};
+    g.tensors = t, g.n_tensors = M;
+    Weights w = {};
+    w.model = &g;
+    uint32_t types[M];
+    uint8_t* w4q = nullptr;
+    float* w4sx = nullptr;
+    CHECK(hipMalloc(&w4q, w4a4_act_q_bytes(N, D)) == hipSuccess);
+    CHECK(hipMalloc(&w4sx, w4a4_act_sx_bytes(N, D)) == hipSuccess);
+    Forward f = {};
+    f.w = &w, f.ttype = types, f.ovf_dev = ovf, f.max_tokens = N, f.w4_x_q = w4q, f.w4_x_sx = w4sx;
+    Ds4MatSpec specs[M];
+    float* ref[M];
+    void* wt[M];
+    for (uint32_t i = 0; i < M; i++) {
+      types[i] = DS4_TYPE_W4A4;
+      const std::vector<float> hw = random((size_t)rows[i] * D, 0.05f);
+      std::vector<uint16_t> hb(hw.size());
+      for (size_t j = 0; j < hw.size(); j++) hb[j] = (uint16_t)(fbits_u32(hw[j]) >> 16);
+      CHECK(hipMemcpy(wf, hb.data(), hb.size() * 2, hipMemcpyHostToDevice) == hipSuccess);
+      CHECK(hipMalloc(&wt[i], w4a4_mat_bytes(rows[i], D)) == hipSuccess);
+      CHECK(w4a4_repack(QTYPE_BF16, wf, rows[i], D, wt[i], nullptr));
+      CHECK(hipDeviceSynchronize() == hipSuccess);
+      float* y = nullptr;
+      CHECK(hipMalloc(&ref[i], (size_t)N * rows[i] * 4) == hipSuccess && hipMalloc(&y, (size_t)N * rows[i] * 4) == hipSuccess);
+      specs[i] = (Ds4MatSpec){&t[i], wt[i], rows[i], y, rows[i]};
+    }
+    for (uint32_t n : {1u, 8u, 33u}) {
+      for (uint32_t i = 0; i < M; i++) {
+        CHECK(fwd_mat_ready(&f, &t[i], wt[i], rows[i], D, x, D, n, ref[i], rows[i], false));
+        CHECK(hipMemset(specs[i].y, 0x5A, (size_t)n * rows[i] * 4) == hipSuccess);
+      }
+      CHECK(fwd_mat_group(&f, specs, M, D, x, D, n, false));
+      for (uint32_t i = 0; i < M; i++)
+        CHECK(down(ref[i], (size_t)n * rows[i]) == down(specs[i].y, (size_t)n * rows[i]));
+      cases++;
+    }
+    for (uint32_t i = 0; i < M; i++)
+      CHECK(hipFree(wt[i]) == hipSuccess && hipFree(ref[i]) == hipSuccess && hipFree(specs[i].y) == hipSuccess);
+    CHECK(hipFree(w4q) == hipSuccess && hipFree(w4sx) == hipSuccess);
+  }
+
+  // ds4_stage_seq_vram_bytes scales monotonically with layer count and drafter presence
+  {
+    Geometry geo = {};
+    geo.head_dim = 576, geo.window = 2048;
+    for (int l = 0; l < 40; l++) geo.kv_source[l] = (l % 2 == 0), geo.compress[l] = (l % 2 == 0) ? 4 : 0;
+    Forward st = {};
+    st.g = &geo, st.max_ctx = 32768, st.step = 1024, st.slots = 3072, st.n_layers = 40, st.n_rings = 40;
+    st.layer_lo = 0, st.layer_hi = 20, st.is_primary = true;
+    const uint64_t b20 = ds4_stage_seq_vram_bytes(&st);
+    st.layer_hi = 40;
+    const uint64_t b40 = ds4_stage_seq_vram_bytes(&st);
+    st.drafter = (Drafter*)1;
+    const uint64_t b40_d = ds4_stage_seq_vram_bytes(&st);
+    CHECK(b20 > 0 && b40 > b20 && b40_d > b40);
+  }
+
   CHECK(hipFree(x) == hipSuccess && hipFree(wf) == hipSuccess && hipFree(ovf) == hipSuccess && hipFree(x16) == hipSuccess);
-  std::printf("  fwd_mat_group == each projection alone, %u cases: 0-ULP\n", cases);
+  std::printf("  fwd_mat_group == each projection alone (+ W4A4 m=5 chunking & seq VRAM sizing), %u cases: 0-ULP\n", cases);
 }
 
 int main() {

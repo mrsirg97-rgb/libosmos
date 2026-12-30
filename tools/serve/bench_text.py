@@ -74,14 +74,18 @@ def _named(v):
 def compilers(exe):
     """Every device compiler in the engine: a partly rebuilt one holds more than one, and they differ in speed."""
     with open(exe, "rb") as f:
-        found = re.findall(rb"clang version ([0-9][^ \0]*) \([^ \0)]* ([0-9a-f]{8})", f.read())
-    return sorted({f"clang {v.decode()} {h.decode()}" for v, h in found})
+        data = f.read()
+    found = set()
+    for v, paren in re.findall(rb"clang version ([0-9][^ \0]*) \(([^)\0]*)\)", data):
+        m = re.search(rb"\b([0-9a-f]{8})[0-9a-f]*\b", paren)
+        found.add(f"clang {v.decode()} {m.group(1).decode()}" if m else f"clang {v.decode()}")
+    return sorted(found)
 
 
 def hip_runtime(exe):
     ldd = shutil.which("ldd")
     out = subprocess.run([ldd, exe], capture_output=True, text=True).stdout if ldd else ""
-    m = re.search(r"libamdhip64\S* => (\S+)", out)
+    m = re.search(r"(?:libamdhip64|libcudart)\S* => (\S+)", out)
     return os.path.basename(os.path.realpath(m.group(1))) if m else None
 
 

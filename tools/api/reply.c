@@ -284,13 +284,63 @@ static void usage(JsonBuf *b, const Run *r, size_t prompt_n, size_t reasoning_to
   json_puts(b, t);
 }
 
+static size_t reply_call_at(const Answer *s, const Request *rq)
+{
+  const char *shp = answer_shape_ptr(s);
+  const size_t n = api_strip_eos2(shp, s->text.n, s->d->eos, s->d->eos2);
+  if (!n)
+    return SIZE_MAX;
+  if (s->d->header && s->d->block_end)
+  {
+    const size_t bend = strlen(s->d->block_end);
+    for (size_t at = 0; at < n;)
+    {
+      DialectField field;
+      const long h = s->d->header(shp + at, n - at, &field);
+      if (h < 0 || field >= DIALECT_DONE)
+        return h >= 0 && field == DIALECT_CALL ? at : SIZE_MAX;
+      const char *e = memmem(shp + at + h, n - at - (size_t)h, s->d->block_end, bend);
+      if (!e)
+        return SIZE_MAX;
+      at = (size_t)(e - shp) + bend;
+    }
+    return SIZE_MAX;
+  }
+  size_t at = 0;
+  if (s->d->header)
+  {
+    DialectField field;
+    const long h = s->d->header(shp, n, &field);
+    if (h < 0 || field >= DIALECT_DONE)
+      return h >= 0 && field == DIALECT_CALL ? 0 : SIZE_MAX;
+    if (field == DIALECT_REASONING)
+    {
+      const char *te = memmem(shp + h, n - (size_t)h, s->d->think_end, strlen(s->d->think_end));
+      if (!te)
+        return SIZE_MAX;
+      at = (size_t)(te - shp) + strlen(s->d->think_end);
+    }
+  }
+  else if (rq && rq->mode == CHAT_THINKING && s->d->think_end && s->d->think_end[0])
+  {
+    const char *te = memmem(shp, n, s->d->think_end, strlen(s->d->think_end));
+    if (!te)
+      return SIZE_MAX;
+    at = (size_t)(te - shp) + strlen(s->d->think_end);
+  }
+  if (!s->d->calls_open || !s->d->calls_open[0] || at >= n)
+    return SIZE_MAX;
+  const char *c = memmem(shp + at, n - at, s->d->calls_open, strlen(s->d->calls_open));
+  return c ? (size_t)(c - shp) : SIZE_MAX;
+}
+
 bool reply_called(const Answer *s)
 {
   const char *shp = answer_shape_ptr(s);
   const size_t n = s->text.n;
   if (!n)
     return false;
-  if (memmem(shp, n, s->d->calls_open, strlen(s->d->calls_open)))
+  if (s->d->calls_open && s->d->calls_open[0] && memmem(shp, n, s->d->calls_open, strlen(s->d->calls_open)))
     return true;
   for (size_t at = 0; s->d->header && s->d->block_end && at < n;)
   {
@@ -306,12 +356,48 @@ bool reply_called(const Answer *s)
   return false;
 }
 
-bool reply_unasked_call(const Answer *s, const Request *rq, const Json *m)
+bool reply_unasked_call(Answer *s, const Request *rq, Json **mp)
 {
-  const Json *tools = request_offered_tools(rq, s->d), *said = json_get(m, "content");
-  if ((tools && tools->type == JSON_ARRAY && tools->n) || rq->rf_kind != RF_NONE || !said ||
-      said->type != JSON_STRING || qchat_space_lead(said->s, said->len) == said->len || !reply_called(s))
+  const Json *tools = request_offered_tools(rq, s->d);
+  if ((tools && tools->type == JSON_ARRAY && tools->n) || rq->rf_kind != RF_NONE)
     return false;
+  const size_t cut = reply_call_at(s, rq);
+  if (cut == SIZE_MAX || cut == 0 || !s->d->eos)
+    return false;
+  const size_t eos_n = strlen(s->d->eos);
+  if (cut > SIZE_MAX - eos_n || cut + eos_n > SIZE_MAX / 2u)
+    return false;
+  const size_t pn = cut + eos_n;
+  char *buf = malloc(pn * 2u);
+  if (!buf)
+    return false;
+  char *pt = buf, *ps = buf + pn;
+  const char *tp = s->text.p ? s->text.p : "", *sp = answer_shape_ptr(s);
+  memcpy(pt, tp, cut), memcpy(pt + cut, s->d->eos, eos_n);
+  memcpy(ps, sp, cut), memcpy(ps + cut, s->d->eos, eos_n);
+  JsonBuf out = {0};
+  char perr[OSMOS_ERR] = "";
+  const bool ok = s->d->parse(s->d, rq, pt, ps, pn, &out, perr);
+  free(buf);
+  if (!ok)
+    return free(out.p), false;
+  const size_t budget = rq->tree_budget ? rq->tree_budget : API_TREE_MAX;
+  Json *pm = parse_or_err(&out, budget, perr);
+  free(out.p);
+  if (!pm)
+    return false;
+  const Json *said = json_get(pm, "content"), *calls = json_get(pm, "tool_calls");
+  if (!said || said->type != JSON_STRING || qchat_space_lead(said->s, said->len) == said->len ||
+      (calls && calls->type == JSON_ARRAY && calls->n))
+    return json_free(pm), false;
+  size_t flush_cut = cut;
+  if (s->d->trims && flush_cut > s->sent)
+    flush_cut -= qchat_space_trail(sp + s->sent, flush_cut - s->sent);
+  s->text.n = flush_cut;
+  if (s->shape.p && s->shape.n > flush_cut)
+    s->shape.n = flush_cut;
+  json_free(*mp);
+  *mp = pm;
   fprintf(stderr, "osmos-api: %s: a tool call with no tools offered left out of the answer\n", s->id);
   return true;
 }

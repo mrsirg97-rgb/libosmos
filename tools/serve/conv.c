@@ -77,6 +77,13 @@ static bool go_back(Conv *c, const Server *sv, Point *pt, bool *loaded)
     *loaded = false;
   if (oseq_mark_load(c->s, pt->buf, pt->bytes, c->err))
   {
+    const int32_t pos = oseq_position(c->s);
+    if (pos < 0 || (uint32_t)pos != pt->n)
+    {
+      out("NOTE a conversation's point position (%d) did not match expected (%u): read again from its start\n", pos,
+          pt->n);
+      return conv_restart(c, sv);
+    }
     c->held.n = pt->n, c->prompt_len = pt->n;
     drop_past(c, pt->n);
     if (loaded)
@@ -131,7 +138,8 @@ typedef struct KeptHead
 typedef struct KeptLoad
 {
   Conv *c;
-  uint32_t back; /* the point's tokens (0: the state alone) */
+  uint32_t tokens; /* expected full sequence position after oseq_load_from */
+  uint32_t back;   /* the point's tokens (0: the state alone) */
 } KeptLoad;
 
 /* a reply held on past its prompt's point is kept with it (two maths went back to theirs first: none held) */
@@ -159,14 +167,26 @@ static bool conv_load(void *ctx, uint64_t bytes, StateSource src, void *src_ctx)
   const KeptLoad *k = ctx;
   Conv *c = k->c;
   if (!k->back)
-    return oseq_load_from(c->s, bytes, src, src_ctx, c->err);
+  {
+    if (!oseq_load_from(c->s, bytes, src, src_ctx, c->err))
+      return false;
+    const int32_t pos = oseq_position(c->s);
+    if (pos < 0 || (uint32_t)pos != k->tokens)
+      return osmos_fail(c->err, "a kept conversation's position (%d) not its tokens (%u)", pos, k->tokens), false;
+    return true;
+  }
   KeptHead h;
-  if (bytes < sizeof h || !src(src_ctx, &h, sizeof h) || h.state > bytes - sizeof h ||
+  if (bytes < sizeof h || !src(src_ctx, &h, sizeof h) || !h.state || h.state > bytes - sizeof h ||
       h.point != bytes - sizeof h - h.state || !h.point)
     return osmos_fail(c->err, "a kept conversation's parts not its size"), false;
+  if (!oseq_load_from(c->s, h.state, src, src_ctx, c->err))
+    return false;
+  const int32_t pos = oseq_position(c->s);
+  if (pos < 0 || (uint32_t)pos != k->tokens)
+    return osmos_fail(c->err, "a kept conversation's position (%d) not its tokens (%u)", pos, k->tokens), false;
   if (!point_room(&c->prompt, h.point))
     return osmos_fail(c->err, "out of memory (a kept conversation's point)"), false;
-  if (!oseq_load_from(c->s, h.state, src, src_ctx, c->err) || !src(src_ctx, c->prompt.buf, h.point))
+  if (!src(src_ctx, c->prompt.buf, h.point))
     return false;
   c->prompt.bytes = h.point, c->prompt.n = k->back;
   return true;
@@ -356,6 +376,7 @@ bool conv_continue_match(Conv *c, const Server *sv, const int32_t *p, uint32_t n
   else if ((pt = furthest_point(c, k)) != NULL)
     loc = LOC_POINT, local = pt->n;
 
+  const uint32_t max_slot = sv->max_ctx ? sv->max_ctx : UINT32_MAX;
   uint32_t found_len = have_slot ? slot_len : 0;
   int64_t better_id = -1;
   if (sv->slots)
@@ -363,7 +384,7 @@ bool conv_continue_match(Conv *c, const Server *sv, const int32_t *p, uint32_t n
     if (have_slot)
       better_id = (slot_id >= 0 && slot_len > local) ? slot_id : -1;
     else
-      better_id = slots_find(sv->slots, p, n - 1, local, &found_len);
+      better_id = slots_find_under(sv->slots, p, n - 1, local, max_slot, &found_len);
   }
   if (better_id < 0 && loc != LOC_NONE)
   {
@@ -403,7 +424,7 @@ bool conv_continue_match(Conv *c, const Server *sv, const int32_t *p, uint32_t n
       id = slots_pinned(sv->slots), len = found_len;
     slots_pin(sv->slots, -1);
     if (id < 0 && local > 0)
-      id = slots_find(sv->slots, p, n - 1, 0, &len);
+      id = slots_find_under(sv->slots, p, n - 1, 0, max_slot, &len);
   }
   c->via = "none";
   if (!conv_restart(c, sv))
@@ -420,7 +441,7 @@ bool conv_continue_match(Conv *c, const Server *sv, const int32_t *p, uint32_t n
   c->via = "slot";
   char serr[OSMOS_ERR] = "";
   c->err[0] = '\0';
-  KeptLoad load = {c, slots_back(sv->slots, id)};
+  KeptLoad load = {c, slots_tokens(sv->slots, id), slots_back(sv->slots, id)};
   if (!slots_read_stream(sv->slots, id, conv_load, &load, serr))
   {
     out("NOTE slots: a kept conversation of %u tokens not taken back (%s%s)\n", len, serr, c->err);

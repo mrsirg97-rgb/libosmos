@@ -43,8 +43,14 @@ long ichat_header(const char *p, size_t n, IchatBlock *kind)
   }
   if (cspan_starts_at(q, rem, ICHAT_EOS) || cspan_begins(q, rem, ICHAT_EOS))
     return cspan_starts_at(q, rem, ICHAT_EOS) ? (*kind = ICHAT_BLOCK_END, 0) : ICHAT_HOLD;
-  if (cspan_starts_at(q, rem, ICHAT_MODEL) && rem > strlen(ICHAT_MODEL)) /* a name: a call's header (or none the model writes) */
-    return *kind = q[strlen(ICHAT_MODEL)] == '<' ? ICHAT_BLOCK_OTHER : ICHAT_BLOCK_CALL, 0;
+  if (cspan_starts_at(q, rem, ICHAT_MODEL) && rem > strlen(ICHAT_MODEL)) /* a name or bare call kind: a call's header */
+  {
+    const char *after = q + strlen(ICHAT_MODEL);
+    const size_t arem = rem - strlen(ICHAT_MODEL);
+    if (cspan_starts_at(after, arem, ICHAT_CALL))
+      return *kind = ICHAT_BLOCK_CALL, 0;
+    return *kind = after[0] == '<' ? ICHAT_BLOCK_OTHER : ICHAT_BLOCK_CALL, 0;
+  }
   if (cspan_starts_at(q, rem, ICHAT_MODEL) || cspan_begins(q, rem, ICHAT_MODEL))
     return ICHAT_HOLD;
   return *kind = ICHAT_BLOCK_OTHER, 0;

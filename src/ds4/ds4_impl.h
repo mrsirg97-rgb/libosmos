@@ -455,6 +455,7 @@ struct Forward
   int layer_lo, layer_hi;
   bool is_primary, is_last;
   uint32_t n_stages;
+  uint32_t lanes; /* planned concurrent sequence lanes for discrete VRAM reserve sizing (0: 1 lane) */
   struct Forward *stages[OSMOS_MAX_GPUS];
   OsmosLedger *stage_ledger; /* owned by secondary stages; NULL on primary */
   float *h_bounce_h, *h_bounce_fpre, *h_bounce_taps;
@@ -689,6 +690,7 @@ void ds4_mgpu_destroy_stages(Forward *f);
 bool ds4_mgpu_drain_all(const Forward *f);
 const Forward *ds4_mgpu_stage_for_layer(const Forward *f, int l, uint32_t *idx_out);
 bool ds4_mgpu_seq_create(Forward *f, Seq *s, char err[OSMOS_ERR]);
+uint64_t ds4_stage_seq_vram_bytes(const Forward *st);
 void ds4_mgpu_seq_destroy(Seq *s);
 bool ds4_mgpu_handoff_to(Forward *root, uint32_t prev_d, uint32_t cur_d, char err[OSMOS_ERR]);
 bool ds4_mgpu_handoff_back(Forward *root, uint32_t last_d, char err[OSMOS_ERR]);

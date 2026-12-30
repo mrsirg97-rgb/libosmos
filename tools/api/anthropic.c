@@ -574,7 +574,7 @@ void api_anthropic_messages(Api *a, Http *h)
     char perr[OSMOS_ERR] = "";
     bool parsed;
     Json *m = reply_message(&s, &rq, a->boot_tag, r->rid, &parsed, perr);
-    if (m && !parsed && !strcmp(r->finish, "stop") && !reply_unasked_call(&s, &rq, m))
+    if (m && !parsed && !strcmp(r->finish, "stop") && !reply_unasked_call(&s, &rq, &m))
     {
       engine_mark_error(&a->engine, r);
       snprintf(err, sizeof err, "the model's %s did not parse (%.200s)",

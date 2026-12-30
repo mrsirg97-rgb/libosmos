@@ -28,6 +28,36 @@ static void drain_for_seq(Forward *f, bool only_if_seeded)
   drafter_note_settled(f->drafter);
 }
 
+static uint64_t align_vram_2m(uint64_t bytes)
+{
+  const uint64_t a = 2ull << 20;
+  return bytes ? (bytes + a - 1ull) & ~(a - 1ull) : 0ull;
+}
+
+uint64_t ds4_stage_seq_vram_bytes(const Forward *st)
+{
+  const Geometry *g = st->g;
+  const uint64_t F = sizeof(float), hd = (uint64_t)g->head_dim;
+  const uint64_t fp8 = kv_row_bytes(KV_FP8, (uint32_t)hd);
+  const uint32_t max_pg = kv_pages_for(st->max_ctx, KV_PAGE_TOKENS);
+  uint64_t b = align_vram_2m((uint64_t)(max_pg ? max_pg : 1u) * sizeof(int32_t));
+  if (st->is_primary && st->drafter)
+    b += align_vram_2m((uint64_t)DRAFTER_BLOCKS * (uint64_t)g->window * fp8);
+  for (int l = st->layer_lo; l < st->layer_hi; l++)
+  {
+    b += align_vram_2m((uint64_t)st->slots * fp8);
+    if (g->kv_source[l] && g->compress[l] >= 2)
+    {
+      const uint64_t pend = FWD_PEND_ROWS(st->step, g->compress[l]);
+      b += 2ull * align_vram_2m(pend * hd * F);
+    }
+  }
+  if (st->is_primary)
+    for (int l = st->n_layers; l < st->n_rings; l++)
+      b += align_vram_2m((uint64_t)st->slots * fp8);
+  return b;
+}
+
 Seq *seq_create(Forward *f, char err[OSMOS_ERR])
 {
   osmos_clear(err);

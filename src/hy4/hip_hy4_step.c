@@ -83,8 +83,8 @@ static bool launches(Hy4Forward *f, const Hy4Run *run, uint32_t runs, uint32_t n
     (void)hipSetDevice(f->device_id);
   }
 #endif
-  /* Only steps with >= 8 tokens exceed ~100 ms on single-GPU decode and risk NVMe APST PS3 sleep before next e=0. */
-  f->eg_pace_on = !read && n >= 8u && f->n_stages == 1u && !f->tap && !f->probe && f->pf.on <= 1 &&
+  /* Only steps with >= 8 tokens on unified-memory APUs exceed ~100 ms and risk NVMe APST PS3 sleep before next e=0. */
+  f->eg_pace_on = !read && n >= 8u && f->n_stages == 1u && f->is_unified && !f->tap && !f->probe && f->pf.on <= 1 &&
                   f->eg_pace_layer >= 0 && f->eg_pace_ev != NULL;
   bool dot_ready = false;
   for (int l = f->layer_lo; ok && l < f->layer_hi; l++)

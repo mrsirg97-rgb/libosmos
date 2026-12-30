@@ -166,6 +166,9 @@ def main():
     kinds = [t.kind for t in texts]
     stride = a.stride if a.stride is not None else (512 if a.prompts else a.prompt_len)
     prompts = {t.kind: bench_text.slices(t.ids, max(counts), a.prompt_len, stride) for t in texts}
+    measured = (dict(bench_text.provenance(cfg, a.exe, texts), prompt_len=a.prompt_len, stride=stride,
+                     decode=a.decode, ctx=a.ctx, budget=a.budget, flags=a.osmos_flag)
+                if a.json else None)
 
     env = dict(os.environ)
     for kv in a.env:
@@ -225,10 +228,7 @@ def main():
 
     if a.json and seen:
         with open(a.json, "w", encoding="utf-8") as f:
-            json.dump({"measured": dict(bench_text.provenance(cfg, a.exe, texts), prompt_len=a.prompt_len,
-                                        stride=stride,
-                                        decode=a.decode, ctx=a.ctx, budget=a.budget, flags=a.osmos_flag),
-                       "hashes": {k: v[0] for k, v in seen.items()}, "runs": runs}, f, indent=1)
+            json.dump({"measured": measured, "hashes": {k: v[0] for k, v in seen.items()}, "runs": runs}, f, indent=1)
     ok &= not diff
     print("\nevery stream answered, every answer bit-exact" if ok else "\nFAILED: error or hash diff above", flush=True)
     return 0 if ok else 1

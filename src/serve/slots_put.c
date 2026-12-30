@@ -140,13 +140,16 @@ static bool starts_with(const Entry *e, uint32_t k, const int32_t *prompt)
          !memcmp(e->tokens, prompt, (uint64_t)k * sizeof *prompt);
 }
 
-int64_t slots_find(const Slots *s, const int32_t *prompt, uint32_t n, uint32_t beyond, uint32_t *len)
+int64_t slots_find_under(const Slots *s, const int32_t *prompt, uint32_t n, uint32_t beyond, uint32_t max_tokens,
+                         uint32_t *len)
 {
   int64_t best = -1;
   uint32_t got = beyond;
   for (uint32_t i = 0; s && prompt && i < s->n; i++)
   {
     const Entry *e = &s->e[i];
+    if (e->n > max_tokens)
+      continue;
     if (e->n <= n && e->n > got && starts_with(e, e->n, prompt))
       best = i, got = e->n;
     else if (e->back <= n && e->back > got && starts_with(e, e->back, prompt))
@@ -155,6 +158,11 @@ int64_t slots_find(const Slots *s, const int32_t *prompt, uint32_t n, uint32_t b
   if (best >= 0 && len)
     *len = got;
   return best;
+}
+
+int64_t slots_find(const Slots *s, const int32_t *prompt, uint32_t n, uint32_t beyond, uint32_t *len)
+{
+  return slots_find_under(s, prompt, n, beyond, UINT32_MAX, len);
 }
 
 uint32_t slots_back(const Slots *s, int64_t id) { return s && id >= 0 && id < (int64_t)s->n ? s->e[id].back : 0; }

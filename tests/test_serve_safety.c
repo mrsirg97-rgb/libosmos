@@ -66,6 +66,7 @@ struct Osmos
   int32_t last_except[SERVE_MAX_EOS + 1];
   uint32_t last_n_except;
   uint32_t max_batch_n;
+  uint32_t draft_max_lanes;
   DraftWidths draft_widths;
   /* last batch bookkeeping */
   uint32_t last_n;
@@ -1024,6 +1025,7 @@ static char *run_session_after(Osmos *eng, int lanes, bool framed, const char *r
 {
   Server sv = {0};
   sv.e = eng, sv.max_ctx = 4096, sv.max_tokens = 1024, sv.round_tokens = 64, sv.vocab = eng->vocab;
+  sv.draft_max_lanes = eng->draft_max_lanes;
   sv.draft_widths = eng->draft_widths;
   sv.whole = true, sv.discrete = eng->discrete, sv.kv_pages = eng->kv_pages, sv.kv_page_tokens = eng->kv_page_tokens;
   sv.eos[0] = 1, sv.n_eos = 1, sv.embd = 4, sv.slots = g_session_slots, sv.slot_shared = g_session_slot_shared;
@@ -2786,6 +2788,73 @@ static void test_grammar_protocol(void)
   printf("  grammar protocol (framing, STOP drop, NUL rid, spec draft trim, 0-ULP spec parity, THINK_FORCE trigger) ok\n");
 }
 
+static void test_v0392_fixes(void)
+{
+  /* 1) --draft-widths overrides family draft_max_lanes cap; default (no draft_widths) still caps above draft_max_lanes */
+  {
+    const char *in = "GEN 4 rid=1 spec=1 10,11,12,13\n"
+                     "GEN 4 rid=2 spec=1 20,21,22,23\n"
+                     "GEN 4 rid=3 spec=1 30,31,32,33\n"
+                     "GEN 4 rid=4 spec=1 40,41,42,43\n";
+    Osmos e_cap = {.kv_pages = 32, .kv_page_tokens = 512, .block = 4, .next_tok = 7, .draft_cnt = 2,
+                   .draft_toks = {7, 7}, .draft_max_lanes = 2};
+    Osmos e_dw = {.kv_pages = 32, .kv_page_tokens = 512, .block = 4, .next_tok = 7, .draft_cnt = 2,
+                  .draft_toks = {7, 7}, .draft_max_lanes = 2,
+                  .draft_widths = {.n = 1, .w = {{16, 100}}, .step = 16, .step_us = 100}};
+    int rc0 = -1, rc1 = -1;
+    char *o0 = run_session(&e_cap, 4, true, in, strlen(in), 4, 0, &rc0);
+    char *o1 = run_session(&e_dw, 4, true, in, strlen(in), 4, 0, &rc1);
+    assert(rc0 == 0 && rc1 == 0 && e_cap.draft_calls == 0 && e_dw.draft_calls > 0);
+    free(o0), free(o1);
+  }
+
+  /* 2) pick_lane + slots_find_under: oversized point-matched Slots entry (> KV room or > max_ctx) must NOT evict
+        a warm IDLE lane to fall back to 0 reuse on an empty lane */
+  {
+    char err[OSMOS_ERR] = "";
+    SlotsOptions so = {NULL, 8, 1 << 20, 0, 8, 0, 42, false};
+    g_session_slots = slots_create(&so, err);
+    assert(g_session_slots);
+    /* Put an oversized 512-token slot (back=200) into Slots; KV pool only holds 3 * 128 = 384 tokens */
+    int32_t big[512];
+    for (int t = 0; t < 512; t++)
+      big[t] = t < 200 ? 10 + t : 9000 + t;
+    uint8_t *st_big = calloc(1, 32);
+    assert(st_big);
+    bool kept = false;
+    assert(slots_put(g_session_slots, big, 512, st_big, 32, 200, &kept, err) && kept);
+    /* Also put an entry exceeding max_ctx (4096) with back=200 */
+    int32_t huge[4200];
+    for (int t = 0; t < 4200; t++)
+      huge[t] = t < 200 ? 10 + t : 8000 + t;
+    uint8_t *st_huge = calloc(1, 32);
+    assert(st_huge);
+    assert(slots_put(g_session_slots, huge, 4200, st_huge, 32, 200, &kept, err) && kept);
+
+    /* rid=1 warms lane 0 with 150 matching tokens; rid=2 asks for 200 matching + 10 new tokens (<= 384).
+       Both oversized slots match back=200 > 150, but neither fits KV room (384) or max_ctx (4096), so
+       pick_lane must keep warm lane 0 (reused=150) rather than picking empty lane 1 with reused=0. */
+    char p1[4096], p2[4096];
+    size_t n1 = (size_t)snprintf(p1, sizeof p1, "GEN 1 rid=1 ");
+    for (int t = 0; t < 150; t++)
+      n1 += (size_t)snprintf(p1 + n1, sizeof p1 - n1, "%s%d", t ? "," : "", 10 + t);
+    n1 += (size_t)snprintf(p1 + n1, sizeof p1 - n1, "\n");
+    size_t n2 = (size_t)snprintf(p2, sizeof p2, "GEN 1 rid=2 ");
+    for (int t = 0; t < 210; t++)
+      n2 += (size_t)snprintf(p2 + n2, sizeof p2 - n2, "%s%d", t ? "," : "", t < 200 ? 10 + t : 7000 + t);
+    n2 += (size_t)snprintf(p2 + n2, sizeof p2 - n2, "\n");
+
+    Osmos eng = {.kv_pages = 3, .kv_page_tokens = 128, .next_tok = 99};
+    int rc = -1;
+    char *o = run_session_after(&eng, 2, true, NULL, p1, n1, "DONE 1 ", p2, 2, 0, &rc, NULL);
+    assert(rc == 0 && reused_of(o, 1) == 0 && reused_of(o, 2) == 150);
+    free(o);
+    slots_destroy(g_session_slots);
+    g_session_slots = NULL;
+  }
+  printf("  v0.39.2 fixes (draft_widths vs draft_max_lanes, pick_lane oversized-slot warm fallback) ok\n");
+}
+
 int main(void)
 {
   signal(SIGPIPE, SIG_IGN); /* as osmos-serve does */
@@ -2804,6 +2873,7 @@ int main(void)
   test_multi_and_round();
   test_shared_start_lanes();
   test_deep_reach_lanes();
+  test_v0392_fixes();
   test_signals_and_setup();
   printf("[test_serve_safety] ok\n");
   return 0;

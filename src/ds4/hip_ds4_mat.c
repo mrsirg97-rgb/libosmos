@@ -96,16 +96,21 @@ bool fwd_mat_group(Forward *f, const Ds4MatSpec *specs, uint32_t count, uint32_t
     if (ty == DS4_TYPE_W4A4)
     {
       const W4a4Act act = w4_act_for(f, cols, NULL);
-      W4a4Out outs[MM_BATCH_MAX];
-      for (uint32_t k = 0; k < m; k++)
-      {
-        const Ds4MatSpec *s = &specs[idx[k]];
-        outs[k] = (W4a4Out){s->w, s->rows, s->y, s->ys};
-      }
-      if (!w4a4_quant_x(x, xs, n, cols, &act, NULL) ||
-          !(m == 1u ? w4a4_mat(outs[0].w, outs[0].rows, cols, &act, n, outs[0].y, outs[0].ys, NULL)
-                    : w4a4_mat_multi(outs, m, cols, &act, n, NULL)))
+      if (!w4a4_quant_x(x, xs, n, cols, &act, NULL))
         return false;
+      for (uint32_t k0 = 0; k0 < m; k0 += W4A4_JOINT_MAX)
+      {
+        const uint32_t g = m - k0 < W4A4_JOINT_MAX ? m - k0 : W4A4_JOINT_MAX;
+        W4a4Out outs[W4A4_JOINT_MAX];
+        for (uint32_t j = 0; j < g; j++)
+        {
+          const Ds4MatSpec *s = &specs[idx[k0 + j]];
+          outs[j] = (W4a4Out){s->w, s->rows, s->y, s->ys};
+        }
+        if (!(g == 1u ? w4a4_mat(outs[0].w, outs[0].rows, cols, &act, n, outs[0].y, outs[0].ys, NULL)
+                      : w4a4_mat_multi(outs, g, cols, &act, n, NULL)))
+          return false;
+      }
       continue;
     }
     if (mm_ok)

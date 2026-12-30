@@ -140,6 +140,15 @@ static void conv_end_point(Conv *c, const Server *sv, uint32_t n)
     conv_take_point(c, &c->prompt, "prompt's");
 }
 
+static void promote_prompt_to_user(Conv *c, uint32_t n, uint32_t mark)
+{
+  if (mark && mark < n - 1 && mark == c->prompt.n && mark != c->user.n)
+  {
+    const Point t = c->user;
+    c->user = c->prompt, c->prompt = t, c->prompt.n = 0;
+  }
+}
+
 bool conv_read(Conv *c, const Server *sv, const Gen *g, uint32_t k, uint32_t n, uint32_t mark, bool seed,
                uint32_t *row)
 {
@@ -147,11 +156,7 @@ bool conv_read(Conv *c, const Server *sv, const Gen *g, uint32_t k, uint32_t n, 
     return osmos_fail(c->err, "empty prompt read"), false;
   const bool apart = osmos_reads_apart(sv->e);
   const bool cache = !(c->no_cache || sv->no_cache_prompt), back1 = osmos_can_mark_back(sv->e);
-  if (mark && mark < n - 1 && mark == c->prompt.n && mark != c->user.n)
-  {
-    const Point t = c->user;
-    c->user = c->prompt, c->prompt = t, c->prompt.n = 0;
-  }
+  promote_prompt_to_user(c, n, mark);
   if (cache && n > 1 && c->held.n == n - 1 && c->prompt.n != n - 1)
     conv_take_point(c, &c->prompt, "prompt's");
   const uint32_t end = c->held.n + k;
@@ -301,6 +306,7 @@ bool conv_read_batch(Conv **cs, const Gen *const *gs, const uint32_t *ks, uint32
   for (uint32_t i = 0; i < nb; i++)
   {
     const uint32_t held = cs[i]->held.n, n = gs[i]->n, end = held + ks[i];
+    promote_prompt_to_user(cs[i], n, gs[i]->mark);
     cache[i] = !(cs[i]->no_cache || sv->no_cache_prompt);
     if (cache[i] && n > 1 && held == n - 1 && cs[i]->prompt.n != n - 1)
       conv_take_point(cs[i], &cs[i]->prompt, "prompt's");

@@ -41,6 +41,7 @@ class Api:
             if plain:
                 cfg.pop("drafter", None)
                 cfg.pop("drafter_feature", None)
+                cfg.pop("draft_widths", None)
             self.cfg = os.path.join(self.dir, "osmos.json")
             with open(self.cfg, "w", encoding="utf-8") as f:
                 json.dump(cfg, f)

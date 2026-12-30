@@ -246,6 +246,7 @@ def main():
     lo, hi = (int(x) for x in a.new.split(","))
     read = (bench_text.load_dir(a.prompts, ["calib16k.txt", "p8192.txt"]) if a.prompts
             else bench_text.load(a.text, cfg["model"], a.exe))
+    measured = bench_text.provenance(cfg, a.exe, [read]) if a.json else None
     text = Text(read.ids)
     plans = [workload(a.seed, i, lo, hi) for i in range(max(counts))]
     print(f"streams {a.streams}, modes {','.join(modes)}: each stream {len(TURNS)} turns of {lo}-{hi} new tokens "
@@ -307,7 +308,7 @@ def main():
     if a.json and seen:
         strip = lambda t: {k: v for k, v in t.items() if k != "times"}
         with open(a.json, "w", encoding="utf-8") as f:
-            json.dump({"measured": bench_text.provenance(cfg, a.exe, [read]),
+            json.dump({"measured": measured,
                        "hashes": {k: v[0] for k, v in seen.items()},
                        "runs": [{**{k: v for k, v in r.items() if k not in ("notes", "turns")},
                                  "turns": [strip(t) for t in r["turns"]]} for r in runs]}, f, indent=1)

@@ -508,12 +508,10 @@ bool fwd_experts(Forward *f, uint64_t budget, const uint64_t *picks, uint32_t ke
         ok = osmos_fail(err, "ds4: hipSetDevice(%d) failed", st->device_id);
         break;
       }
-      /* Reserve VRAM for guess routers, double-buffered expert staging slabs, and multi-lane Seq window rings
-         (scaled with this stage's layer count: 20L -> 512 MiB on 2xGPU, 40L -> 960 MiB on 1xGPU for S=4). */
-      const uint64_t stage_layers = st->layer_hi > st->layer_lo ? (uint64_t)(st->layer_hi - st->layer_lo) : 1ull;
-      const uint64_t seq_res = stage_layers * (24ull << 20);
-      vres[d] = fwd_guess_router_bytes(st) + 2ull * DS4_STAGE_SLAB_MAX +
-                (seq_res > DS4_DISCRETE_VRAM_SLACK ? seq_res : DS4_DISCRETE_VRAM_SLACK);
+      /* Reserve VRAM for guess routers, double-buffered expert staging slabs, and planned multi-lane Seq rings. */
+      const uint32_t nl = st->lanes ? st->lanes : 1u;
+      const uint64_t seq_res = (uint64_t)nl * ds4_stage_seq_vram_bytes(st);
+      vres[d] = fwd_guess_router_bytes(st) + 2ull * DS4_STAGE_SLAB_MAX + seq_res + DS4_DISCRETE_VRAM_SLACK;
       const uint64_t vl = ledger_vram_left_settled(st->ledger);
       vavail[d] = vl > vres[d] ? vl - vres[d] : 0;
       sum_vavail += vavail[d];

@@ -66,6 +66,7 @@ typedef struct ForwardOptions
   const OsmosCalib *calib;     /* optional borrowed imatrix calibration weights for Q5_K */
   const OsmosAdapter *adapter; /* engine-wide residual-direction adapter (osmos/model/adapter.h; NULL: none) */
   OsmosAdapterOverride adapter_ov;
+  uint32_t lanes;              /* planned concurrent sequence lanes for VRAM reserve sizing (0: 1 lane) */
 } ForwardOptions;
 
 Forward *forward_create(const Weights *w, int n_layers, uint32_t max_ctx, uint64_t budget, char err[OSMOS_ERR]);

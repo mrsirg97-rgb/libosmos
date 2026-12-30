@@ -42,6 +42,7 @@ static int32_t g_skip = 0; /* the decoder skip's reach before a prompt's end (0:
 
 static bool g_fail_mark_save = false;
 static bool g_fail_mark_load = false;
+static int32_t g_bad_load_pos = -1; /* when >= 0, mock load/mark_load leaves s->pos at this mismatched value */
 static int g_mark_load_calls = 0;
 static int g_mark_tries = 0; /* points asked for, kept or not */
 static int g_save_calls = 0;
@@ -163,7 +164,7 @@ bool oseq_mark_load(OsmosSeq *s, const void *in, uint64_t bytes, char err[OSMOS_
   assert(bytes == sizeof(int32_t) * 3);
   int32_t v[3];
   memcpy(v, in, sizeof v);
-  s->pos = v[0], s->decoded_math = v[1] != 0, s->dec_from = v[2];
+  s->pos = g_bad_load_pos >= 0 ? g_bad_load_pos : v[0], s->decoded_math = v[1] != 0, s->dec_from = v[2];
   return true;
 }
 
@@ -198,7 +199,7 @@ bool oseq_load_from(OsmosSeq *s, uint64_t bytes, StateSource src, void *ctx, cha
   int32_t v[3];
   if (!src(ctx, v, sizeof v))
     return false;
-  s->pos = v[0], s->decoded_math = v[1] != 0, s->dec_from = v[2];
+  s->pos = g_bad_load_pos >= 0 ? g_bad_load_pos : v[0], s->decoded_math = v[1] != 0, s->dec_from = v[2];
   return true;
 }
 
@@ -1331,6 +1332,68 @@ int main(void)
     snprintf(rm, sizeof rm, "rm -r %s", d26);
     assert(!system(rm));
     eng.apart = true, eng.can_mark_back = false;
+  }
+
+  /* 27) v0.39.2 conv hardening:
+         (a) conv_read_batch promotes prompt -> user when mark == prompt.n (matches conv_read)
+         (b) conv_load rejects position mismatch and h.state == 0; go_back restarts cleanly on position mismatch */
+  {
+    eng.apart = false, eng.can_mark_back = false, g_reach = 0;
+    int32_t p27[80], p27b[80];
+    for (int t = 0; t < 80; t++)
+      p27[t] = 110000 + t, p27b[t] = 120000 + t;
+    Conv ca, cb;
+    assert(conv_create(&ca, &sv) && conv_create(&cb, &sv));
+    assert(conv_continue(&ca, &sv, p27, 40) && conv_read(&ca, &sv, G(p27), 40, 40, 0, false, &row));
+    assert(ca.prompt.n == 40 && ca.user.n == 0);
+    assert(conv_continue(&cb, &sv, p27b, 20) && conv_read(&cb, &sv, G(p27b), 20, 20, 0, false, &row));
+    /* Batch-continue ca with mark == 40 (matches ca.prompt.n): must promote ca.prompt -> ca.user before overwriting */
+    assert(conv_continue(&ca, &sv, p27, 60) && ca.held.n == 40);
+    Gen ga = {.ids = p27, .n = 60, .mark = 40}, gb = {.ids = p27b, .n = 40, .mark = 0};
+    Conv *cs[2] = {&ca, &cb};
+    const Gen *gs[2] = {&ga, &gb};
+    const uint32_t ks[2] = {20, 20};
+    uint32_t rows[2] = {0, 0};
+    assert(conv_read_batch(cs, gs, ks, 2, &sv, rows, err));
+    assert(ca.user.n == 40 && ca.prompt.n == 60 && ca.held.n == 60);
+
+    /* (b) go_back position mismatch restarts cleanly instead of desyncing held.n vs s->pos */
+    for (int t = 60; t < 70; t++)
+      append_decoded(&ca, 130000 + t);
+    g_bad_load_pos = 12;
+    assert(conv_continue(&ca, &sv, p27, 65) && ca.held.n == 0 && ca.s->pos == 0 && !strcmp(ca.via, "none"));
+    g_bad_load_pos = -1;
+
+    /* conv_load position mismatch (slot says 50 tokens, loaded seq reports pos=12) fails closed to full prefill */
+    SlotsOptions o27 = {.cap = 4, .ram_bytes = UINT64_MAX, .min_tokens = 8, .identity = 27};
+    Slots *s27 = slots_create(&o27, err);
+    assert(s27);
+    Server v27 = sv;
+    v27.slots = s27;
+    assert(conv_continue(&ca, &v27, p27, 40) && conv_read(&ca, &v27, G(p27), 40, 40, 0, false, &row));
+    for (int t = 40; t < 50; t++)
+      append_decoded(&ca, p27[t]);
+    conv_set_aside(&ca, &v27);
+    assert(conv_restart(&ca, &v27));
+    g_bad_load_pos = 12;
+    assert(conv_continue(&ca, &v27, p27, 60) && ca.held.n == 0 && ca.s->pos == 0 && !strcmp(ca.via, "none"));
+    g_bad_load_pos = -1;
+
+    /* conv_load rejects KeptHead with h.state == 0 without allocating point_room */
+    uint8_t *bad_zero = calloc(1, 32);
+    assert(bad_zero);
+    const uint64_t hdr[2] = {0, 16}; /* h.state = 0, h.point = 16 */
+    memcpy(bad_zero, hdr, sizeof hdr);
+    int32_t pz[60];
+    for (int t = 0; t < 60; t++)
+      pz[t] = 140000 + t;
+    bool kept_z = false;
+    assert(slots_put(s27, pz, 50, bad_zero, 32, 40, &kept_z, err) && kept_z);
+    assert(conv_continue(&ca, &v27, pz, 60) && ca.held.n == 0 && ca.s->pos == 0 && !strcmp(ca.via, "none"));
+
+    conv_destroy(&cb), conv_destroy(&ca);
+    slots_destroy(s27);
+    eng.apart = true;
   }
 
   conv_destroy(&c);

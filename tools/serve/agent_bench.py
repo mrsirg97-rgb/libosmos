@@ -214,6 +214,7 @@ def main():
     turns_n = a.turns if a.turns is not None else (3 if a.fast else 8)
     read = (bench_text.load_dir(a.prompts, ["calib16k.txt", "p8192.txt"]) if a.prompts
             else bench_text.load(a.text, cfg["model"], a.exe))
+    measured = bench_text.provenance(cfg, a.exe, [read]) if a.json and only in ("both", "osmos") else None
     text = Text(read.ids)
     plan = workload(a.seed, a.agents, turns_n, fast=a.fast)
     news = [t["new"] for p in plan for t in p]
@@ -279,8 +280,7 @@ def main():
                 print(f"  hashes: all {len(hashes)} turns match {a.against}", flush=True)
         if a.json:
             with open(a.json, "w", encoding="utf-8") as f:
-                json.dump({"measured": bench_text.provenance(cfg, a.exe, [read]), "hashes": hashes,
-                           "res": osmos_res}, f, indent=1)
+                json.dump({"measured": measured, "hashes": hashes, "res": osmos_res}, f, indent=1)
     print("\nevery turn answered" + (" and verified" if (a.plain and has_drafter) or a.against else "")
           if ok else "\na turn failed or differed (above)", flush=True)
     return 0 if ok else 1

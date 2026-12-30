@@ -99,18 +99,20 @@ bool hy4_engram_layer(Hy4Forward *f, int e, uint32_t n)
             quant_dequant(t->type, f->eg_raw, count * (uint64_t)g->engram_dim, f->eg_rows, f->st));
   }
   const uint64_t at = (uint64_t)e * count;
-  const double t0 = root->pf.on ? osmos_now_s() : 0;
+  double t0 = 0.0;
   bool ok = true;
   if (root->eg_pace_on && e == g->n_engram - 1)
   {
     /* Wait for the mid-step pace event (sleeping wait, zero CPU spin) while 4 MoE layers remain queued on the GPU,
        then read this final Engram layer so NVMe stays warm into the next step's e=0. */
-    ok = gpu_event_wait(root->eg_pace_ev, false) &&
-         rowstream_issue(&root->eg_rs, at, (uint32_t)count, root->eg_row_bytes) &&
+    ok = gpu_event_wait(root->eg_pace_ev, false);
+    t0 = root->pf.on ? osmos_now_s() : 0.0;
+    ok = ok && rowstream_issue(&root->eg_rs, at, (uint32_t)count, root->eg_row_bytes) &&
          rowstream_wait(&root->eg_rs);
   }
   else
   {
+    t0 = root->pf.on ? osmos_now_s() : 0.0;
     ok = rowstream_wait(&root->eg_rs);
     if (ok && e + 1 < g->n_engram && !(root->eg_pace_on && e + 1 == g->n_engram - 1))
       ok = rowstream_issue(&root->eg_rs, at + count, (uint32_t)count, root->eg_row_bytes);

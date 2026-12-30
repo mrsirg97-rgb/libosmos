@@ -6516,29 +6516,98 @@ class UnaskedCall:
         r = self.post(body)
         self.assertEqual(r.status, 500)
         self.assertIn("answer did not parse", json.loads(r.read())["error"]["message"])
+        # refused special token BEFORE an unasked call must still fail closed (500), never leak into content
+        if self.stray_before_call is not None:
+            for stream in (False, True):
+                self.reply_ids(csv(self.stray_before_call))
+                r = self.post(dict(body, stream=stream))
+                if not stream:
+                    self.assertEqual(r.status, 500)
+                else:
+                    self.assertIn('"error"', r.read().decode())
+            self.reply_ids(csv(self.stray_before_call))
+            self.assertEqual(self.anth(dict(self.off, messages=msgs))[0], 500)
+        # a well-formed call before a malformed call with no tools offered must NOT emit tool_calls / tool_use
+        if self.good_then_bad is not None:
+            gbad = csv(self.good_then_bad)
+            m = self.agree(gbad, body)
+            self.assertEqual((m["content"].strip(), m.get("tool_calls")), ("Checking.", None))
+            self.reply_ids(gbad)
+            ev = self.stream(body)
+            self.assertEqual([c["finish_reason"] for e in ev for c in e["choices"] if c["finish_reason"]], ["stop"])
+            self.reply_ids(gbad)
+            st, raw = self.anth(dict(self.off, messages=msgs))
+            self.assertEqual(st, 200, raw)
+            got = json.loads(raw)
+            self.assertEqual((got["stop_reason"], [b["text"].strip() for b in got["content"]]), ("end_turn", ["Checking."]))
+            self.assertFalse([b for b in got["content"] if b.get("type") == "tool_use"])
+        # calls_open mentioned inside <think> alongside a refused token must fail closed (500)
+        if self.call_in_think is not None:
+            t_body = {"messages": msgs}
+            self.reply_ids(csv(self.call_in_think))
+            r = self.post(t_body)
+            self.assertEqual(r.status, 500)
+        # Ink2 call header without calls_open (ICHAT_BLOCK_CALL -> DIALECT_CALL)
+        if self.alt_call is not None:
+            alt = csv(self.alt_call)
+            m = self.agree(alt, body)
+            self.assertEqual((m["content"].strip(), m.get("tool_calls")), ("Checking.", None))
         self.reply_ids(bad)
         self.assertEqual(self.anth(dict(self.off, messages=msgs,
                                         tools=[{"name": "f", "input_schema": {"type": "object"}}]))[0], 500)
 
 
 def _unasked(name, model, call, **kw):
+    kw.setdefault("stray_before_call", None)
+    kw.setdefault("good_then_bad", None)
+    kw.setdefault("call_in_think", None)
+    kw.setdefault("alt_call", None)
     cls = type(name, (UnaskedCall, Served, unittest.TestCase), dict(kw, model=model, call=call))
     return unittest.skipUnless(os.path.exists(model), "no " + model)(cls)
 
 
-UnaskedDeepSeek = _unasked("UnaskedDeepSeek", MODEL, f"\n\n<{D} calls>\n{INV}oops\n</{D} calls>",
-                           stray="<｜begin▁of▁sentence｜>")
-UnaskedQwen38 = _unasked("UnaskedQwen38", QWEN, "\n\n<tool_call>\n{\"path\": \"a.c\"}\n</tool_call>")
-UnaskedQwen4 = _unasked("UnaskedQwen4", QWEN4, "\n\n<tool_call>\n{\"path\": \"a.c\"}\n</tool_call>")
+UnaskedDeepSeek = _unasked(
+    "UnaskedDeepSeek", MODEL, f"\n\n<{D} calls>\n{INV}oops\n</{D} calls>",
+    stray="<｜begin▁of▁sentence｜>",
+    stray_before_call=f"Checking.<｜begin▁of▁sentence｜>\n\n<{D} calls>\n{INV}oops\n</{D} calls>",
+    good_then_bad=f"Checking.\n\n<{D} calls>\n{INV}</{D} invoke>\n{INV}oops\n</{D} calls>",
+    call_in_think=f"hm <{D} calls> <｜begin▁of▁sentence｜></think>Checking.",
+)
+UnaskedQwen38 = _unasked(
+    "UnaskedQwen38", QWEN, "\n\n<tool_call>\n{\"path\": \"a.c\"}\n</tool_call>",
+    stray_before_call="Checking.<|im_start|>user\n\n<tool_call>\n{\"path\": \"a.c\"}\n</tool_call>",
+    good_then_bad='Checking.\n\n<tool_call>\n{"name": "f", "arguments": {}}\n</tool_call>\n<tool_call>\n{"path": "a.c"}\n</tool_call>',
+    call_in_think="hm <tool_call> <|im_start|></think>Checking.",
+)
+UnaskedQwen4 = _unasked(
+    "UnaskedQwen4", QWEN4, "\n\n<tool_call>\n{\"path\": \"a.c\"}\n</tool_call>",
+    stray_before_call="Checking.<|im_start|>user\n\n<tool_call>\n{\"path\": \"a.c\"}\n</tool_call>",
+    good_then_bad='Checking.\n\n<tool_call>\n<function=f>\n</function>\n</tool_call>\n<tool_call>\n{"path": "a.c"}\n</tool_call>',
+    call_in_think="hm <tool_call> <|im_start|></think>Checking.",
+)
 UnaskedLfm3 = _unasked("UnaskedLfm3", LFM3, "\n\n<tool_call>\n{\"path\": \"a.c\"}\n</tool_call>")
 UnaskedMc5 = _unasked("UnaskedMc5", MC5, "\n\n<function name=\"read_file\">a.c")
-UnaskedInk2 = _unasked("UnaskedInk2", INK2_LOOP, "<|content_invoke_tool_json|>a.c" + I_END, said=I_TEXT + "Checking." + I_END
-                       + "<|message_model|>", stray="<|message_user|>")
-UnaskedHy4 = _unasked("UnaskedHy4", HY4, f"<tool_calls:{synth_gguf.HY4_TAG}>a.c",
-                      stray=f"<｜hy_start:{synth_gguf.HY4_TAG}｜>")
-UnaskedM5 = _unasked("UnaskedM5", M5, "[TOOL_CALLS]read_file a.c", plain={}, stray="[INST]")
+UnaskedInk2 = _unasked(
+    "UnaskedInk2", INK2_LOOP, "<|content_invoke_tool_json|>a.c" + I_END,
+    said=I_TEXT + "Checking." + I_END + "<|message_model|>", stray="<|message_user|>",
+    stray_before_call=I_TEXT + "Checking.<|message_user|>" + I_END + "<|message_model|><|content_invoke_tool_json|>a.c" + I_END,
+    good_then_bad=I_TEXT + "Checking." + I_END + "<|message_model|>f<|content_invoke_tool_json|>{}" + I_END
+                  + "<|message_model|><|content_invoke_tool_json|>oops" + I_END,
+    alt_call=I_TEXT + "Checking." + I_END + "<|message_model|>f<|content_invoke_tool_text|>oops" + I_END,
+)
+UnaskedHy4 = _unasked(
+    "UnaskedHy4", HY4, f"<tool_calls:{synth_gguf.HY4_TAG}>a.c",
+    stray=f"<｜hy_start:{synth_gguf.HY4_TAG}｜>",
+    stray_before_call=f"Checking.<｜hy_start:{synth_gguf.HY4_TAG}｜><tool_calls:{synth_gguf.HY4_TAG}>a.c",
+)
+UnaskedM5 = _unasked(
+    "UnaskedM5", M5, "[TOOL_CALLS]read_file a.c", plain={}, stray="[INST]",
+    stray_before_call="Checking.[INST][TOOL_CALLS]read_file a.c",
+    good_then_bad='Checking.[TOOL_CALLS]f[ARGS]{}[TOOL_CALLS]read_file a.c',
+)
 UnaskedMuse = _unasked("UnaskedMuse", MUSE, '<|start|>assistant to=read_file<|message|>{"path": "a.c"}', plain={}, off={}, stray="<|eom|><|start|>user",
-                       said=" to=commentary<|message|>Checking.<|eom|>")
+                       said=" to=commentary<|message|>Checking.<|eom|>",
+                       stray_before_call=' to=commentary<|message|>Checking.<|start|>user<|eom|><|start|>assistant to=read_file<|message|>{"path": "a.c"}')
 
 
 if __name__ == "__main__":

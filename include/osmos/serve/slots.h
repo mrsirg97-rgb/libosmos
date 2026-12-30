@@ -45,6 +45,9 @@ typedef bool (*SlotsLoad)(void *ctx, uint64_t bytes, StateSource src, void *src_
 bool slots_put_stream(Slots *s, const int32_t *tokens, uint32_t n, uint64_t bytes, SlotsSave save, void *ctx,
                       uint32_t back, bool *kept, char err[OSMOS_ERR]);
 int64_t slots_find(const Slots *s, const int32_t *prompt, uint32_t n, uint32_t beyond, uint32_t *len);
+/* same as slots_find, skipping entries whose full token count exceeds max_tokens (e.g. KV pool room or max_ctx) */
+int64_t slots_find_under(const Slots *s, const int32_t *prompt, uint32_t n, uint32_t beyond, uint32_t max_tokens,
+                         uint32_t *len);
 /* conversation id's point (slots_put's back; 0: none), and all the tokens its state holds: what a load of it takes,
    though slots_find matched its point alone. 0 for no such id */
 uint32_t slots_back(const Slots *s, int64_t id);
