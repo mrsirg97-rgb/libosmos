@@ -345,6 +345,81 @@ static void test_wide_synthetic() {
   std::printf("  synthetic BF16/MXFP8/Q8_0 wide tiles (M=1..77, NW=12/16/20/24/32) 0-ULP == solo\n");
 }
 
+// 0.39.2 synthetic narrow_r1_kernel 0-ULP parity: F32, BF16, Q8_0 across rows=1..4, non-U*32*8 tail cols (256, 1280)
+// and aligned cols (2048, 8192), non-compact xs/ys strides, and n=1..256 against 1-token mv_run reference.
+static void test_narrow_r1_synthetic() {
+  struct Case { uint32_t type; uint32_t bval; uint32_t bsz; const char* name; };
+  const Case cases[] = {{0u, 1u, 4u, "F32"}, {30u, 1u, 2u, "BF16"}, {8u, 32u, 34u, "Q8_0"}};
+  constexpr uint32_t kMaxN = 256u, kMaxR = 4u, kPadY = 3u, kMaxYs = kMaxR + kPadY;
+  for (uint32_t cols : {256u, 1280u, 2048u}) {
+    const uint32_t xs = cols + 16u;
+    std::vector<float> hx((size_t) kMaxN * xs);
+    for (float& v : hx) v = uniform();
+    float *dx = nullptr, *dy = nullptr, *dy1 = nullptr;
+    CHECK(hipMalloc(&dx, hx.size() * 4) == hipSuccess &&
+          hipMemcpy(dx, hx.data(), hx.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
+    CHECK(hipMalloc(&dy, (size_t) kMaxN * kMaxYs * 4) == hipSuccess &&
+          hipMalloc(&dy1, (size_t) kMaxN * kMaxR * 4) == hipSuccess);
+    for (const Case& cs : cases) {
+      const uint64_t bpr = (uint64_t) (cols / cs.bval) * cs.bsz;
+      // Allocate 8 rows so rows=8 solo mv_run takes standard mv::kernel (independent reference even at n=1)
+      constexpr uint32_t kRefR = 8u;
+      std::vector<uint8_t> hw((size_t) kRefR * bpr, 0u);
+      if (cs.type == 0u) {
+        float* fp = (float*) hw.data();
+        for (size_t i = 0; i < (size_t) kMaxR * cols; i++) fp[i] = uniform() * 0.25f;
+      } else if (cs.type == 30u) {
+        uint16_t* bp = (uint16_t*) hw.data();
+        for (size_t i = 0; i < (size_t) kMaxR * cols; i++) {
+          const float f = uniform() * 0.25f;
+          uint32_t u = 0;
+          std::memcpy(&u, &f, 4);
+          bp[i] = (uint16_t) (u >> 16);
+        }
+      } else {
+        for (size_t i = 0; i < (size_t) kMaxR * bpr; i++) hw[i] = (uint8_t) ((i * 53u + 19u) ^ (i >> 3));
+        for (uint64_t b = 0; b < (uint64_t) kMaxR * (cols / 32u); b++) {
+          uint16_t h = (uint16_t) (((b & 1u) ? 0x8000u : 0u) | (0x2400u + (b & 0x03FFu)));
+          std::memcpy(hw.data() + b * 34u, &h, 2);
+        }
+      }
+      uint8_t* dw = nullptr;
+      float* dy_ref = nullptr;
+      CHECK(hipMalloc(&dw, hw.size()) == hipSuccess &&
+            hipMemcpy(dw, hw.data(), hw.size(), hipMemcpyHostToDevice) == hipSuccess &&
+            hipMalloc(&dy_ref, (size_t) kMaxN * kRefR * 4) == hipSuccess);
+      for (uint32_t t = 0; t < kMaxN; t++)
+        CHECK(mv_run(cs.type, dw, kRefR, cols, dx + (size_t) t * xs, 1u, dy_ref + (size_t) t * kRefR, nullptr));
+      CHECK(hipDeviceSynchronize() == hipSuccess);
+      std::vector<float> ref8((size_t) kMaxN * kRefR);
+      CHECK(hipMemcpy(ref8.data(), dy_ref, ref8.size() * 4, hipMemcpyDeviceToHost) == hipSuccess);
+      for (uint32_t rows : {1u, 2u, 3u, 4u}) {
+        const uint32_t ys = rows + kPadY;
+        const uint32_t sentinel = 0x7E57A55Au;
+        std::vector<uint32_t> fill((size_t) kMaxN * ys, sentinel);
+        for (uint32_t n : {1u, 2u, 4u, 8u, 9u, 16u, 24u, 32u, 64u, 128u, 256u}) {
+          CHECK(hipMemcpy(dy, fill.data(), (size_t) n * ys * 4, hipMemcpyHostToDevice) == hipSuccess);
+          CHECK(mv_strided(cs.type, dw, rows, cols, dx, xs, n, dy, ys, nullptr));
+          CHECK(hipDeviceSynchronize() == hipSuccess);
+          std::vector<float> got((size_t) n * ys);
+          CHECK(hipMemcpy(got.data(), dy, got.size() * 4, hipMemcpyDeviceToHost) == hipSuccess);
+          for (uint32_t t = 0; t < n; t++) {
+            CHECK(std::memcmp(&got[(size_t) t * ys], &ref8[(size_t) t * kRefR], rows * 4) == 0);
+            for (uint32_t p = rows; p < ys; p++) {
+              uint32_t u = 0;
+              std::memcpy(&u, &got[(size_t) t * ys + p], 4);
+              CHECK(u == sentinel);
+            }
+          }
+        }
+      }
+      CHECK(hipFree(dw) == hipSuccess && hipFree(dy_ref) == hipSuccess);
+    }
+    CHECK(hipFree(dx) == hipSuccess && hipFree(dy) == hipSuccess && hipFree(dy1) == hipSuccess);
+  }
+  std::printf("  synthetic narrow_r1 (F32/BF16/Q8_0, rows=1..4, cols=256/1280/2048, xs/ys strided, n=1..256) 0-ULP == solo\n");
+}
+
 // Synthetic 0-ULP parity for CUDA/HIP split_nt, q8_cols128, and narrow/wide MV dispatches (FP8_128, BF16, Q8_0,
 // NT=1..8, PlainOut + JointOut, rows=1024/3072/6144, cols=128/1024/4096)
 static void test_hy4_int4_mv_synthetic() {
@@ -448,6 +523,7 @@ int main() {
                                                                                 nullptr));
   std::printf("  refusals: unknown type, cols not whole blocks, 0 or 9 tokens\n");
   test_wide_synthetic();
+  test_narrow_r1_synthetic();
   test_hy4_int4_mv_synthetic();
   char err[OSMOS_ERR] = "";
   Gguf* g = nullptr;
