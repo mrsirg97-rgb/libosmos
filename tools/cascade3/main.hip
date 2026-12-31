@@ -43,7 +43,7 @@ std::unique_ptr<Model> open_model(const char *path, int cap, int copies)
   int64_t trained = 0;
   if (!ctx_kv || ctx_kv->type == GGUF_ARRAY || !gguf_int(ctx_kv, 0, &trained) || cap > trained)
     throw std::runtime_error("requested context exceeds model context");
-  // 1 GiB covers a chunk's buffers (under 128 MiB), allocation rounding and the runtime.
+  // 1 GiB covers a chunk's buffers (about 450 MiB), allocation rounding and the runtime.
   size_t free_bytes = 0, total_bytes = 0, need = (size_t(1) << 30) + Model::bytes(cap, copies);
   ok(hipMemGetInfo(&free_bytes, &total_bytes));
   for (size_t i = 0; i < g.get()->n_tensors; ++i)

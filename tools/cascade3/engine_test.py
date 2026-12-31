@@ -2,7 +2,7 @@
 osmos-api beside ENGINE.
 
   tokens     chats' text as the engine's tokenizer reads it: NVIDIA's ids
-  parity     a prompt read 1, 7 and 512 tokens at a time: the first step's logits bit for bit, the same tokens
+  parity     a prompt read 1, 7, 512 and 2048 tokens at a time: the first step's logits bit for bit, the same tokens
   reference  the 28-token prompt's logits against the NumPy forward (reference.py), every one within 0.01
   answers    Paris, a get_weather call, a label recalled past 900 tokens
   sessions   a kept prompt extended, replayed, evicted, RESET; one that leaves it read from the start
@@ -81,14 +81,16 @@ def parity():
     with tempfile.TemporaryDirectory() as tmp:
         for name, ids, new, want in (("paris", paris, 8, "Paris<|im_end|>"), ("call", call, 160, None),
                                      ("label", label, 12, "ORCHID<|im_end|>")):
-            runs = [once(ids, chunk, new, f"{tmp}/{name}{chunk}") for chunk in (512, 7, 1)]
-            assert runs[0] == runs[1] == runs[2], name + ": bits differ between chunks"
+            runs = [once(ids, chunk, new, f"{tmp}/{name}{chunk}") for chunk in (2048, 512, 7, 1)]
+            assert all(r == runs[0] for r in runs), name + ": bits differ between chunks"
             text = REF.text(runs[0][0])
             assert text == want if want else text.count("<function=get_weather>\n<parameter=city>\nParis\n") == 1, text
+        long = REF.ids({"messages": [recall("blue", 8000)]})
+        assert once(long, 2048, 8, f"{tmp}/long2048") == once(long, 512, 8, f"{tmp}/long512"), "long: bits differ between chunks"
         with open(f"{tmp}/ids", "w") as f:
             print(*paris, file=f)
         subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "reference.py"), MODEL,
-                        f"{tmp}/ids", f"{tmp}/paris512"], check=True, env=dict(os.environ, OPENBLAS_NUM_THREADS="4"))
+                        f"{tmp}/ids", f"{tmp}/paris2048"], check=True, env=dict(os.environ, OPENBLAS_NUM_THREADS="4"))
     print("parity, reference and answers: ok", flush=True)
 
 
@@ -111,9 +113,9 @@ def sessions():
     fresh = c.gen(long)
     assert REF.text(fresh[0]) == "MAPLE<|im_end|>" and fresh[1] == 0
     c.send("RESET"), c.line()
-    assert c.gen(long, stop_after=3)[2] == "cancel"
+    assert c.gen(long, stop_after=1)[2] == "cancel"
     again = c.gen(long)
-    assert again[0] == fresh[0] and 1024 <= again[1] < len(long) and again[1] % 512 == 0, again
+    assert again[0] == fresh[0] and 2048 <= again[1] < len(long) and again[1] % 2048 == 0, again
     assert c.gen(b, 64, stop_after=5)[2] == "cancel" and c.gen(b) == (other[0], len(b), other[2])
     print(f"cancel: ok, went on from {again[1]} of {len(long)}", flush=True)
 

@@ -15,5 +15,5 @@ constexpr int experts = 128, active = 6, width = 1856, shared_width = 3712;
 constexpr int kv = 256, head_dim = 128, taps = 4, eos = 11;
 constexpr int mamba_blocks = 23, attention_blocks = 6;
 constexpr int limit = CASCADE_MAX_CONTEXT;
-constexpr int max_chunk = CASCADE_MAX_CHUNK; // prompt rows a forward reads: past it the experts' weights are no longer the cost
+constexpr int max_chunk = CASCADE_MAX_CHUNK; // prompt rows a forward reads: MM_MAX_TOKENS, a product's most
 void validate(const Gguf *model);

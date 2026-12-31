@@ -267,6 +267,10 @@ void test_server_opts()
     const ServerOpts o = parse_server_opts(int(sizeof argv / sizeof *argv), argv);
     assert(o.model == "alt.gguf" && o.cap == 8192 && o.chunk == 256 && !o.cache_on);
   }
+  {
+    const char *argv[] = {"osmos-serve-cascade3", "--model", "m.gguf", "--max-context", "8192", "--max-tokens", "2048"};
+    assert(parse_server_opts(int(sizeof argv / sizeof *argv), argv).chunk == 2048 && max_chunk == 2048);
+  }
   // Fail-closed refusals
   assert(opts_refuses({"e", "--max-context", "8192"}));                                        // missing --model
   assert(opts_refuses({"e", "--model", "m.gguf"}));                                            // missing --max-context
@@ -274,7 +278,7 @@ void test_server_opts()
   assert(opts_refuses({"e", "--model", "m.gguf", "--max-context", "-1"}));                     // neg ctx
   assert(opts_refuses({"e", "--model", "m.gguf", "--max-context", "1048577"}));                // over limit
   assert(opts_refuses({"e", "--model", "m.gguf", "--max-context", "8192x"}));                  // trailing junk
-  assert(opts_refuses({"e", "--model", "m.gguf", "--max-context", "8192", "--max-tokens", "513"})); // > max_chunk
+  assert(opts_refuses({"e", "--model", "m.gguf", "--max-context", "8192", "--max-tokens", "2049"})); // > max_chunk
   assert(opts_refuses({"e", "--model", "m.gguf", "--max-context", "8192", "--max-tokens", "0"}));
   assert(opts_refuses({"e", "--model", "m.gguf", "--max-context", "8192", "--parallel", "2"}));
   assert(opts_refuses({"e", "--model", "m.gguf", "--max-context", "8192", "--eos", "12"}));
