@@ -16,19 +16,6 @@ __global__ void embed(const byte_t *w, const int *ids, float *x)
   const byte_t *b = w + (size_t(ids[blockIdx.y]) * (hidden / 32) + i / 32) * 34;
   x[blockIdx.y * hidden + i] = __half2float(*(const __half *)b) * int(((const signed char *)b)[2 + i % 32]);
 }
-// The router's scores: FP32 weights, a wave a row.
-__global__ void gate(const float *w, const float *x, float *y)
-{
-  const int row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, lane = threadIdx.x % 32;
-  w += row * hidden;
-  x += blockIdx.y * hidden;
-  float a = 0;
-  for (int i = lane; i < hidden; i += 32)
-    a = fmaf(w[i], x[i], a);
-  a = sum32(a);
-  if (!lane)
-    y[blockIdx.y * experts + row] = a;
-}
 __global__ void rms(const float *x, const float *w, float *y, int n, int ng = 1)
 {
   int j = threadIdx.x;

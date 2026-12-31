@@ -10,6 +10,7 @@
 extern "C"
 {
 #include "osmos/gpu/mm.h"
+#include "osmos/gpu/mv.h"
 #include "osmos/gpu/ops.h"
 #include "osmos/model/qtype.h"
 #include "osmos/run/engine.h"
@@ -219,7 +220,8 @@ private:
   }
   void moe(int n)
   {
-    gate<<<dim3(experts / 4, n), 128>>>(floats("ffn_gate_inp.weight"), y.get(), scores.get());
+    if (!mv_strided(QTYPE_F32, at("ffn_gate_inp.weight"), experts, hidden, y.get(), hidden, n, scores.get(), experts, nullptr))
+      throw std::runtime_error(prefix + "ffn_gate_inp: the router was not launched");
     select_routes<<<n, 32>>>(scores.get(), floats("exp_probs_b.bias"), index.get(), coef.get());
     if (!routed.run(at("ffn_up_exps.weight"), at("ffn_down_exps.weight"), index.get(), y.get(), a.get(), b.get(), n, overflow()))
       throw std::runtime_error(prefix + "ffn_exps: the experts were not launched");
