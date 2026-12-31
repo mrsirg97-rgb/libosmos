@@ -155,8 +155,10 @@ def driver(sys_root="/sys", header="/opt/rocm/include/rocm-core/rocm_version.h")
     return OK, f"amdgpu loaded, kernel {os.uname().release}, ROCm {v or '(no rocm_version.h under /opt/rocm)'}"
 
 
-def compiler(rocm_dir=None, exists=os.path.exists, versions=host.hipcc_versions):
+def compiler(rocm_dir=None, exists=None, versions=None):
     """the hipcc a build here would run ($ROCM's): too old a clang fails, HIP under the README's a note"""
+    exists = os.path.exists if exists is None else exists
+    versions = host.hipcc_versions if versions is None else versions
     hipcc = os.path.join(rocm_dir or host.ROCM, host.TOOLS["hipcc"])
     if not exists(hipcc):
         return NOTE, f"no {hipcc}: a build needs {host.FIX['hipcc']}"
@@ -191,7 +193,7 @@ def run(models):
     """every check in order: host.py's (ok or FAIL), then these"""
     checks = [(OK if ok else FAIL, why) for ok, why in (host.gpu(), host.gpu_memory())]
     checks += [driver(), compiler(), power(), memory(), tmp(), direct(models), ssd(models), network()]
-    tl = host.tools(True, True)
+    tl = host.tools(True, True, check_compiler=False)
     checks.append((OK if tl[0] else NOTE, tl[1]))
     checks.append(npu())
     return checks

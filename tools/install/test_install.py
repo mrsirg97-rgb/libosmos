@@ -2461,6 +2461,9 @@ class Host(unittest.TestCase):
         for new in (host.CLANG_MIN, 24, 31):
             self.assertTrue(run(new)[0], new)
         self.assertTrue(host.tools(True, False, which, rocm, rocm_dir="/usr", versions=lambda p: ((7, 1), 20))[0])  # --no-build
+        # --doctor checks compiler() on its own line: check_compiler=False skips re-probing / double-reporting
+        self.assertTrue(host.tools(True, True, which, rocm, rocm_dir="/usr",
+                                   versions=lambda p: self.fail("ran compiler check twice"), check_compiler=False)[0])
 
     def test_compiler_version_as_each_rocm_prints_it(self):
         for text, want in (("HIP version: 7.1.52802-9999\nclang version 20.0.0.rocm\n", ((7, 1), 20)),
@@ -2786,6 +2789,33 @@ class Doctor(unittest.TestCase):
         level, why = doctor.npu(release="7.4.0", devices=[], libs=[], header=hdr)
         self.assertEqual(level, doctor.NOTE)
         self.assertIn("no NPU", why)
+
+    def test_run_reports_old_clang_once(self):
+        calls = []
+        def fake_ver(p):
+            calls.append(p)
+            return (7, 1), 20
+        ok_host = lambda *a, **kw: (True, "ok")  # noqa: E731
+        ok_doc = lambda *a, **kw: (doctor.OK, "ok")  # noqa: E731
+        with mock.patch.object(host, "gpu", ok_host), \
+                mock.patch.object(host, "gpu_memory", ok_host), \
+                mock.patch.object(host, "hipcc_versions", fake_ver), \
+                mock.patch.object(host.shutil, "which", lambda n: f"/usr/bin/{n}"), \
+                mock.patch.object(host.os.path, "exists", lambda p: p.endswith("/bin/hipcc")), \
+                mock.patch.object(doctor, "driver", ok_doc), \
+                mock.patch.object(doctor, "power", ok_doc), \
+                mock.patch.object(doctor, "memory", ok_doc), \
+                mock.patch.object(doctor, "tmp", ok_doc), \
+                mock.patch.object(doctor, "direct", ok_doc), \
+                mock.patch.object(doctor, "ssd", ok_doc), \
+                mock.patch.object(doctor, "network", ok_doc), \
+                mock.patch.object(doctor, "npu", ok_doc):
+            checks = doctor.run("/models")
+        clang_lines = [(lvl, why) for lvl, why in checks if "clang 20" in why]
+        self.assertEqual(len(clang_lines), 1, checks)
+        self.assertEqual(clang_lines[0][0], doctor.FAIL)
+        self.assertIn((doctor.OK, "the tools: git, make, gcc, hipcc, hf"), checks)
+        self.assertEqual(len(calls), 1)
 
 
 class Rig(unittest.TestCase):

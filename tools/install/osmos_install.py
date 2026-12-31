@@ -541,7 +541,7 @@ def run():
     if not check(host.disk(a.models, fetch_bytes(m, fetch_ids, a.models), copy_b)):
         raise SystemExit("not enough disk")
     if not check(host.tools(bool(fetch_ids), not a.no_build)):
-        raise SystemExit("a tool missing: the line above says which")
+        raise SystemExit("a tool missing or too old: the line above says why")
     if a.dry_run:
         return 0
     if not a.no_build:

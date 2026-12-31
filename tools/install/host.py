@@ -150,13 +150,16 @@ def clang_ok(hipcc, clang):
     return True, f"{hipcc}: clang {clang}"
 
 
-def tools(download, build=True, which=shutil.which, exists=os.path.exists, rocm_dir=None, versions=hipcc_versions):
+def tools(download, build=True, which=None, exists=None, rocm_dir=None, versions=None, check_compiler=True):
+    which = shutil.which if which is None else which
+    exists = os.path.exists if exists is None else exists
+    versions = hipcc_versions if versions is None else versions
     need = dict(TOOLS if build else {}, **(HF if download else {}))
     rocm = rocm_dir or ROCM
     missing = [n for n, at in need.items() if not (exists(os.path.join(rocm, at)) if at else which(n))]
     if missing:
         return False, "missing: " + "; ".join(f"{n} ({FIX[n]})" for n in missing)
-    if build:
+    if build and check_compiler:
         hipcc = os.path.join(rocm, TOOLS["hipcc"])
         ok, why = clang_ok(hipcc, versions(hipcc)[1])
         if not ok:
