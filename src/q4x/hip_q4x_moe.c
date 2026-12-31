@@ -406,9 +406,15 @@ bool q4x_moe_shared(Q4xForward *f, const Q4xLayer *L, uint32_t n)
       f->sh_w4_ready = true;
     return ok;
   }
-  /* Verify-sized (n = 17..64) shared expert on s2: fuse sh_gate + sh_up + SwiGLU directly from read-only b.x16 into
-     b.x16b (sized to MM_SILU_MAX_TOKENS * max(sff, hc_rank)), skipping F32 b.shg/b.shu round-trips & q4x_swiglu. */
-  if (side_stream && n > MM_TILE && sh_down_mm && (!f->recur || !f->visit) && shg_ty == shu_ty &&
+  /* Decode/verify (n = 1..64 on HIP via tile_swiglu_kernel, n = 17..64 on CUDA) shared expert on s2: fuse sh_gate +
+     sh_up + SwiGLU directly from read-only b.x16 into b.x16b (sized to MM_SILU_MAX_TOKENS * max(sff, hc_rank)),
+     skipping F32 b.shg/b.shu round-trips & q4x_swiglu. */
+#ifdef __HIP_PLATFORM_AMD__
+  const bool side_fused_n = true;
+#else
+  const bool side_fused_n = n > MM_TILE;
+#endif
+  if (side_stream && side_fused_n && sh_down_mm && (!f->recur || !f->visit) && shg_ty == shu_ty &&
       q4x_mm_takes(f, L->sh_gate, sff, D, D, sff) && mm_swiglu_x16_ok(shg_ty, sff, D))
   {
     const bool ok = mm_tokens_swiglu_x16(shg_ty, q4x_dev(f, L->sh_gate), q4x_dev(f, L->sh_up), sff, D, b->x16, n,

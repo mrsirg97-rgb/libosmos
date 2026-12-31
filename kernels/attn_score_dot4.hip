@@ -83,6 +83,12 @@ __device__ inline int dot4_span(uint32_t g) {  // a slot's (row's) coded blocks'
 #if defined(__CUDACC__)
 // Out-of-line cold fallback for rare spread > kDSpread / NaN scales: keeps hot dp4a path under 128 regs (0 spills).
 __device__ __noinline__ float dot4_fallback_row(const float* __restrict__ qr, const uint8_t* __restrict__ kr) {
+#else
+// On AMDGPU, any non-inlined device call forces an ABI callee-save stack frame (80..848 B scratch); keep both
+// dot4_fallback_row and index_score_dot4_body always_inline so every index_score_dot4* kernel compiles with 0 spills.
+__device__ __attribute__((always_inline)) inline float dot4_fallback_row(const float* __restrict__ qr,
+                                                                         const uint8_t* __restrict__ kr) {
+#endif
   float sum = 0.0f;
   for (uint32_t d = 0; d < (uint32_t) kDHd; d += 4) {
     const f4 kv4 = kv::load4(KV_FP4_POW2, kr, kDHd, d);
@@ -90,14 +96,13 @@ __device__ __noinline__ float dot4_fallback_row(const float* __restrict__ qr, co
   }
   return sum;
 }
-#endif
 
 // TOK a block's tokens: 4, or 1 (decode's step: its tiles 256 rows - a thread's two groups rows g * 128 +
 // tp * 64 + tx * 4 .. where the 4-token tile has them its 2 tokens: at one token that tile 3/4 idle). GATHER (masked
 // layers past 16K): scores only the kept blocks' rows listed per token (TOK == 1, NT == 1). every element summed the
 // same way, so the same bits
 template <int NT, int TOK, bool GATHER = false>
-__device__ inline void index_score_dot4_body(
+__device__ __attribute__((always_inline)) inline void index_score_dot4_body(
     const float* __restrict__ q, const uint8_t* __restrict__ keys, const float* __restrict__ w,
     const int32_t* __restrict__ pos, uint32_t ratio, uint32_t heads, uint32_t n_tok, float* __restrict__ score,
     uint32_t stride, uint32_t* __restrict__ fallbacks, const int32_t* __restrict__ block_table = nullptr,
@@ -312,16 +317,7 @@ __device__ inline void index_score_dot4_body(
             if (!bq[at] && !*(const uint32_t*) bk[rc] && dot4_exact(gq[at], *(const uint32_t*) gk[rc])) continue;
             const float* qr = q + ((uint64_t) t * heads + h) * kDHd;  // index_score_kernel's sum
             const uint8_t* kr = keys + phys_row(r, block_table, page_shift) * kRowBytes;
-#if defined(__CUDACC__)
             acc[tt][a][c] = dot4_fallback_row(qr, kr);
-#else
-            float sum = 0.0f;
-            for (uint32_t d = 0; d < (uint32_t) kDHd; d += 4) {
-              const f4 kv4 = kv::load4(KV_FP4_POW2, kr, kDHd, d);
-              for (int x = 0; x < 4; x++) sum = __fadd_rn(sum, __fmul_rn(qr[d + x], kv4[x]));
-            }
-            acc[tt][a][c] = sum;
-#endif
             if (fallbacks) atomicAdd(fallbacks, 1u);
           }
     }

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """tools/serve/session_bench.py - a recorded agent session replayed through a pack's osmos-api, step by step.
 
-    python3 tools/serve/session_bench.py --fixture rig-resume-oneshot.json --config ~/Models/osmos/<pack> \\
+    python3 tools/serve/session_bench.py --config ~/Models/osmos/<pack> [--fixture recorded.json] \\
         [--api bin/osmos-api] [--max-tokens 192] [--steps 0] [--fast] [--twice] [--plain] [--sampled] \\
         [--answers OUT.json] [--against BASE.json]
 
@@ -20,6 +20,7 @@ import time
 import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import bench_text  # noqa: E402
 from drive import gpu_mib, install_signal_cleanup, load_pack_config, pct  # noqa: E402
 
 SEED = 180  # --sampled: step i draws under seed SEED + i
@@ -38,8 +39,8 @@ class Api:
             cfg.update(settings)
             cfg["slots"] = dict(cfg.get("slots") or {}, dir=os.path.join(self.dir, "slots"))
             if plain:
-                cfg.pop("drafter", None)
-                cfg.pop("drafter_feature", None)
+                for k in ("drafter", "drafter_feature", "draft_widths", "draft_max", "draft_cum"):
+                    cfg.pop(k, None)
             self.cfg = os.path.join(self.dir, "osmos.json")
             with open(self.cfg, "w", encoding="utf-8") as f:
                 json.dump(cfg, f)
@@ -193,6 +194,13 @@ def replay(fx, api, max_tokens, steps, sampled):
     return rows
 
 
+def lost_steps(rows, own):
+    """Steps that read their conversation again: back past the turn before the last, or in a recording of one's own,
+    where a template may drop old thinking, with nothing reused at all."""
+    return [r["step"] for i, r in enumerate(rows) if i
+            and r["cached"] < (rows[i - 2]["prompt"] - 1 if i > 1 and not own else 1)]
+
+
 def report(rows, wall, mem0, mem1):
     n = len(rows)
     print(f"  steps {n}; wall {wall:.1f} s; GPU memory {mem0} -> {mem1} MiB")
@@ -210,7 +218,7 @@ def report(rows, wall, mem0, mem1):
 def main():
     install_signal_cleanup()
     ap = argparse.ArgumentParser(description="Replay a recorded agent session through osmos-api and verify bit-exactness.")
-    ap.add_argument("--fixture", required=True)
+    ap.add_argument("--fixture", help="a recorded session (default: the shipped coding session)")
     ap.add_argument("--config", required=True, help="pack dir or osmos.json")
     ap.add_argument("--api", default="bin/osmos-api")
     ap.add_argument("--port", type=int, default=0, help="HTTP port (default 0: kernel-assigned ephemeral port)")
@@ -227,8 +235,11 @@ def main():
     ap.add_argument("--packs", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "install", "packs.json"))
     a = ap.parse_args()
 
-    with open(a.fixture, encoding="utf-8") as f:
-        fx = json.load(f)
+    if a.fixture:
+        with open(a.fixture, encoding="utf-8") as f:
+            fx = json.load(f)
+    else:
+        fx = json.loads(bench_text.read("session-code.json"))
     n_steps = a.steps if a.steps else (8 if a.fast else 0)
     prefix = bool(n_steps and n_steps < len(fx["steps"]))
     steps = fx["steps"][:n_steps] if n_steps else fx["steps"]
@@ -260,6 +271,10 @@ def main():
         report(rows, time.monotonic() - t0, mem0, mem1)
         results[name] = rows
         ok &= all(r["parsed"] for r in rows)
+        lost = lost_steps(rows, bool(a.fixture))
+        if lost:
+            print(f"  CONVERSATION READ AGAIN at steps {lost}: its prompt's point not kept or not taken")
+            ok = False
     for name in ("again", "plain"):
         if name in results:
             same = sum(x["answer"] == y["answer"] for x, y in zip(results["replay"], results[name]))
@@ -282,7 +297,7 @@ def main():
                        "answer_version": 2,
                        **{k: [r["answer"] for r in v] for k, v in results.items()}}, f, indent=0)
         print(f"  answers saved: {a.answers}")
-    print("every step answered and parsed" + (" and as asked" if a.against or a.twice or a.plain else "")
+    print("every step answered, parsed and continued" + (" and as asked" if a.against or a.twice or a.plain else "")
           + ("" if ok else " - NOT ALL (see above)"))
     return 0 if ok else 1
 

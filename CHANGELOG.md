@@ -1,5 +1,76 @@
 # Changelog
 
+## [0.39.2]: Strix Halo Low-Power & Multi-Stream Efficiency Pass Across All 8 Families — Zero-Spill HIP Kernels, LFM3 Drafted `+17–18%` at `S=4/8`, Conversation Reuse Fixes, Reproducible Benchmarks & Split `140W` / `70W` Tables
+
+HIP (`gfx1151`) low-power and multi-stream efficiency release targeting kernel register spills, narrow-batch SwiGLU fusion, launch overhead, stream overlap, and multi-lane drafting efficiency across all 8 `libosmos` model families. The new kernels are HIP only. Shared `hy4`, `ds4` and `m5` code that CUDA also runs did change (`hy4`'s `s2` overlap, `ds4`'s `fwd_mat_group` and VRAM reserve, `m5`'s 16-row screen cap). **100% 0-ULP bit-exact parity** holds across stream counts (`S=1/2/4/8`), `plain == drafted`, `140W == 70W`, and `v0.39.1` reference hashes (`0` token diffs, `0` leaked GPU bytes).
+
+### Kernel & Per-Family Changes
+
+- **HIP `n <= 64` fused `tile_swiglu_kernel` & `<1,2,2,4>` `gemm_swiglu` (`kernels/{mm.h,mm.hip}`, `tests/gpu/test_mm_gpu.hip`):**
+  - Added HIP `n <= 64` `tile_swiglu_kernel` (including sequential 4-block `wg` then `wu` sweeps for `Q8_0`, `-18.3%` kernel time, `0` spills) and `Q8_0`/`Q4_0` `<1,2,2,4>` `gemm_swiglu` specializations, eliminating intermediate F32 gate/up round-trips on narrow batches.
+- **HIP `narrow_r1_kernel` & `q4x` shared SwiGLU fusion (`kernels/{mv.h,mv.hip}`, `src/q4x/hip_q4x_moe.c`, `tests/gpu/test_mv_gpu.hip`):**
+  - Added HIP `narrow_r1_kernel` for `rows <= 4` and fused `n <= 16` `q4x` shared-expert SwiGLU, lifting `qwen4-35b-a3b-fp8` by `+1.0–2.1%` (`140W`).
+- **Zero-spill HIP `fa_split_many`, `group_ct<1>` routing & `ink2` `n >= 1` fused SwiGLU (`kernels/{attn_core.hip,attn_core_kernel.h,mm.hip}`, `src/ink2/hip_ink2_moe.c`, `tests/gpu/{test_attn_core_gpu,test_ink2_safety_gpu}.hip`):**
+  - Eliminated 24/25 `fa_split_many_kernel` spills (`kQHalf = !kQLds`: `25/66` max `112 B` → `1/54` max `8 B`), enabled `group_ct<1>` routing, and extended `ink2` fused SwiGLU to `n >= 1`.
+  - `inkling-2-mini` at `140W`, both releases built with one compiler: plain `98.0 → 101.3 tok/s` and drafted `134.2 → 138.5 tok/s` at `S=8` (`+3%`), level at `S=1`.
+- **`hy4` scope-owned `s2` shared-expert overlap & mid-step Engram SSD pacing (`src/hy4/{hy4_impl.h,hip_hy4_{engram,make,mat,mgpu,moe,resident,step}.c}`, `tests/gpu/test_hy4_safety_gpu.hip`):**
+  - Added scope-owned secondary stream (`s2`) overlapping the `hy4` shared expert with routed MoE work (`95.5%` overlap) and `n >= 8` mid-step Engram SSD pacing (`eg_pace_ev`, unified memory only) (`+0.6–1.4%`, `140W`).
+- **Zero-spill HIP `ds4` dot4/indexer, `fwd_mat_group` batching & error-path `s2` drain (`kernels/{attn_score_dot4.hip,attn_score.hip,attn_core_latent.h,mm.h}`, `src/ds4/{ds4_impl.h,hip_ds4_{attn,ffn,mat}.c}`, `tests/gpu/test_ds4_safety_gpu.hip`):**
+  - Marked `index_score_dot4_body`, HIP `dot4_fallback_row`, `index_score_body`, and `attn_ds4` body helpers `always_inline` on HIP (preserving CUDA `__noinline__`) to remove AMDGPU ABI callee-save stack frames: **`12/12` spilling `attn_score_dot4` kernels (up to `748 B`) → `0/12` (`0 B`)** (`-31%` on `index_score_dot4<1,1>`, VGPRs `256 → 176` on `<8,4>`) and **`3/5` spilling `attn_score` kernels (up to `96 B`) → `0/5` (`0 B`)**.
+  - Added `fwd_mat_group` in `hip_ds4_mat.c` merging `BF16` `comp_kv + comp_gate + ix_proj` via `mv_slabs` to cut launches/token, and drained `f->s2` on error paths. `W4A4` groups go to the kernel at most 4 at a time.
+  - On discrete GPUs each stage now reserves VRAM for the lanes it was started with, not a guess from its layer count.
+- **`lfm3` HIP `draft_max_lanes` + opt-in `draft_widths` & `m5` `Q8_0` screen cap (`include/osmos/lfm3/forward.h`, `src/lfm3/hip_lfm3_draft_make.c`, `src/run/hip_engine_lfm3.c`, `src/m5/hip_m5_head.c`, `tests/gpu/{test_lfm3_safety_gpu,test_m5_head_gpu}.hip`):**
+  - Added `lfm3_draft_max_lanes` (on unified HIP non-int4 DFlash2: `2` streams on `Q4_0`, `4` on `Q8_0`, overridden by `--draft-max`, `--draft-cum` or `--draft-widths`) and opt-in `lfm3_draft_widths` (stays opt-in via `--draft-widths` / `"draft_widths": true`), so `osmos1.7b-q4` no longer loses speed to its drafter at `S=4/8`: `501 / 656 → 584 / 775 tok/s` (`+17%` / `+18%`, `140W`, one compiler). Above the cap no stream drafts, so these are plain decode speeds. `S=1/2` draft as before.
+  - The `Q8_0` cap trades prose for code. At `70W`, 512 decoded: code gains `+18%` / `+13%` over plain at `S=3/4` (`352` / `425 tok/s`); prose runs level with plain while every stream answers (`306` / `371 tok/s`), but its last stream ends about `8%` / `10%` later.
+  - Raised `m5_head_defer` `Q4_0` screening cap for `Q8_0` heads from `12` to `16` rows (exact `wide_kernel` tile boundary); `nemochonk-nano --q8-dense` decodes at the same speed as before (within `0.2%`).
+- **`q4x` CUDA graph 9-token (`Q4X_CTRL_MAX_LEN = 9`) fix (`include/osmos/gpu/q4x_ops.h`, `src/q4x/{q4x_impl.h,hip_q4x_layers.c}`, `kernels/{q4x_ssm,q4x_qsa}.hip`, `tests/gpu/test_q4x_ctrl_gpu.hip`):**
+  - Fixed a pre-existing `v0.37.1` CUDA graph bug where `Q4X_GRAPH_MAX_LEN = 9u` (1 root + 8 inline MTP drafts) exceeded `ssm_prep_ctrl_kernel`'s `kConvRun = 8` loop (silently leaving token 8 uncomputed in warm graphs when all 8 drafts accepted) and `q4x_ix_pick_ctrl`'s `kOneTok = 8` cap (disabling graphs on sparse verify). Added `Q4X_CTRL_MAX_LEN = 9u`, `max_len` dispatch on both `*_ctrl` kernels (`kConvRun = 8` / `kOneTok = 8` unchanged for eager/HIP), and 9-token poisoned-scratch graph replay + fail-closed checks in `test_q4x_ctrl_gpu`.
+- **Docs & Charts (`README.md`, `tools/docs/make_charts.py`, `docs/charts/{low_power_70w,multi_stream_scaling,blackwell_scaling,blackwell_session}-{light,dark}.png`):**
+  - Split AMD Strix Halo benchmarks into **Performance (140W)** and **Low Power (70W)** sections with new 8-family `70W` scaling, speed-retention, and `J/tok` charts, refreshed the **NVIDIA Blackwell (`1× & 2× RTX 5090`)** multi-stream decode and 9-step coding session tables/charts on the shipped `tools/serve/workload/` suite, and added a collapsible catalog of all 21 installable packs.
+
+### Draft Limits in a Pack (`tools/api/{config.h,config_read.c,config_argv.c}`, `tests/test_api_safety.c`)
+
+- `osmos-api` takes `draft_max` and `draft_cum` from `osmos.json`, as the benchmarks already did, and starts the engine with them ([#192](https://github.com/mrsirg97-rgb/libosmos/pull/192), thanks to `@mdad-elec`). Absent or `0`: as before. Bad values, no drafter, or `draft_widths` set too: refused when the pack is read.
+- Either also lifts `osmos1.7b`'s new stream cap. `session_bench.py --plain` drops both with the drafter.
+
+### Conversation Reuse (`tools/serve/{conv_read,conv,kv_sched}.c`, `src/serve/slots*.c`)
+
+- Fixed a regression from `v0.34.3`: where prompts and decode share one math, no point was kept at a prompt's end, so a reply sent back changed (thinking dropped, edited, asked for anew) read the whole conversation again on `qwen4-35b-a3b-fp8`. Answers were never wrong, only late. `muse-glimmer-1.5` had the same after a reply longer than its prompt step.
+- The point is now kept with no extra step: a token back where the family can, else at the prompt's end. Packs with two maths keep their path.
+- A conversation set aside while another used its lane was stored with its reply but not its point, so a reply changed on return was read whole too. The point is now stored with it, in RAM and in the slot folder; an exact reply still goes on from its end. First token after a swap, reply changed, about 3K tokens: `muse-glimmer-1.5` `4.9 → 0.23 s`, `qwen4-35b-a3b-fp8` `1.46 → 0.11 s`. Slot folders from earlier versions stay readable; an earlier version drops the ones written with a point and reads those conversations again.
+- `session_bench.py` fails when a step reads its conversation again.
+- A kept conversation too long for the context or the KV pool is passed over, so a warm lane is not given up for it. One whose position does not match its tokens is refused and the prompt read.
+
+### A Tool Call Nobody Offered (`tools/api/{reply,chat,anthropic,request,dialect,answer}.c`, `tests/api/test_api.py`)
+
+- With no tools in the request, a model could still try a call (an agent log pasted into a chat does it), and one that was not well formed failed the whole answer: a `500`, or an error at the stream's end. The answer now ends normally with the text said before the call, on both endpoints and all 9 families; the call itself is left out and logged.
+- Still an error: tools offered, `response_format` set, a call with nothing said before it, any other break of the format, before the call too (what was said is parsed on its own first). Muse's error for a call without its wrapper now says "tool call", not "answer".
+
+### Reproducible Benchmarks (`tools/serve/{bench_text,decode_bench,throughput_bench,agent_bench,session_bench}.py`, `tools/serve/workload/`)
+
+- The benchmarks now ship what they read: code from this repo at `v0.39.1`, original prose, and a 9-step coding session, checked against `manifest.json` and tokenized by the pack's own model. The old default was a directory of token ids outside the repo.
+- `decode_bench.py` reports drafted speed on code and on prose, names streams that stop early, and records the osmos version, compilers, HIP runtime, settings and text hash in `--json`. Hashes are keyed `code.N` / `prose.N`; `--prompts <dir>` keeps the old text and keys.
+
+### Verification (AMD Strix Halo `gfx1151`, `v0.39.1 → v0.39.2`)
+
+- **Tokens:** all 8 families the same as `v0.39.1`, plain and drafted, at `S=1/4/8`, `140W` and `70W`: `0` diffs.
+- **Speed (`140W`, `decode_bench.py`, 2K / 128, both releases built with one compiler, clang 24, tok/s to the last stream's end):**
+
+  | Pack (family) | Plain `S=1 / 4 / 8` | Drafted `S=1 / 4 / 8` |
+  | --- | ---: | ---: |
+  | `osmos1.7b-q4` (`lfm3`) | `+0.1 / 0.0 / +0.2%` | `-0.1 / +21.9 / +27.1%` (not drafting above 2) |
+  | `osmos1.7b-q8` (`lfm3`) | `0.0 / -0.1 / +0.1%` | `+0.1 / +0.2 / +29.0%` (not drafting above 4) |
+  | `minicpm5` (`mc5`) | `+0.5 / +0.6 / 0.0%` | `+0.5 / +0.6 / +0.5%` |
+  | `nemochonk-nano --q8-dense` (`m5`) | `-0.1 / -0.2 / 0.0%` | `0.0 / 0.0 / +0.2%` |
+  | `qwen4-35b-a3b-fp8` (`q4x`) | `+1.0 / +2.1 / +1.5%` | `+2.1 / +1.8 / +1.2%` |
+  | `inkling-2-mini` (`ink2`) | `+0.4 / +2.5 / +3.3%` | `+1.0 / +2.3 / +2.8%` |
+  | `muse-glimmer-1.5` (`mg`) | `-0.1 / -0.2 / -0.3%` | `0.0 / -0.1 / -0.1%` |
+  | `osmos-evo-1214-s --q5k-dense` (`ds4`) | level | level |
+  | `hy4.1-flash` (`hy4`) | `+1.3 / +0.6 / +1.3%` | `+1.4 / +1.2 / +0.9%` |
+
+- **The compiler counts:** ROCm 10.1 (clang 24) decodes `osmos1.7b-q4` plain about `10%` slower at `S=8` than ROCm 10.0 (clang 23), same tokens. Compare releases built with one compiler.
+- **Suites:** `make tests`, ASan + UBSan, TSan, API tests (`305` run, `28` skipped), full GPU suite (`140` passed, `0` failed, `37` skipped). New GPU cases for `fwd_mat_group` and `Q5_KR` SwiGLU, each checked to fail when the code behind it is broken.
+- **NVIDIA Blackwell (`1× & 2× RTX 5090`, `sm_120`, CUDA 13.0 + Clang 20):** full `make cuda-tests` (`0` failed, incl. 9-token `test_q4x_ctrl_gpu`), 3-model live Qwen4 0-ULP check (`osmos35b` Q8/BF16 dense + `qwen4-35b-a3b-fp8` 2×: `plain == default == d7 == d8`), and all 13 `decode_bench.py` + 12 `session_bench.py` Blackwell packs on the shipped `tools/serve/workload/` (`0` hash diffs, `9/9` parsed, `9/9` continued in place, `100%` bit-exact across `plain == drafted` and `1× == 2×` GPU).
 ## [0.39.1]: NPU Linux 7.4 `amdxdna` `-EFAULT` Diagnostics & Imported DMA-BUF Pre-Faulting
 
 Addresses [#188](https://github.com/mrsirg97-rgb/libosmos/issues/188) (thanks to `@nackenlanger` for reporting the Linux 7.4 NPU `-EFAULT` failure and tracking down the upstream `amdxdna` commits `df4d5352063a`, `e32e83a6c5ec`, and `amd/xdna-driver#1915`):

@@ -92,12 +92,12 @@ static bool make_ram_space_before_put(Slots *s, const int32_t *tokens, uint32_t 
 
 bool slots_keeps(const Slots *s, uint32_t n) { return s && n > 0 && n >= s->o.min_tokens; }
 
-bool slots_put(Slots *s, const int32_t *tokens, uint32_t n, void *state, uint64_t bytes, bool *kept,
+bool slots_put(Slots *s, const int32_t *tokens, uint32_t n, void *state, uint64_t bytes, uint32_t back, bool *kept,
                char err[OSMOS_ERR])
 {
   if (kept)
     *kept = false;
-  if (!s || !tokens || !n || !state || !bytes)
+  if (!s || !tokens || !n || !state || !bytes || back >= n)
     return free(state), slots_fail(err, "no store, tokens or state");
   slots_async_reap(s);
   const bool past_ram = bytes > s->o.ram_bytes; /* RAM could not hold it alone: the folder's, or not kept */
@@ -105,7 +105,7 @@ bool slots_put(Slots *s, const int32_t *tokens, uint32_t n, void *state, uint64_
     return free(state), true;
   char name[SLOTS_NAME_CAP];
   slots_name_of(s, tokens, n, name);
-  Entry e = {malloc((uint64_t)n * sizeof *tokens), n, state, NULL, bytes, slots_stamp(s), {0}};
+  Entry e = {malloc((uint64_t)n * sizeof *tokens), n, state, NULL, bytes, slots_stamp(s), back, {0}};
   if (!e.tokens || !slots_grow(s))
     return free(e.tokens), free(state), slots_fail(err, "out of memory");
   memcpy(e.tokens, tokens, (uint64_t)n * sizeof *tokens);
@@ -133,24 +133,40 @@ bool slots_put(Slots *s, const int32_t *tokens, uint32_t n, void *state, uint64_
   return true;
 }
 
-int64_t slots_find(const Slots *s, const int32_t *prompt, uint32_t n, uint32_t beyond, uint32_t *len)
+/* whether prompt goes on from e's first k tokens (O(1) endpoint reject before scanning long prefixes) */
+static bool starts_with(const Entry *e, uint32_t k, const int32_t *prompt)
+{
+  return e->tokens[k - 1] == prompt[k - 1] && e->tokens[0] == prompt[0] &&
+         !memcmp(e->tokens, prompt, (uint64_t)k * sizeof *prompt);
+}
+
+int64_t slots_find_under(const Slots *s, const int32_t *prompt, uint32_t n, uint32_t beyond, uint32_t max_tokens,
+                         uint32_t *len)
 {
   int64_t best = -1;
+  uint32_t got = beyond;
   for (uint32_t i = 0; s && prompt && i < s->n; i++)
   {
     const Entry *e = &s->e[i];
-    if (e->n > n || e->n <= beyond || (best >= 0 && e->n <= s->e[best].n))
+    if (e->n > max_tokens)
       continue;
-    /* O(1) endpoint reject before scanning long prefixes */
-    if (e->tokens[e->n - 1] != prompt[e->n - 1] || e->tokens[0] != prompt[0])
-      continue;
-    if (!memcmp(e->tokens, prompt, (uint64_t)e->n * sizeof *prompt))
-      best = i;
+    if (e->n <= n && e->n > got && starts_with(e, e->n, prompt))
+      best = i, got = e->n;
+    else if (e->back <= n && e->back > got && starts_with(e, e->back, prompt))
+      best = i, got = e->back;
   }
   if (best >= 0 && len)
-    *len = s->e[best].n;
+    *len = got;
   return best;
 }
+
+int64_t slots_find(const Slots *s, const int32_t *prompt, uint32_t n, uint32_t beyond, uint32_t *len)
+{
+  return slots_find_under(s, prompt, n, beyond, UINT32_MAX, len);
+}
+
+uint32_t slots_back(const Slots *s, int64_t id) { return s && id >= 0 && id < (int64_t)s->n ? s->e[id].back : 0; }
+uint32_t slots_tokens(const Slots *s, int64_t id) { return s && id >= 0 && id < (int64_t)s->n ? s->e[id].n : 0; }
 
 bool slots_touch(Slots *s, const int32_t *tokens, uint32_t n)
 {
@@ -236,11 +252,11 @@ static bool mem_source(void *ctx, void *bytes, uint64_t n)
 }
 
 bool slots_put_stream(Slots *s, const int32_t *tokens, uint32_t n, uint64_t bytes, SlotsSave save, void *ctx,
-                      bool *kept, char err[OSMOS_ERR])
+                      uint32_t back, bool *kept, char err[OSMOS_ERR])
 {
   if (kept)
     *kept = false;
-  if (!s || !tokens || !n || !save || !bytes)
+  if (!s || !tokens || !n || !save || !bytes || back >= n)
     return slots_fail(err, "no store, tokens or save");
   slots_async_reap(s);
   if (n < s->o.min_tokens || !s->dir)
@@ -248,7 +264,7 @@ bool slots_put_stream(Slots *s, const int32_t *tokens, uint32_t n, uint64_t byte
   char name[SLOTS_NAME_CAP];
   slots_name_of(s, tokens, n, name);
   slots_async_cancel_name(s, name);
-  Entry e = {malloc((uint64_t)n * sizeof *tokens), n, NULL, NULL, bytes, slots_stamp(s), {0}};
+  Entry e = {malloc((uint64_t)n * sizeof *tokens), n, NULL, NULL, bytes, slots_stamp(s), back, {0}};
   if (!e.tokens || !slots_grow(s))
     return free(e.tokens), slots_fail(err, "out of memory");
   memcpy(e.tokens, tokens, (uint64_t)n * sizeof *tokens);

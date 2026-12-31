@@ -203,7 +203,8 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
                        o->dense_quant,
                        calib,
                        m->ad,
-                       {o->adapter_strength, o->adapter_rank, o->adapter_layers}};
+                       {o->adapter_strength, o->adapter_rank, o->adapter_layers},
+                       o->lanes};
   if (!osmos_resolve_devices(o->devices, ds4_total_need_est(m, o, kv_tokens, page_b), fo.devices, &fo.n_devices, err))
     return osmos_calib_destroy(calib), e_destroy(e), NULL;
   e->experts = (uint32_t)m->w->geo.n_experts;

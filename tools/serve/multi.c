@@ -272,8 +272,10 @@ static bool pick_lane(const Multi *m, const Gen *g, LaneMatch *out)
   if (lru < 0)
     return false;
   uint32_t slot_len = 0;
-  const int64_t sid =
-      (!no_cache && m->sv->slots && g->n > 1) ? slots_find(m->sv->slots, g->ids, g->n - 1, reach, &slot_len) : -1;
+  const uint32_t max_slot = multi_slot_token_cap(m);
+  const int64_t sid = (!no_cache && m->sv->slots && g->n > 1)
+                          ? slots_find_under(m->sv->slots, g->ids, g->n - 1, reach, max_slot, &slot_len)
+                          : -1;
   /* an empty lane rather than a rollback over a conversation Slots would not keep */
   const Conv *bc = best >= 0 ? m->lane[best].c : NULL;
   const bool loses = bc && conv_drops_prompt(bc, reach) && !slots_keeps(m->sv->slots, bc->held.n);

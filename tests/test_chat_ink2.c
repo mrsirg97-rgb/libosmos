@@ -103,6 +103,18 @@ int main(void)
            bk == ICHAT_BLOCK_TEXT);
     assert(ichat_header(ICHAT_MODEL "fn" ICHAT_CALL, strlen(ICHAT_MODEL "fn" ICHAT_CALL), &bk) == 0 &&
            bk == ICHAT_BLOCK_CALL);
+    /* a call's kind with no name, or the text kind: a call; text or another token after the header: none */
+    static const struct
+    {
+      const char *head;
+      IchatBlock kind;
+    } calls[] = {{ICHAT_MODEL ICHAT_CALL "a.c", ICHAT_BLOCK_CALL},
+                 {ICHAT_MODEL "fn" ICHAT_CALL_TEXT "a.c", ICHAT_BLOCK_CALL},
+                 {ICHAT_MODEL "ok", ICHAT_BLOCK_OTHER},
+                 {ICHAT_MODEL "ok<|message_user|>more", ICHAT_BLOCK_OTHER},
+                 {ICHAT_MODEL "ok<|message_user|>" ICHAT_CALL, ICHAT_BLOCK_OTHER}};
+    for (size_t i = 0; i < sizeof calls / sizeof *calls; i++)
+      assert(ichat_header(calls[i].head, strlen(calls[i].head), &bk) == 0 && bk == calls[i].kind);
     assert(ichat_header(ICHAT_EOS, strlen(ICHAT_EOS), &bk) == 0 && bk == ICHAT_BLOCK_END);
 
     const char *lt = ICHAT_MODEL ICHAT_THINKING "a<b" ICHAT_END ICHAT_MODEL ICHAT_TEXT "cut";

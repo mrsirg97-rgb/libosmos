@@ -26,6 +26,7 @@ typedef struct SlotSpill
   uint8_t *state; /* immutable while spilling: worker writes to disk, main thread may read via slots_read_stream */
   uint64_t bytes;
   uint64_t used;
+  uint32_t back;
   uint64_t seq_bin;
   uint64_t seq_meta;
   bool queued; /* guarded by SlotWriter.mu: still in q_head..q_tail, unstarted (O(1) cancellable) */
@@ -46,6 +47,7 @@ typedef struct Entry
   SlotSpill *spill; /* non-NULL while an async RAM -> folder spill is in flight (state is NULL) */
   uint64_t bytes;
   uint64_t used;            /* when last used (ns, the wall clock: kept in the .meta across runs) */
+  uint32_t back;            /* a point's tokens, under n (0: none) */
   char name[SLOTS_NAME_CAP]; /* the folder's files' stem (slot-<hash>), its tokens' hash */
 } Entry;
 
@@ -72,7 +74,7 @@ struct Slots
 typedef struct Meta /* a .meta's fixed part; then the tokens (int32 x n), then the FNV-1a of everything before it */
 {
   uint64_t magic, identity, bytes, used;
-  uint32_t n, pad;
+  uint32_t n, back; /* (back 0 before 0.39.2: those stay readable) */
 } Meta;
 
 /* slots.c */
@@ -104,7 +106,7 @@ bool slots_commit_tmp(const Slots *s, FILE *f, const char *tmp, const char *targ
 bool slots_write_bin_fd(int dirfd, const char *name, uint64_t seq, const void *buf, uint64_t bytes);
 bool slots_write_bin(Slots *s, const char *name, const void *buf, uint64_t bytes);
 bool slots_write_meta_fd(int dirfd, uint64_t identity, const char *name, uint64_t seq, const int32_t *tokens,
-                         uint32_t n, uint64_t bytes, uint64_t used);
+                         uint32_t n, uint64_t bytes, uint64_t used, uint32_t back);
 bool slots_write_meta(Slots *s, const Entry *e);
 FILE *slots_open_bin_read(const Slots *s, const char *name);
 bool slots_index_dir(Slots *s, char *err);

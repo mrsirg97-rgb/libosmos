@@ -98,6 +98,10 @@ bool config_argv(Config *c, const char *engine, int eos, int eos2, const char *a
     ok = push2(argv, &n, "--calib", c->calib);
   if (ok && c->no_draft_depth)
     ok = push(argv, &n, "--no-draft-depth");
+  if (ok && c->draft_max)
+    ok = push_fmt(c, argv, &n, "--draft-max", "%u", c->draft_max);
+  if (ok && c->draft_cum > 0)
+    ok = push_fmt(c, argv, &n, "--draft-cum", "%.17g", c->draft_cum);
   if (ok && c->draft_widths)
     ok = push(argv, &n, "--draft-widths");
   if (ok && c->drafter_feature[0])

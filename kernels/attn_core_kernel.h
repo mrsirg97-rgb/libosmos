@@ -152,9 +152,9 @@ __device__ __attribute__((always_inline)) inline void fa_body(AttnArgs a, const 
   // a split decode at few waves holds large prefetch arrays in registers; keeping Q's f16 in LDS frees 64 VGPRs/lane
   // and eliminates scratch spills while staying well under 32 KB LDS
   constexpr bool kQLds = osmos_cuda ? (W <= 4) : (SPLIT && W <= 4);
-  // prompt waves duplicate Q across Wave32 halves (lanes col and 16 + col pass identical A fragments to WMMA);
+  // prompt and W=8 split waves duplicate Q across Wave32 halves (lanes col and 16 + col pass identical A fragments);
   // splitting Q halves across half=0 (g=0..3) and half=1 (g=4..7) via ds_bpermute frees 32 VGPRs/lane at zero LDS cost
-  constexpr bool kQHalf = osmos_cuda ? !kQLds : (!SPLIT && !kQLds);
+  constexpr bool kQHalf = !kQLds;
   // cache each wave's 16x16 relative-position query vectors in LDS when W <= 24 (fits in 64 KB with ST=2)
   constexpr bool kRelLds = !osmos_cuda && !SPLIT && W <= 24;
   __shared__ __attribute__((aligned(32))) _Float16 ks[kKD ? 8 : kStage * kFaRow], vt[kFaHead * kVKey];

@@ -3023,6 +3023,49 @@ static void test_0387_prefill_step_and_draft_metrics(void)
   fclose(f);
   CHECK(config_read(path, &c, err) && c.max_tokens == 8192u);
 
+  /* Pack draft limits use the same argv as osmos-serve. Zero keeps the automatic policy. */
+  const char *limits[] = {"", ",\"draft_max\":0,\"draft_cum\":0",
+                          ",\"draft_max\":7,\"draft_cum\":0.125", ",\"draft_max\":16,\"draft_cum\":1"};
+  for (size_t j = 0; j < sizeof limits / sizeof *limits; j++)
+  {
+    f = fopen(path, "w");
+    CHECK(f != NULL);
+    fprintf(f, "{\"pack\":\"p\",\"model\":\"/m.gguf\",\"drafter\":\"inline\",\"max_context\":4096%s}", limits[j]);
+    fclose(f);
+    CHECK(config_read(path, &c, err) && config_argv(&c, "/bin/true", 1, -1, NULL, argv, err));
+    int seen_max = 0, seen_cum = 0;
+    for (int i = 0; argv[i]; i++)
+    {
+      if (!strcmp(argv[i], "--draft-max"))
+      {
+        CHECK(argv[i + 1] && !strcmp(argv[i + 1], j == 2 ? "7" : "16"));
+        seen_max++;
+      }
+      if (!strcmp(argv[i], "--draft-cum"))
+      {
+        CHECK(argv[i + 1] && !strcmp(argv[i + 1], j == 2 ? "0.125" : "1"));
+        seen_cum++;
+      }
+    }
+    CHECK(seen_max == (j >= 2) && seen_cum == (j >= 2));
+  }
+  const char *bad_limits[] = {
+      "\"draft_max\":1", "\"draft_cum\":0.1", "\"drafter\":\"inline\",\"draft_max\":17",
+      "\"drafter\":\"inline\",\"draft_max\":-1", "\"drafter\":\"inline\",\"draft_max\":1.5",
+      "\"drafter\":\"inline\",\"draft_cum\":true", "\"drafter\":\"inline\",\"draft_cum\":1.01",
+      "\"drafter\":\"inline\",\"draft_cum\":-1", "\"drafter\":\"inline\",\"draft_cum\":1e-80",
+      "\"drafter\":\"inline\",\"draft_widths\":true,\"draft_max\":1",
+      "\"drafter\":\"inline\",\"draft_widths\":true,\"draft_cum\":0.2",
+  };
+  for (size_t j = 0; j < sizeof bad_limits / sizeof *bad_limits; j++)
+  {
+    f = fopen(path, "w");
+    CHECK(f != NULL);
+    fprintf(f, "{\"pack\":\"p\",\"model\":\"/m.gguf\",\"max_context\":4096,%s}", bad_limits[j]);
+    fclose(f);
+    CHECK(!config_read(path, &c, err) && strstr(err, "draft_") != NULL);
+  }
+
   /* draft_widths: off unless true (with a drafter), then osmos-serve's --draft-widths; a bool or refused */
   for (int on = -1; on <= 1; on++)
   {

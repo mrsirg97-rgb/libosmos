@@ -387,7 +387,8 @@ bool q4x_deltanet(Q4xForward *f, const Q4xRun *r, uint32_t runs, int l, int slot
   {
     const Q4xSsmPrepCtrl pc = {b->qkv, prep_gates ? b->al : NULL, prep_gates ? b->be : NULL, b->cv, b->qkn,
                                prep_gates ? b->g : NULL, prep_gates ? b->b : NULL, f->dev_ctrl->state[slot][0],
-                               f->dev_ctrl->off, f->dev_ctrl->len, f->dev_ctrl->cur, runs, f->gs->max_len == 1u};
+                               f->dev_ctrl->off, f->dev_ctrl->len, f->dev_ctrl->cur, runs, f->gs->max_len,
+                               f->gs->max_len == 1u};
     const Q4xDeltaFusedCtrl dc = {b->cv, b->g, b->b, b->z, b->qkn, b->fo, f->dev_ctrl->state[slot][1],
                                   f->dev_ctrl->off, f->dev_ctrl->len, f->dev_ctrl->cur, runs, n, f->gs->max_len};
     ok = ok &&

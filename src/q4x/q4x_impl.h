@@ -102,7 +102,7 @@ typedef DfBuf Q4xDfBuf; /* the drafter's buffers: the DFlash2 core's (dflash_cor
 #define Q4X_SIDE_STEP 64 /* a step this small or smaller: the second stream (decode, multi-lane verify) */
 #define Q4X_GRAPH_MAX_RUNS 16u
 #define Q4X_GRAPH_MAX_TOK Q4X_SIDE_STEP
-#define Q4X_GRAPH_MAX_LEN 9u
+#define Q4X_GRAPH_MAX_LEN Q4X_CTRL_MAX_LEN
 #define Q4X_GRAPH_CAP 64u
 #define Q4X_GRAPH_WARM_CAP 32u
 /* Break-even capture amortization: steady decode and single-lane CUDA verify capture quickly;

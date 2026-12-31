@@ -14,6 +14,7 @@
 #include "osmos/model/gguf.h"
 #include "osmos/gpu/kept.h"
 #include "osmos/model/state_io.h"
+#include "osmos/run/draft.h"
 
 #define LFM3_MAX_LAYERS 64
 #define LFM3_HEAD_DIM 128 /* the attention kernels' head */
@@ -208,6 +209,11 @@ bool lfm3_dflash_draft_all(Lfm3Forward *f, Lfm3Seq *const *s, const int32_t *y, 
                            float conf_min, float cum_min, int32_t *drafts, float *conf, uint32_t stride, int *counts,
                            char err[OSMOS_ERR]);
 bool lfm3_dflash_ready(const Lfm3Seq *s);
+/* active-lane ceiling above which auto-drafting skips (0: unlimited): on unified HIP DFlash2, the most streams drafting
+   measured faster at - 4 with a Q8_0 feed-forward, else 2 */
+uint32_t lfm3_draft_max_lanes(const Lfm3Forward *f);
+/* the verify steps' times as measured, n 0 where they were not (a discrete GPU, --int4, or no drafter) */
+DraftWidths lfm3_draft_widths(const Lfm3Forward *f);
 
 /* the sequence's YaRN stage (0: plain rope) */
 uint32_t lfm3_seq_stage(const Lfm3Seq *s);

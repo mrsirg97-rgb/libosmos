@@ -176,6 +176,7 @@ uint32_t multi_kv_free(const Multi *m, uint32_t *total_out);
 uint32_t multi_count_state(const Multi *m, LaneState st);
 uint32_t multi_committed_reading_pages(const Multi *m, uint32_t pt);
 uint32_t multi_pages_reachable(const Multi *m);
+uint32_t multi_slot_token_cap(const Multi *m);
 uint32_t multi_reclaim_idle(Multi *m, uint32_t want, int skip_lane);
 bool multi_preempt_reading(Multi *m, uint64_t after);
 bool multi_reclaim_any(Multi *m, bool allow_preempt, uint64_t after);

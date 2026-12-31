@@ -158,7 +158,10 @@ static long ink2_header(const char *p, size_t n, DialectField *field)
   const long h = ichat_header(p, n, &kind);
   if (h < 0)
     return h;
-  *field = kind == ICHAT_BLOCK_THINKING ? DIALECT_REASONING : kind == ICHAT_BLOCK_TEXT ? DIALECT_CONTENT : DIALECT_DONE;
+  *field = kind == ICHAT_BLOCK_THINKING ? DIALECT_REASONING
+         : kind == ICHAT_BLOCK_TEXT     ? DIALECT_CONTENT
+         : kind == ICHAT_BLOCK_CALL     ? DIALECT_CALL
+                                        : DIALECT_DONE;
   return h;
 }
 
@@ -190,6 +193,7 @@ static long m5_header(const char *p, size_t n, DialectField *field)
     return h;
   *field = kind == M5CHAT_BLOCK_THINKING ? DIALECT_REASONING
          : kind == M5CHAT_BLOCK_TEXT     ? DIALECT_CONTENT
+         : kind == M5CHAT_BLOCK_CALL     ? DIALECT_CALL
                                          : DIALECT_DONE;
   return h;
 }
@@ -224,6 +228,7 @@ static long muse_header(const char *p, size_t n, DialectField *field)
     return h;
   *field = kind == MUSE_BLOCK_SELF                                         ? DIALECT_REASONING
          : (kind == MUSE_BLOCK_COMMENTARY || kind == MUSE_BLOCK_USER) ? DIALECT_CONTENT
+         : kind == MUSE_BLOCK_TOOL                                    ? DIALECT_CALL
                                                                       : DIALECT_DONE;
   return h;
 }

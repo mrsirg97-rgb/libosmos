@@ -178,7 +178,7 @@ size_t reply_reasoning_tokens(const Answer *s, const Request *rq)
     {
       DialectField field;
       const long h = s->d->header(shp + pos, lim - pos, &field);
-      if (h <= 0 || field == DIALECT_DONE)
+      if (h <= 0 || field >= DIALECT_DONE)
         break;
       const size_t body_start = pos + (size_t)h;
       const char *be = memmem(shp + body_start, lim - body_start, s->d->block_end, end_n);
@@ -313,15 +313,11 @@ ChatPrepErr chat_prepare(Api *a, int client_fd, Request *rq, bool count_only, Ru
   bool gram_oom = false;
   if (ids)
   {
-    const Json *dc_tools = rq->tools;
-    if (!dc_tools && !strcmp(a->d->arch, "deepseek41") && rq->messages && rq->messages->type == JSON_ARRAY &&
-        rq->messages->n > 0)
-      dc_tools = json_get(rq->messages->item[0], "tools");
     const DialectConstraint dc = {
         .tool_choice = rq->tool_choice,
         .tool_name = rq->tool_choice_name,
         .disable_parallel_tools = rq->disable_parallel_tools,
-        .tools = dc_tools,
+        .tools = request_offered_tools(rq, a->d),
         .rf_kind = rq->rf_kind,
         .rf_schema = rq->rf_schema,
         .prompt_opened_think = a->d->think_start ? dialect_prompt_opened_think(a->d, a->tok, ids, n) : false,
@@ -600,12 +596,11 @@ void api_chat(Api *a, Http *h)
     char perr[OSMOS_ERR] = "";
     bool parsed;
     Json *m = reply_message(&s, &rq, a->boot_tag, r->rid, &parsed, perr);
-    if (m && !parsed && !strcmp(r->finish, "stop"))
+    if (m && !parsed && !strcmp(r->finish, "stop") && !reply_unasked_call(&s, &rq, &m))
     {
       engine_mark_error(&a->engine, r);
-      const char *shp = answer_shape_ptr(&s);
-      const bool called = s.text.n && memmem(shp, s.text.n, a->d->calls_open, strlen(a->d->calls_open)) != NULL;
-      snprintf(err, sizeof err, "the model's %s did not parse (%.200s)", called ? "tool call" : "answer", perr);
+      snprintf(err, sizeof err, "the model's %s did not parse (%.200s)",
+               reply_called(&s) ? "tool call" : "answer", perr);
       reply_fail(h, rq.stream, err, &s.text, a->d->eos, a->d->eos2);
     }
     else if (!m)

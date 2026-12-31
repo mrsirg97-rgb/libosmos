@@ -66,6 +66,7 @@ struct Osmos
   int32_t last_except[SERVE_MAX_EOS + 1];
   uint32_t last_n_except;
   uint32_t max_batch_n;
+  uint32_t draft_max_lanes;
   DraftWidths draft_widths;
   /* last batch bookkeeping */
   uint32_t last_n;
@@ -1024,6 +1025,7 @@ static char *run_session_after(Osmos *eng, int lanes, bool framed, const char *r
 {
   Server sv = {0};
   sv.e = eng, sv.max_ctx = 4096, sv.max_tokens = 1024, sv.round_tokens = 64, sv.vocab = eng->vocab;
+  sv.draft_max_lanes = eng->draft_max_lanes;
   sv.draft_widths = eng->draft_widths;
   sv.whole = true, sv.discrete = eng->discrete, sv.kv_pages = eng->kv_pages, sv.kv_page_tokens = eng->kv_page_tokens;
   sv.eos[0] = 1, sv.n_eos = 1, sv.embd = 4, sv.slots = g_session_slots, sv.slot_shared = g_session_slot_shared;
@@ -1741,6 +1743,34 @@ static void test_multi_and_round(void)
         Gen pg = multi_wait_pop_front_t0(&m_pr, &got_t0);
         assert(pg.rid == 99 && got_t0 == 12345.5 && m_pr.nwait == 0 && m_pr.wait_bytes == 0);
         free(m_pr.wait);
+      }
+
+      /* H8 (0.39.2): a kept conversation matched at its point (100 of its 1500 tokens) loads whole: admitted with room
+         for all of it, else the prompt is read instead of waiting or failing the load */
+      {
+        SlotsOptions so_pt = {.cap = 2, .ram_bytes = UINT64_MAX, .min_tokens = 8};
+        char e_pt[OSMOS_ERR] = "";
+        Slots *s_pt = slots_create(&so_pt, e_pt);
+        int32_t t_pt[1500];
+        for (int i = 0; i < 1500; i++)
+          t_pt[i] = i + 1;
+        void *b_pt = malloc(16);
+        assert(s_pt && b_pt && slots_put(s_pt, t_pt, 1500, b_pt, 16, 100, NULL, e_pt));
+        for (uint32_t pool = 3; pool <= 4; pool++)
+        {
+          Osmos eng_pt = {.apart = false, .kv_pages = pool, .kv_page_tokens = 512};
+          Server sv_pt = {.e = &eng_pt, .slots = s_pt, .kv_pages = pool, .kv_page_tokens = 512};
+          OsmosSeq q_pt[2] = {{.e = &eng_pt}, {.e = &eng_pt, .pos = 100, .pages = 1}};
+          Conv c_pt[2] = {{.s = &q_pt[0]}, {.s = &q_pt[1]}};
+          Lane l_pt[2] = {{.c = &c_pt[0], .st = IDLE}, {.c = &c_pt[1], .st = IDLE}};
+          Multi m_pt = {.sv = &sv_pt, .lane = l_pt, .n = 2, .kv_pages = pool, .kv_page_tokens = 512};
+          l_pt[1].st = READING, l_pt[1].g.n = 100;
+          Gen g_pt = {.ids = t_pt, .n = 200};
+          LaneMatch lm = {0, 0, 0, 100};
+          assert(multi_can_admit(&m_pt, &g_pt, &lm));
+          assert(pool == 4 ? lm.slot_id == 0 && lm.slot_len == 100 : lm.slot_id == -1 && lm.slot_len == 0);
+        }
+        slots_destroy(s_pt);
       }
 
       /* H7 (0.38.6): draft_max_lanes skips drafting above active-lane ceiling and honors --draft-max / --draft-cum */
@@ -2758,6 +2788,97 @@ static void test_grammar_protocol(void)
   printf("  grammar protocol (framing, STOP drop, NUL rid, spec draft trim, 0-ULP spec parity, THINK_FORCE trigger) ok\n");
 }
 
+static void test_v0392_fixes(void)
+{
+  /* 1) --draft-widths overrides family draft_max_lanes cap; default (no draft_widths) still caps above draft_max_lanes */
+  {
+    /* Deterministic round_plan_lanes check (matches H7: zero stdin_reader scheduling dependency under TSan) */
+    Osmos e_plan = {.apart = false, .block = 4, .draft_toks = {7, 7}, .draft_cnt = 2};
+    Server sv_plan = {.e = &e_plan, .max_ctx = 4096, .round_tokens = 64, .whole = true, .draft_max_lanes = 2};
+    OsmosSeq sqs[4];
+    Conv cs[4];
+    Lane lns[4];
+    for (int i = 0; i < 4; i++)
+    {
+      sqs[i] = (OsmosSeq){.e = &e_plan, .pos = 16};
+      cs[i] = (Conv){.s = &sqs[i]};
+      lns[i] = (Lane){.c = &cs[i], .st = ANSWERING, .t = 5, .limit = 64, .produced = 1, .g = {.spec = true}};
+    }
+    Lane *go[4];
+    int32_t dr[4][OSMOS_MAX_BLOCK];
+    float cf[4][OSMOS_MAX_BLOCK];
+    int k[4];
+    uint32_t need1 = 0;
+    Multi m_plan = {.sv = &sv_plan, .lane = lns, .n = 4};
+    assert(round_plan_lanes(&m_plan, go, dr, cf, k, &need1) == 4 && e_plan.draft_calls == 0);
+    for (int i = 0; i < 4; i++)
+      assert(k[i] == 0);
+    sv_plan.draft_widths = (DraftWidths){.n = 1, .w = {{16, 100}}, .step = 16, .step_us = 100};
+    assert(round_plan_lanes(&m_plan, go, dr, cf, k, &need1) == 4 && e_plan.draft_calls == 4);
+    for (int i = 0; i < 4; i++)
+      assert(k[i] == 2);
+
+    /* End-to-end serve_multi_fd check with draft_widths active above draft_max_lanes */
+    const char *in = "GEN 4 rid=1 spec=1 10,11,12,13\n"
+                     "GEN 4 rid=2 spec=1 20,21,22,23\n"
+                     "GEN 4 rid=3 spec=1 30,31,32,33\n"
+                     "GEN 4 rid=4 spec=1 40,41,42,43\n";
+    Osmos e_dw = {.kv_pages = 32, .kv_page_tokens = 512, .block = 4, .next_tok = 7, .draft_cnt = 2,
+                  .draft_toks = {7, 7}, .draft_max_lanes = 2,
+                  .draft_widths = {.n = 1, .w = {{16, 100}}, .step = 16, .step_us = 100}};
+    int rc1 = -1;
+    char *o1 = run_session(&e_dw, 4, true, in, strlen(in), 4, 0, &rc1);
+    assert(rc1 == 0 && e_dw.draft_calls > 0);
+    free(o1);
+  }
+
+  /* 2) pick_lane + slots_find_under: oversized point-matched Slots entry (> KV room or > max_ctx) must NOT evict
+        a warm IDLE lane to fall back to 0 reuse on an empty lane */
+  {
+    char err[OSMOS_ERR] = "";
+    SlotsOptions so = {NULL, 8, 1 << 20, 0, 8, 0, 42, false};
+    g_session_slots = slots_create(&so, err);
+    assert(g_session_slots);
+    /* Put an oversized 512-token slot (back=200) into Slots; KV pool only holds 3 * 128 = 384 tokens */
+    int32_t big[512];
+    for (int t = 0; t < 512; t++)
+      big[t] = t < 200 ? 10 + t : 9000 + t;
+    uint8_t *st_big = calloc(1, 32);
+    assert(st_big);
+    bool kept = false;
+    assert(slots_put(g_session_slots, big, 512, st_big, 32, 200, &kept, err) && kept);
+    /* Also put an entry exceeding max_ctx (4096) with back=200 */
+    int32_t huge[4200];
+    for (int t = 0; t < 4200; t++)
+      huge[t] = t < 200 ? 10 + t : 8000 + t;
+    uint8_t *st_huge = calloc(1, 32);
+    assert(st_huge);
+    assert(slots_put(g_session_slots, huge, 4200, st_huge, 32, 200, &kept, err) && kept);
+
+    /* rid=1 warms lane 0 with 150 matching tokens; rid=2 asks for 200 matching + 10 new tokens (<= 384).
+       Both oversized slots match back=200 > 150, but neither fits KV room (384) or max_ctx (4096), so
+       pick_lane must keep warm lane 0 (reused=150) rather than picking empty lane 1 with reused=0. */
+    char p1[4096], p2[4096];
+    size_t n1 = (size_t)snprintf(p1, sizeof p1, "GEN 1 rid=1 ");
+    for (int t = 0; t < 150; t++)
+      n1 += (size_t)snprintf(p1 + n1, sizeof p1 - n1, "%s%d", t ? "," : "", 10 + t);
+    n1 += (size_t)snprintf(p1 + n1, sizeof p1 - n1, "\n");
+    size_t n2 = (size_t)snprintf(p2, sizeof p2, "GEN 1 rid=2 ");
+    for (int t = 0; t < 210; t++)
+      n2 += (size_t)snprintf(p2 + n2, sizeof p2 - n2, "%s%d", t ? "," : "", t < 200 ? 10 + t : 7000 + t);
+    n2 += (size_t)snprintf(p2 + n2, sizeof p2 - n2, "\n");
+
+    Osmos eng = {.kv_pages = 3, .kv_page_tokens = 128, .next_tok = 99};
+    int rc = -1;
+    char *o = run_session_after(&eng, 2, true, NULL, p1, n1, "DONE 1 ", p2, 2, 0, &rc, NULL);
+    assert(rc == 0 && reused_of(o, 1) == 0 && reused_of(o, 2) == 150);
+    free(o);
+    slots_destroy(g_session_slots);
+    g_session_slots = NULL;
+  }
+  printf("  v0.39.2 fixes (draft_widths vs draft_max_lanes, pick_lane oversized-slot warm fallback) ok\n");
+}
+
 int main(void)
 {
   signal(SIGPIPE, SIG_IGN); /* as osmos-serve does */
@@ -2776,6 +2897,7 @@ int main(void)
   test_multi_and_round();
   test_shared_start_lanes();
   test_deep_reach_lanes();
+  test_v0392_fixes();
   test_signals_and_setup();
   printf("[test_serve_safety] ok\n");
   return 0;

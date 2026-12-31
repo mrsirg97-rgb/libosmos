@@ -76,3 +76,38 @@ bool lfm3_df_make(Lfm3Forward *f, const Q4xDflash *df, const Q4xDflashGeometry *
   }
   return true;
 }
+
+uint32_t lfm3_draft_max_lanes(const Lfm3Forward *f)
+{
+#ifndef __HIP_PLATFORM_AMD__
+  (void)f;
+  return 0u;
+#else
+  if (!f || !f->df || f->int4 || ledger_is_discrete(f->ledger))
+    return 0u;
+  /* Strix Halo 140W, 512 tokens of code and prose, drafted against plain at S = 1 / 2 / 4 / 8: Q4_0 +18..30%, +10..19%,
+     -10..-16%, -10..-13%; Q8_0 +29..54%, +17..37%, +8..25%, -6..-7%. the head is Q8_0 in both packs: the
+     feed-forward's type tells them apart */
+  const GgufTensor *gate = f->w ? f->w->layer[0].ffn_gate : NULL;
+  return gate && lfm3_type(f, gate) == QTYPE_Q8_0 ? 4u : 2u;
+#endif
+}
+
+DraftWidths lfm3_draft_widths(const Lfm3Forward *f)
+{
+#ifndef __HIP_PLATFORM_AMD__
+  (void)f;
+  return (DraftWidths){0};
+#else
+  if (!f || !f->df || f->int4 || ledger_is_discrete(f->ledger))
+    return (DraftWidths){0};
+  /* Strix Halo, 2K context (osmos1.7b-Q4_0-QAT + DFlash2): mv::kernel flat through 5 rows (7.0 ms), 8 rows (10.2 ms),
+     wide_kernel 16-row tiles at 16 (13.4 ms) and 32 (26.1 ms), then +11.8 ms per 16 rows */
+  return (DraftWidths){.n = 4,
+                       .w = {{5, 7000}, {8, 10200}, {16, 13400}, {32, 26100}},
+                       .step = 16,
+                       .step_us = 11800,
+                       .base_us = 1400,
+                       .lane_us = 220};
+#endif
+}

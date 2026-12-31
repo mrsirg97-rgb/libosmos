@@ -323,10 +323,10 @@ struct DeltaNormBatch {
   Q4xDeltaNormRun r[N];
 };
 
-// fused 4-tap dilation-1 conv + ring update + Q/K L2 norm (+ optional gates) for small runs (1..kConvRun tokens):
+// fused 4-tap dilation-1 conv + ring update + Q/K L2 norm (+ optional gates) for small runs (1..MAX_T tokens):
 // blockIdx.x = head (0 .. 2*k_heads - 1: Q/K straight to qk; 2*k_heads .. : V written to y), blockIdx.y = run;
 // block 0 also computes g/b when dt != nullptr. Same sums and tree as conv + qk_norm + gates -> bit-exact
-template <bool ONE>
+template <bool ONE, uint32_t MAX_T = kConvRun>
 __device__ __attribute__((always_inline)) inline void ssm_prep_body(
     const Q4xSsmPrepRun& run, uint32_t k_heads, uint32_t v_heads, const float* __restrict__ conv_w,
     const float* __restrict__ dt, const float* __restrict__ a, float eps, uint32_t slots) {
@@ -374,14 +374,17 @@ __device__ __attribute__((always_inline)) inline void ssm_prep_body(
   const uint32_t n_tok = run.n_tok;
   float* const qk_base = run.qk + (uint64_t) hh * kHead + j;
   const uint64_t qk_stride = 2ull * k_heads * kHead;
-  float win[kConvRun + H];
+  float win[MAX_T + H];
 #pragma unroll
   for (uint32_t k = 0; k < H; k++) win[k] = old[k];
 #pragma unroll
-  for (uint32_t t = 0; t < kConvRun; t++) win[H + t] = t < n_tok ? run.x[(uint64_t) t * ch + c] : 0.0f;
+  for (uint32_t t = 0; t < MAX_T; t++) win[H + t] = t < n_tok ? run.x[(uint64_t) t * ch + c] : 0.0f;
 #pragma unroll
-  for (uint32_t t = 0; t < kConvRun; t++) {
-    if (t >= n_tok) break;
+  for (uint32_t t = 0; t < MAX_T; t++) {
+    if (t >= n_tok) {
+      if constexpr (MAX_T > kConvRun) continue;  // clang fully unrolls a loop with a break to 8 at most
+      else break;
+    }
     float sum = 0;
 #pragma unroll
     for (int k = 0; k < (int) TAPS; k++) sum += win[t + k] * wk[k];
@@ -430,7 +433,7 @@ __global__ __launch_bounds__(kHead) void ssm_prep_runs_kernel(SsmPrepBatch<N> b,
   ssm_prep_body<ONE>(b.r[blockIdx.y], k_heads, v_heads, conv_w, dt, a, eps, slots);
 }
 
-template <bool ONE>
+template <bool ONE, uint32_t MAX_T = kConvRun>
 __global__ __launch_bounds__(kHead) void ssm_prep_ctrl_kernel(Q4xSsmPrepCtrl ctrl, uint32_t k_heads, uint32_t v_heads,
                                                               const float* __restrict__ conv_w,
                                                               const float* __restrict__ dt,
@@ -449,7 +452,7 @@ __global__ __launch_bounds__(kHead) void ssm_prep_ctrl_kernel(Q4xSsmPrepCtrl ctr
                              ctrl.b ? ctrl.b + t0 * v_heads : nullptr,
                              ONE ? 1u : ctrl.len[r],
                              ctrl.cur[r]};
-  ssm_prep_body<ONE>(run, k_heads, v_heads, conv_w, dt, a, eps, slots);
+  ssm_prep_body<ONE, MAX_T>(run, k_heads, v_heads, conv_w, dt, a, eps, slots);
 }
 
 // Fused 4-tap dilation-1 conv + Q/K L2 norm for arbitrary n_tok (prefill: Q/K written directly to qk, never round-
@@ -1296,18 +1299,21 @@ extern "C" bool q4x_conv_ctrl(const Q4xConvCtrl* ctrl, uint32_t ch, uint32_t tap
 extern "C" bool q4x_ssm_prep_ctrl(const Q4xSsmPrepCtrl* ctrl, uint32_t k_heads, uint32_t v_heads, uint32_t dim,
                                   uint32_t taps, const float* conv_w, const float* dt, const float* a, float eps,
                                   uint32_t slots, void* stream) {
-  if (!ctrl || !ctrl->n_runs || ctrl->n_runs > launches::kMaxGridY || !ctrl->x || !ctrl->y || !ctrl->qk ||
-      !ctrl->rings || !ctrl->off || !ctrl->len || !ctrl->cur || !k_heads || !v_heads || v_heads % k_heads ||
-      dim != kHead || taps != 4 || !conv_w || !launches::eps_ok(eps) || !slots ||
+  if (!ctrl || !ctrl->n_runs || ctrl->n_runs > launches::kMaxGridY || !ctrl->max_len ||
+      ctrl->max_len > Q4X_CTRL_MAX_LEN || (ctrl->all_one && ctrl->max_len != 1u) || !ctrl->x || !ctrl->y ||
+      !ctrl->qk || !ctrl->rings || !ctrl->off || !ctrl->len || !ctrl->cur || !k_heads || !v_heads ||
+      v_heads % k_heads || dim != kHead || taps != 4 || !conv_w || !launches::eps_ok(eps) || !slots ||
       ((dt != nullptr) != (a != nullptr)) || 2ull * k_heads + v_heads > UINT32_MAX / kHead)
     return false;
   if (dt && (!ctrl->alpha || !ctrl->beta || !ctrl->g || !ctrl->b)) return false;
   const hipStream_t s = st(stream);
   const dim3 g(2u * k_heads + v_heads, ctrl->n_runs);
   if (ctrl->all_one)
-    ssm_prep_ctrl_kernel<true><<<g, kHead, 0, s>>>(*ctrl, k_heads, v_heads, conv_w, dt, a, eps, slots);
+    ssm_prep_ctrl_kernel<true, 1u><<<g, kHead, 0, s>>>(*ctrl, k_heads, v_heads, conv_w, dt, a, eps, slots);
+  else if (ctrl->max_len <= kConvRun)
+    ssm_prep_ctrl_kernel<false, kConvRun><<<g, kHead, 0, s>>>(*ctrl, k_heads, v_heads, conv_w, dt, a, eps, slots);
   else
-    ssm_prep_ctrl_kernel<false><<<g, kHead, 0, s>>>(*ctrl, k_heads, v_heads, conv_w, dt, a, eps, slots);
+    ssm_prep_ctrl_kernel<false, Q4X_CTRL_MAX_LEN><<<g, kHead, 0, s>>>(*ctrl, k_heads, v_heads, conv_w, dt, a, eps, slots);
   return ok();
 }
 

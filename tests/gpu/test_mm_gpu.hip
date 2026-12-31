@@ -1019,6 +1019,164 @@ static void q5kr_case() {
   std::printf("  Q5_KR gemm + mm_tokens_swiglu_x16 (256/768/1280/2048 cols): bit-exact vs Q5_K at 1..257 tokens\n");
 }
 
+// Exhaustive 0-ULP parity for mm_tokens_swiglu_x16 across all MM_DENSE_SWIGLU_TYPES (Q8_0, FP8_128, BF16, BF16R,
+// Q5_KR, Q4_0, Q6_K), all shape regimes (Tuned, Short, Odd, Bf16Four, Bf16Nine, Bf16256, Bf16512, slabs < W),
+// n = 1..131 (tile_swiglu CT=1/2/4 + gemm_swiglu), finite lim & INFINITY, pad-row zeroing, unaligned xe16, overflow,
+// and NaN propagation.
+static void dense_swiglu_case() {
+  struct Case {
+    uint32_t type, bval, bsz, rows, cols;
+    const char* name;
+  };
+  const Case cases[] = {
+      {8u, 32u, 34u, 64u, 192u, "Q8_0_odd"},
+      {8u, 32u, 34u, 128u, 512u, "Q8_0_slabs_lt_W"},
+      {8u, 32u, 34u, 512u, 2048u, "Q8_0_tuned"},
+      {60u, 128u, 132u, 128u, 512u, "FP8_128_short"},
+      {60u, 128u, 132u, 128u, 2048u, "FP8_128_tuned"},
+      {30u, 1u, 2u, 64u, 64u, "BF16_short"},
+      {30u, 1u, 2u, 64u, 256u, "BF16_256"},
+      {30u, 1u, 2u, 64u, 512u, "BF16_512"},
+      {30u, 1u, 2u, 64u, 2048u, "BF16_four"},
+      {30u, 1u, 2u, 64u, 2304u, "BF16_nine"},
+      {30u, 1u, 2u, 128u, 3072u, "BF16_tuned"},
+      {QUANT_BF16R, 1u, 2u, 128u, 2048u, "BF16R_2048"},
+      {2u, 32u, 18u, 64u, 192u, "Q4_0_odd"},
+      {2u, 32u, 18u, 128u, 2048u, "Q4_0_tuned"},
+      {14u, 256u, 210u, 64u, 512u, "Q6_K_short"},
+      {14u, 256u, 210u, 128u, 2048u, "Q6_K_tuned"},
+      {QUANT_Q5_KR, 256u, QUANT_Q5_KR_BYTES_A_BLOCK, 128u, 2048u, "Q5_KR_tuned"},
+      {QUANT_Q5_KR, 256u, QUANT_Q5_KR_BYTES_A_BLOCK, 512u, 2560u, "Q5_KR_2560"},
+  };
+  constexpr uint32_t kMaxN = 131u, kMaxN16 = ((kMaxN + MM_TILE - 1u) / MM_TILE) * MM_TILE;
+  const uint32_t counts[] = {1u, 4u, 8u, 16u, 17u, 32u, 33u, 48u, 64u, 65u, 128u, kMaxN};
+  for (const Case& c : cases) {
+    CHECK(mm_swiglu_x16_ok(c.type, c.rows, c.cols));
+    CHECK(!mm_swiglu_x16_ok(c.type, c.rows + 16u, c.cols));  // not a multiple of 64
+    const uint64_t bpr = (uint64_t) (c.cols / c.bval) * c.bsz;
+    const uint64_t wbytes = (uint64_t) c.rows * bpr;
+    std::vector<uint8_t> wg(wbytes), wu(wbytes);
+    for (size_t i = 0; i < wbytes; i++) {
+      wg[i] = (uint8_t) ((i * 53u + 17u) ^ (i >> 5));
+      wu[i] = (uint8_t) ((i * 37u + 29u) ^ (i >> 4));
+    }
+    for (auto* w : {&wg, &wu}) {
+      if (c.type == QUANT_Q5_KR) {
+        continue;  // packed on the GPU below: its tiled layout is quant_pack_q5kr's own
+      } else if (c.type == 30u || c.type == QUANT_BF16R) {
+        uint16_t* p = (uint16_t*) w->data();
+        for (size_t i = 0; i < wbytes / 2u; i++) {
+          const float f = uniform() * 0.05f;
+          uint32_t u = 0;
+          std::memcpy(&u, &f, 4);
+          p[i] = (uint16_t) (u >> 16);
+        }
+      } else {
+        for (uint64_t r = 0; r < c.rows; r++)
+          for (uint64_t b = 0; b < c.cols / c.bval; b++) {
+            uint8_t* p = w->data() + r * bpr + b * c.bsz;
+            const uint16_t h = (uint16_t) (((r + b) & 1u ? 0x8000u : 0u) | (0x1C00u + ((r * 13u + b * 7u) & 0x03FFu)));
+            if (c.type == 60u) {
+              const float sc = ((r + b) & 1u ? -1.0f : 1.0f) * (0.002f + 0.004f * (float) ((r * 7u + b) % 9u));
+              std::memcpy(p, &sc, 4);
+              for (uint32_t j = 4; j < c.bsz; j++)
+                if ((p[j] & 0x7Fu) == 0x7Fu) p[j] &= 0xFEu;
+            } else if (c.type == 14u) {
+              std::memcpy(p + 208, &h, 2);
+            } else {
+              std::memcpy(p, &h, 2);
+            }
+          }
+      }
+    }
+    std::vector<float> xh((size_t) kMaxN * c.cols);
+    for (float& v : xh) v = uniform() * 0.35f;
+    uint8_t *dwg = nullptr, *dwu = nullptr;
+    float *dx = nullptr, *dga = nullptr, *dup = nullptr;
+    uint16_t *dx16 = nullptr, *dxe_ref = nullptr, *dxe_got = nullptr;
+    int32_t *dov0 = nullptr, *dov1 = nullptr;
+    CHECK(hipMalloc(&dwg, wbytes) == hipSuccess && hipMalloc(&dwu, wbytes) == hipSuccess &&
+          hipMemcpy(dwg, wg.data(), wbytes, hipMemcpyHostToDevice) == hipSuccess &&
+          hipMemcpy(dwu, wu.data(), wbytes, hipMemcpyHostToDevice) == hipSuccess);
+    if (c.type == QUANT_BF16R)
+      CHECK(quant_repack_bf16r(dwg, c.rows, c.cols, dwg, nullptr) &&
+            quant_repack_bf16r(dwu, c.rows, c.cols, dwu, nullptr));
+    if (c.type == QUANT_Q5_KR) {
+      std::vector<float> hf((size_t) c.rows * c.cols);
+      float* df = nullptr;
+      CHECK(hipMalloc(&df, hf.size() * 4) == hipSuccess);
+      for (uint8_t* d : {dwg, dwu}) {
+        for (float& v : hf) v = uniform() * 0.05f;
+        CHECK(hipMemcpy(df, hf.data(), hf.size() * 4, hipMemcpyHostToDevice) == hipSuccess &&
+              quant_pack_q5kr(0u, df, c.rows, c.cols, nullptr, d, nullptr) && hipDeviceSynchronize() == hipSuccess);
+      }
+      CHECK(hipFree(df) == hipSuccess);
+    }
+    CHECK(hipMalloc(&dx, xh.size() * 4) == hipSuccess &&
+          hipMemcpy(dx, xh.data(), xh.size() * 4, hipMemcpyHostToDevice) == hipSuccess &&
+          hipMalloc(&dga, (size_t) kMaxN * c.rows * 4) == hipSuccess &&
+          hipMalloc(&dup, (size_t) kMaxN * c.rows * 4) == hipSuccess &&
+          hipMalloc(&dx16, (size_t) kMaxN16 * c.cols * 2) == hipSuccess &&
+          hipMalloc(&dxe_ref, (size_t) kMaxN16 * c.rows * 2) == hipSuccess &&
+          hipMalloc(&dxe_got, ((size_t) kMaxN16 * c.rows + 8u) * 2) == hipSuccess &&
+          hipMalloc(&dov0, 4) == hipSuccess && hipMalloc(&dov1, 4) == hipSuccess);
+    for (uint32_t nt : counts) {
+      const uint32_t n16 = ((nt + MM_TILE - 1u) / MM_TILE) * MM_TILE;
+      const float lim = (nt & 1u) ? 1.5f : INFINITY;
+      CHECK(hipMemset(dov0, 0, 4) == hipSuccess && hipMemset(dov1, 0, 4) == hipSuccess &&
+            hipMemset(dxe_ref, 0xA5, (size_t) n16 * c.rows * 2) == hipSuccess &&
+            hipMemset(dxe_got, 0x5A, ((size_t) n16 * c.rows + 8u) * 2) == hipSuccess);
+      CHECK(mm_x16_whole(dx, c.cols, nt, c.cols, dx16, dov0, nullptr));
+      CHECK(mm_tokens_x16(c.type, dwg, c.rows, dga, c.rows, dwu, c.rows, dup, c.rows, c.cols, dx16, nt, nullptr));
+      CHECK(ops_swiglu_x16(dga, dup, c.rows, lim, nullptr, nt, nullptr, dxe_ref, dov0, nullptr));
+      CHECK(mm_tokens_swiglu_x16(c.type, dwg, dwu, c.rows, c.cols, dx16, nt, lim, dxe_got, dov1, nullptr));
+      CHECK(hipDeviceSynchronize() == hipSuccess);
+      int32_t ov0 = -1, ov1 = -1;
+      CHECK(hipMemcpy(&ov0, dov0, 4, hipMemcpyDeviceToHost) == hipSuccess &&
+            hipMemcpy(&ov1, dov1, 4, hipMemcpyDeviceToHost) == hipSuccess && ov0 == 0 && ov1 == 0);
+      std::vector<uint16_t> hr((size_t) n16 * c.rows), hg((size_t) n16 * c.rows);
+      CHECK(hipMemcpy(hr.data(), dxe_ref, hr.size() * 2, hipMemcpyDeviceToHost) == hipSuccess &&
+            hipMemcpy(hg.data(), dxe_got, hg.size() * 2, hipMemcpyDeviceToHost) == hipSuccess);
+      CHECK(hr == hg);
+      // Exercise unaligned xe16 fallback (pointer % 16 != 0) on both tile and gemm paths
+      if (nt == 4u || nt == 17u || nt == 65u) {
+        uint16_t* unaligned = dxe_got + 1;
+        CHECK(hipMemset(unaligned, 0x3C, (size_t) n16 * c.rows * 2) == hipSuccess &&
+              hipMemset(dov1, 0, 4) == hipSuccess);
+        CHECK(mm_tokens_swiglu_x16(c.type, dwg, dwu, c.rows, c.cols, dx16, nt, lim, unaligned, dov1, nullptr));
+        CHECK(hipDeviceSynchronize() == hipSuccess &&
+              hipMemcpy(hg.data(), unaligned, hg.size() * 2, hipMemcpyDeviceToHost) == hipSuccess &&
+              hipMemcpy(&ov1, dov1, 4, hipMemcpyDeviceToHost) == hipSuccess && ov1 == 0 && hr == hg);
+      }
+    }
+    // Mutation check: swapping wg and wu must differ (proves both gate & up are active and not symmetric)
+    if (c.type == 8u && c.cols == 2048u) {
+      CHECK(mm_x16_whole(dx, c.cols, 17u, c.cols, dx16, dov0, nullptr));
+      CHECK(mm_tokens_swiglu_x16(c.type, dwg, dwu, c.rows, c.cols, dx16, 17u, INFINITY, dxe_ref, dov0, nullptr));
+      CHECK(mm_tokens_swiglu_x16(c.type, dwu, dwg, c.rows, c.cols, dx16, 17u, INFINITY, dxe_got, dov1, nullptr));
+      std::vector<uint16_t> ha((size_t) 32u * c.rows), hb((size_t) 32u * c.rows);
+      CHECK(hipMemcpy(ha.data(), dxe_ref, ha.size() * 2, hipMemcpyDeviceToHost) == hipSuccess &&
+            hipMemcpy(hb.data(), dxe_got, hb.size() * 2, hipMemcpyDeviceToHost) == hipSuccess && ha != hb);
+    }
+    // Overflow detection on both tile (n=4, n=33) and gemm (n=80) paths via large activations
+    if (c.type == 8u && c.cols == 2048u) {
+      std::vector<float> xbig((size_t) 80u * c.cols, 500.0f);
+      CHECK(hipMemcpy(dx, xbig.data(), xbig.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
+      for (uint32_t nt : {4u, 33u, 80u}) {
+        CHECK(hipMemset(dov0, 0, 4) == hipSuccess && hipMemset(dov1, 0, 4) == hipSuccess);
+        CHECK(mm_x16_whole(dx, c.cols, nt, c.cols, dx16, dov0, nullptr));
+        CHECK(mm_tokens_swiglu_x16(c.type, dwg, dwu, c.rows, c.cols, dx16, nt, INFINITY, dxe_got, dov1, nullptr));
+        int32_t ov1 = 0;
+        CHECK(hipMemcpy(&ov1, dov1, 4, hipMemcpyDeviceToHost) == hipSuccess && ov1 == 1);
+      }
+    }
+    for (void* p : {(void*) dwg, (void*) dwu, (void*) dx, (void*) dga, (void*) dup, (void*) dx16, (void*) dxe_ref,
+                    (void*) dxe_got, (void*) dov0, (void*) dov1})
+      CHECK(hipFree(p) == hipSuccess);
+  }
+  std::printf("  mm_tokens_swiglu_x16 (all 7 types & shapes, n=1..131, lim/pad/unaligned/overflow): 0-ULP bit-exact\n");
+}
+
 static void swiglu_nan_case() {
   // P1.2: NaN inputs with finite lim <= 65504 must propagate NaN and set overflow across vectorized & fused SwiGLU
   constexpr uint32_t N = 64u, cols = 256u, rows = 128u;
@@ -1066,10 +1224,12 @@ static void swiglu_nan_case() {
         hipMemcpy(dw_nan, wbf_nan.data(), wbf_nan.size() * 2, hipMemcpyHostToDevice) == hipSuccess &&
         hipMemcpy(dx, hx.data(), hx.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
   CHECK(hipMemset(dov, 0, 4) == hipSuccess && mm_x16_whole(dx, cols, max_nt, cols, x16_in, dov, nullptr));
-  // mm_tokens_swiglu_x16 (BF16, nt=80 -> gemm_swiglu_kernel)
-  CHECK(hipMemset(dov, 0, 4) == hipSuccess);
-  CHECK(mm_tokens_swiglu_x16(30u, dw_nan, dw_ok, rows, cols, x16_in, max_nt, lim, xe16, dov, nullptr));
-  CHECK(hipDeviceSynchronize() == hipSuccess && hipMemcpy(&ov, dov, 4, hipMemcpyDeviceToHost) == hipSuccess && ov != 0);
+  // mm_tokens_swiglu_x16 (BF16, nt=4 -> tile_swiglu_kernel, nt=80 -> gemm_swiglu_kernel)
+  for (uint32_t nt : {4u, max_nt}) {
+    CHECK(hipMemset(dov, 0, 4) == hipSuccess);
+    CHECK(mm_tokens_swiglu_x16(30u, dw_nan, dw_ok, rows, cols, x16_in, nt, lim, xe16, dov, nullptr));
+    CHECK(hipDeviceSynchronize() == hipSuccess && hipMemcpy(&ov, dov, 4, hipMemcpyDeviceToHost) == hipSuccess && ov != 0);
+  }
 
   // mm_group_swiglu (Q8_0, nt=4 -> group_swiglu_kernel, nt=80 -> group_gemm_swiglu_kernel)
   const uint64_t bpr = (uint64_t) (cols / 32u) * 34u, mat_b = (uint64_t) rows * bpr;
@@ -1489,6 +1649,7 @@ int main() {
   group_swiglu_case();
   swiglu_nan_case();
   q5kr_case();
+  dense_swiglu_case();
   char err[OSMOS_ERR] = "";
   if (which != TestModel::kNone) {
     Gguf* g = test_open_model(path, which, err);

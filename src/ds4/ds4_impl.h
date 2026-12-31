@@ -455,6 +455,7 @@ struct Forward
   int layer_lo, layer_hi;
   bool is_primary, is_last;
   uint32_t n_stages;
+  uint32_t lanes; /* planned concurrent sequence lanes for discrete VRAM reserve sizing (0: 1 lane) */
   struct Forward *stages[OSMOS_MAX_GPUS];
   OsmosLedger *stage_ledger; /* owned by secondary stages; NULL on primary */
   float *h_bounce_h, *h_bounce_fpre, *h_bounce_taps;
@@ -612,6 +613,17 @@ bool fwd_mat2(Forward *f, const GgufTensor *t0, const void *w0, uint32_t rows0, 
 bool fwd_mat2_on(Forward *f, const GgufTensor *t0, const void *w0, uint32_t rows0, float *y0, uint32_t ys0,
                  const GgufTensor *t1, const void *w1, uint32_t rows1, float *y1, uint32_t ys1, uint32_t cols,
                  const float *x, uint32_t xs, uint32_t n, bool ready, void *stream);
+typedef struct Ds4MatSpec
+{
+  const GgufTensor *t;
+  const void *w;
+  uint32_t rows;
+  float *y;
+  uint32_t ys;
+} Ds4MatSpec;
+
+bool fwd_mat_group(Forward *f, const Ds4MatSpec *specs, uint32_t count, uint32_t cols, const float *x, uint32_t xs,
+                   uint32_t n, bool ready);
 bool fwd_mat_ready(Forward *f, const GgufTensor *t, const void *w, uint32_t rows, uint32_t cols, const float *x,
                    uint32_t xs, uint32_t n, float *y, uint32_t ys, bool ready);
 bool fwd_mat_ready_on(Forward *f, const GgufTensor *t, const void *w, uint32_t rows, uint32_t cols, const float *x,
@@ -678,6 +690,7 @@ void ds4_mgpu_destroy_stages(Forward *f);
 bool ds4_mgpu_drain_all(const Forward *f);
 const Forward *ds4_mgpu_stage_for_layer(const Forward *f, int l, uint32_t *idx_out);
 bool ds4_mgpu_seq_create(Forward *f, Seq *s, char err[OSMOS_ERR]);
+uint64_t ds4_stage_seq_vram_bytes(const Forward *st);
 void ds4_mgpu_seq_destroy(Seq *s);
 bool ds4_mgpu_handoff_to(Forward *root, uint32_t prev_d, uint32_t cur_d, char err[OSMOS_ERR]);
 bool ds4_mgpu_handoff_back(Forward *root, uint32_t last_d, char err[OSMOS_ERR]);

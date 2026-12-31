@@ -47,7 +47,7 @@ typedef float f4 __attribute__((ext_vector_type(4)));
 // smallest nonzero |q| x |k| under 2^-126 (a product under- or subnormal-rounded) or its largest at 2^127 (an fma's
 // finite past a product's inf), its sum taken again the multiply-then-add way (counted into fallbacks)
 template <int TOK, bool GATHER, bool FMA = false>
-__device__ inline void index_score_body(
+__device__ __attribute__((always_inline)) inline void index_score_body(
     const float* __restrict__ q, const uint8_t* __restrict__ keys, uint32_t kfmt, const float* __restrict__ w,
     const int32_t* __restrict__ pos, uint32_t ratio, uint32_t heads, uint32_t hd, uint32_t n_tok,
     float* __restrict__ score, uint32_t stride, const uint32_t* __restrict__ list, const uint32_t* __restrict__ n_list,

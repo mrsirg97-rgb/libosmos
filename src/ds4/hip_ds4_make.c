@@ -513,6 +513,7 @@ Forward *forward_create_with(const Weights *w, const ForwardOptions *o, char err
   f->n_stages = n_stages, f->stages[0] = f;
   f->ledger = o->ledger, f->bufs.ledger = o->ledger;
   f->w = w, f->g = geo, f->n_layers = n_layers, f->n_visits = f->n_rings = n_layers, f->max_ctx = max_ctx;
+  f->lanes = o->lanes;
   f->no_guess = o->no_guess, f->budget = budget, f->ahead_limit = o->ahead_limit, f->logit_rows = o->logit_rows;
   f->ram_kept = o->fill_set ? o->fill : FIT_RAM_FREE;
   f->eg_layers = fwd_engram_layers(w, n_layers);

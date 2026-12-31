@@ -42,7 +42,9 @@ static int32_t g_skip = 0; /* the decoder skip's reach before a prompt's end (0:
 
 static bool g_fail_mark_save = false;
 static bool g_fail_mark_load = false;
+static int32_t g_bad_load_pos = -1; /* when >= 0, mock load/mark_load leaves s->pos at this mismatched value */
 static int g_mark_load_calls = 0;
+static int g_mark_tries = 0; /* points asked for, kept or not */
 static int g_save_calls = 0;
 
 bool gpu_alive(void) { return true; }
@@ -126,6 +128,7 @@ uint64_t oseq_mark_bytes_back(const OsmosSeq *s, uint32_t back) { return (void)b
 
 bool oseq_mark_save(const OsmosSeq *s, void *out, uint64_t bytes, char err[OSMOS_ERR])
 {
+  g_mark_tries++;
   if (g_fail_mark_save)
     return osmos_fail(err, "injected mark save fail");
   assert(bytes == sizeof(int32_t) * 3);
@@ -140,6 +143,7 @@ bool oseq_mark_save_back(const OsmosSeq *s, uint32_t back, void *out, uint64_t b
 {
   if (!back)
     return oseq_mark_save(s, out, bytes, err);
+  g_mark_tries++;
   if (g_fail_mark_save)
     return osmos_fail(err, "injected mark save fail");
   assert(s && s->e && s->e->can_mark_back && (int32_t)back < s->pos);
@@ -160,7 +164,7 @@ bool oseq_mark_load(OsmosSeq *s, const void *in, uint64_t bytes, char err[OSMOS_
   assert(bytes == sizeof(int32_t) * 3);
   int32_t v[3];
   memcpy(v, in, sizeof v);
-  s->pos = v[0], s->decoded_math = v[1] != 0, s->dec_from = v[2];
+  s->pos = g_bad_load_pos >= 0 ? g_bad_load_pos : v[0], s->decoded_math = v[1] != 0, s->dec_from = v[2];
   return true;
 }
 
@@ -195,7 +199,7 @@ bool oseq_load_from(OsmosSeq *s, uint64_t bytes, StateSource src, void *ctx, cha
   int32_t v[3];
   if (!src(ctx, v, sizeof v))
     return false;
-  s->pos = v[0], s->decoded_math = v[1] != 0, s->dec_from = v[2];
+  s->pos = g_bad_load_pos >= 0 ? g_bad_load_pos : v[0], s->decoded_math = v[1] != 0, s->dec_from = v[2];
   return true;
 }
 
@@ -565,7 +569,7 @@ int main(void)
     eng.apart = true;
   }
 
-  /* 14) 0.34.3: !osmos_reads_apart skips n-1 prompt split & mark, preserves assistant tokens in Slots,
+  /* 14) 0.34.3: !osmos_reads_apart never splits a read for its prompt's point, preserves assistant tokens in Slots,
          and non-destructive slots_read_stream lets multiple conversations share one cached prefix slot */
   {
     eng.apart = false;
@@ -576,7 +580,7 @@ int main(void)
     g_plain_reads = 0, g_marks = 0;
     assert(conv_continue(&c, &sv, p14, 32));
     assert(conv_read(&c, &sv, G(p14), 32, 32, 0, false, &row));
-    assert(g_plain_reads == 1 && g_marks == 0 && c.prompt.n == 0 && row == 31);
+    assert(g_plain_reads == 1 && g_marks == 1 && c.prompt.n == 32 && row == 31);
     append_decoded(&c, 12000);
     append_decoded(&c, 12001);
     assert(c.held.n == 34);
@@ -719,7 +723,7 @@ int main(void)
         assert(k16.share == 0 && k16.s->pos == 80 && k16.s->prompt_end == 80);
         assert(slots_in_ram(s16) == kept + (i == 1));
         assert(i != 1 || (g_save_pos == 40 && g_save_end == 40));
-        assert(k16.user.n == mark && k16.prompt.n == (apart ? 79u : 0u));
+        assert(k16.user.n == mark && k16.prompt.n == (apart ? 79u : 80u));
       }
       assert(slots_shared(s16, q[1], 80) >= 40 && slots_shared(s16, q[1] + 1, 79) == 0);
 
@@ -1153,6 +1157,243 @@ int main(void)
     assert(g_plain_reads == 1 && g_marks == 0 && b1.prompt.n == 0 && b2.prompt.n == 0 && rows[0] == 39 && rows[1] == 79);
     conv_destroy(&b2);
     conv_destroy(&b1);
+  }
+
+  /* 24) one math (!osmos_reads_apart): a reply sent back changed goes on from the prompt's point, not from nothing.
+         One read a prompt either way: the point a token back where the family can, else at the prompt's end */
+  for (int back = 0; back < 2; back++)
+  {
+    eng.apart = false, eng.can_mark_back = back != 0, g_reach = 0;
+    const uint32_t at = back ? 39 : 40;
+    Server v24 = sv;
+    v24.slots = NULL, v24.window = 16, g_window = 16;
+    int32_t p24[80], echo[80], q24[80];
+    for (int t = 0; t < 80; t++)
+      p24[t] = 90000 + t, echo[t] = t < 40 ? p24[t] : 91000 + t, q24[t] = 92000 + t;
+    Conv r, r2;
+    assert(conv_create(&r, &v24) && conv_create(&r2, &v24));
+    g_plain_reads = 0, g_marks = 0, g_marks_full = 0;
+    assert(conv_continue(&r, &v24, p24, 40) && conv_read(&r, &v24, G(p24), 40, 40, 0, true, &row));
+    assert(g_plain_reads == 1 && row == 39 && g_marks == 1 && g_marks_full == 1 && r.prompt.n == at);
+    for (int t = 40; t < 50; t++)
+      append_decoded(&r, echo[t]);
+
+    /* the reply exact: held whole, no point loaded */
+    g_mark_load_calls = 0;
+    assert(conv_reach(&r, &v24, echo, 60) == 50 && conv_continue(&r, &v24, echo, 60));
+    assert(r.held.n == 50 && !strcmp(r.via, "held") && !g_mark_load_calls);
+
+    /* the reply changed at its first token: the prompt's point, as conv_reach told the scheduler */
+    assert(conv_reach(&r, &v24, p24, 60) == at && conv_continue(&r, &v24, p24, 60));
+    assert(r.held.n == at && r.s->pos == (int32_t)at && !strcmp(r.via, "prompt-point") && g_mark_load_calls == 1);
+    assert(conv_read(&r, &v24, G(p24), 60 - at, 60, 0, true, &row) && r.prompt.n == (back ? 59u : 60u));
+
+    /* the same prompt again (a reply asked for anew): only a point a token back has room for it */
+    for (int t = 0; t < 10; t++)
+      append_decoded(&r, 93000 + t);
+    assert(conv_reach(&r, &v24, p24, 60) == (back ? 59u : 0u) && conv_continue(&r, &v24, p24, 60));
+    assert(r.held.n == (back ? 59u : 0u));
+
+    /* a prompt changed inside the last one: past every point, read whole and never from a stale one */
+    assert(conv_read(&r, &v24, G(p24), 60 - r.held.n, 60, 0, true, &row));
+    assert(conv_reach(&r, &v24, echo, 60) == 0 && conv_continue(&r, &v24, echo, 60) && !r.held.n && !r.prompt.n);
+
+    /* a rollback into the prompt drops its point */
+    assert(conv_read(&r, &v24, G(p24), 60, 60, 0, true, &row));
+    g_reach = 30;
+    assert(conv_continue(&r, &v24, echo, 60) && r.held.n == 40 && !strcmp(r.via, "rollback") && !r.prompt.n);
+    g_reach = 0;
+
+    /* lanes read together: one read, a point each */
+    assert(conv_restart(&r, &v24) && conv_restart(&r2, &v24));
+    Conv *two[2] = {&r, &r2};
+    const Gen g1 = {.ids = p24, .n = 40, .spec = 1}, g2 = {.ids = q24, .n = 50, .spec = 1};
+    const Gen *const gs[2] = {&g1, &g2};
+    const uint32_t ks[2] = {40, 50};
+    uint32_t rows[2] = {0, 0};
+    g_plain_reads = 0, g_marks = 0, g_marks_full = 0;
+    assert(conv_read_batch(two, gs, ks, 2, &v24, rows, err));
+    assert(g_plain_reads == 1 && rows[0] == 39 && rows[1] == 89 && g_marks == 2 && g_marks_full == 2);
+    assert(r.prompt.n == at && r2.prompt.n == (back ? 49u : 50u));
+    append_decoded(&r2, 94000);
+    assert(conv_continue(&r2, &v24, q24, 60) && r2.held.n == r2.prompt.n && !strcmp(r2.via, "prompt-point"));
+
+    /* a read in pieces: one point, by its last piece, alone or with another lane */
+    assert(conv_restart(&r, &v24) && conv_restart(&r2, &v24));
+    g_marks = 0, g_plain_reads = 0;
+    assert(conv_read(&r, &v24, G(p24), 15, 40, 0, true, &row) && conv_read(&r, &v24, G(p24), 15, 40, 0, true, &row));
+    assert(!g_marks && !r.prompt.n && conv_read(&r, &v24, G(p24), 10, 40, 0, true, &row));
+    assert(g_marks == 1 && r.prompt.n == at && g_plain_reads == 3 && conv_restart(&r, &v24));
+    g_marks = 0;
+    assert(conv_read_batch(two, gs, (const uint32_t[]){15, 50}, 2, &v24, rows, err));
+    assert(g_marks == 1 && !r.prompt.n && r2.prompt.n == (back ? 49u : 50u));
+
+    /* a read that stopped a token short, as the same prompt asked again by a rollback: the point stays there */
+    assert(conv_restart(&r, &v24) && conv_read(&r, &v24, G(p24), 39, 40, 0, true, &row));
+    assert(conv_read(&r, &v24, G(p24), 1, 40, 0, true, &row) && r.held.n == 40 && r.prompt.n == 39);
+
+    /* caching off for one lane of a batch: no point for it */
+    assert(conv_restart(&r, &v24) && conv_restart(&r2, &v24));
+    r.no_cache = true, g_marks = 0;
+    assert(conv_read_batch(two, gs, ks, 2, &v24, rows, err) && g_marks == 1 && !r.prompt.n && r2.prompt.n);
+
+    /* a point not kept is asked for once */
+    g_fail_mark_save = true, g_mark_tries = 0;
+    assert(conv_restart(&r, &v24) && conv_read(&r, &v24, G(p24), 40, 40, 0, true, &row) && g_mark_tries == 1);
+    g_fail_mark_save = false;
+
+    /* a point not kept, or not loaded back: read whole, no failure */
+    g_fail_mark_save = true;
+    assert(conv_restart(&r, &v24) && conv_read(&r, &v24, G(p24), 40, 40, 0, true, &row) && !r.prompt.n);
+    g_fail_mark_save = false;
+    append_decoded(&r, 95000);
+    assert(conv_continue(&r, &v24, p24, 60) && !r.held.n && !r.s->pos);
+    assert(conv_read(&r, &v24, G(p24), 40, 40, 0, true, &row) && r.prompt.n == at);
+    append_decoded(&r, 95001);
+    g_fail_mark_load = true;
+    assert(conv_continue(&r, &v24, p24, 60) && !r.held.n && !r.s->pos);
+    g_fail_mark_load = false;
+
+    /* caching off: no point */
+    r.no_cache = true, g_marks = 0;
+    assert(conv_read(&r, &v24, G(p24), 40, 40, 0, true, &row) && !g_marks && !r.prompt.n);
+    conv_destroy(&r2), conv_destroy(&r);
+    eng.apart = true, eng.can_mark_back = false, g_window = 0;
+  }
+
+  /* 25) apart, no mark a token back: a prompt's point not kept is not asked for again at its end */
+  {
+    int32_t p25[40];
+    for (int t = 0; t < 40; t++)
+      p25[t] = 96000 + t;
+    assert(conv_restart(&c, &sv));
+    g_fail_mark_save = true, g_mark_tries = 0;
+    assert(conv_read(&c, &sv, G(p25), 40, 40, 0, false, &row) && g_mark_tries == 1 && !c.prompt.n);
+    g_fail_mark_save = false;
+  }
+
+  /* 26) one math: a conversation set aside after its reply is kept whole with its prompt's point: the reply sent back
+         exact goes on past it, changed from the point - in RAM and in the folder */
+  for (int k26 = 0; k26 < 4; k26++)
+  {
+    const bool back = k26 & 1, folder = k26 & 2;
+    eng.apart = false, eng.can_mark_back = back, g_reach = 0;
+    const uint32_t at = back ? 39 : 40;
+    char d26[] = "/tmp/test_conv26_XXXXXX";
+    assert(mkdtemp(d26));
+    SlotsOptions o26 = {.dir = folder ? d26 : NULL, .cap = 4, .ram_bytes = folder ? 0 : UINT64_MAX, .min_tokens = 8,
+                        .identity = 26};
+    Slots *s26 = slots_create(&o26, err);
+    assert(s26);
+    Server v26 = sv;
+    v26.slots = s26, v26.window = 0;
+    int32_t p26[80], echo[80], other[80];
+    for (int t = 0; t < 80; t++)
+      p26[t] = 100000 + t, echo[t] = t < 40 ? p26[t] : 101000 + t, other[t] = 102000 + t;
+    Conv r;
+    assert(conv_create(&r, &v26));
+    assert(conv_continue(&r, &v26, p26, 40) && conv_read(&r, &v26, G(p26), 40, 40, 0, false, &row));
+    for (int t = 40; t < 50; t++)
+      append_decoded(&r, echo[t]);
+    for (int turn = 0; turn < 3; turn++)
+    {
+      /* another conversation takes the lane */
+      assert(conv_continue(&r, &v26, other, 60) && !r.held.n && !r.prompt.n);
+      assert(conv_read(&r, &v26, G(other), 60, 60, 0, false, &row));
+      g_fail_mark_load = turn == 2;
+      if (!turn) /* exact: whole, its point back with it */
+      {
+        assert(conv_continue(&r, &v26, echo, 60) && r.held.n == 50 && r.s->pos == 50 && !strcmp(r.via, "slot"));
+        assert(r.prompt.n == at && !memcmp(r.held.v, echo, 50 * sizeof *echo));
+        assert(conv_reach(&r, &v26, p26, 60) == at); /* so a reply changed now is served in place */
+      }
+      else if (turn == 1) /* changed: the point */
+      {
+        assert(conv_continue(&r, &v26, p26, 60) && r.held.n == at && r.s->pos == (int32_t)at);
+        assert(!strcmp(r.via, "slot") && r.prompt.n == at && !memcmp(r.held.v, p26, at * sizeof *p26));
+        assert(conv_read(&r, &v26, G(p26), 60 - at, 60, 0, false, &row) && r.held.n == 60);
+      }
+      else /* a point not loaded back: read whole */
+        assert(conv_continue(&r, &v26, p26, 60) && !r.held.n && !r.s->pos && !r.prompt.n && !strcmp(r.via, "none"));
+      g_fail_mark_load = false;
+    }
+    if (folder) /* a .bin whose parts do not add up: read whole */
+    {
+      char sh[160];
+      snprintf(sh, sizeof sh, "for f in %s/*.bin; do printf '\\377' | dd of=$f bs=1 seek=8 conv=notrunc 2>/dev/null; done", d26);
+      for (int t = 60; t < 70; t++)
+        append_decoded(&r, 103000 + t);
+      assert(!system(sh) && conv_continue(&r, &v26, echo, 60) && !r.held.n && !r.prompt.n && !strcmp(r.via, "none"));
+    }
+    conv_destroy(&r);
+    assert(!folder || slots_in_dir(s26));
+    slots_destroy(s26);
+    char rm[64];
+    snprintf(rm, sizeof rm, "rm -r %s", d26);
+    assert(!system(rm));
+    eng.apart = true, eng.can_mark_back = false;
+  }
+
+  /* 27) v0.39.2 conv hardening:
+         (a) conv_read_batch promotes prompt -> user when mark == prompt.n (matches conv_read)
+         (b) conv_load rejects position mismatch and h.state == 0; go_back restarts cleanly on position mismatch */
+  {
+    eng.apart = false, eng.can_mark_back = false, g_reach = 0;
+    int32_t p27[80], p27b[80];
+    for (int t = 0; t < 80; t++)
+      p27[t] = 110000 + t, p27b[t] = 120000 + t;
+    Conv ca, cb;
+    assert(conv_create(&ca, &sv) && conv_create(&cb, &sv));
+    assert(conv_continue(&ca, &sv, p27, 40) && conv_read(&ca, &sv, G(p27), 40, 40, 0, false, &row));
+    assert(ca.prompt.n == 40 && ca.user.n == 0);
+    assert(conv_continue(&cb, &sv, p27b, 20) && conv_read(&cb, &sv, G(p27b), 20, 20, 0, false, &row));
+    /* Batch-continue ca with mark == 40 (matches ca.prompt.n): must promote ca.prompt -> ca.user before overwriting */
+    assert(conv_continue(&ca, &sv, p27, 60) && ca.held.n == 40);
+    Gen ga = {.ids = p27, .n = 60, .mark = 40}, gb = {.ids = p27b, .n = 40, .mark = 0};
+    Conv *cs[2] = {&ca, &cb};
+    const Gen *gs[2] = {&ga, &gb};
+    const uint32_t ks[2] = {20, 20};
+    uint32_t rows[2] = {0, 0};
+    assert(conv_read_batch(cs, gs, ks, 2, &sv, rows, err));
+    assert(ca.user.n == 40 && ca.prompt.n == 60 && ca.held.n == 60);
+
+    /* (b) go_back position mismatch restarts cleanly instead of desyncing held.n vs s->pos */
+    for (int t = 60; t < 70; t++)
+      append_decoded(&ca, 130000 + t);
+    g_bad_load_pos = 12;
+    assert(conv_continue(&ca, &sv, p27, 65) && ca.held.n == 0 && ca.s->pos == 0 && !strcmp(ca.via, "none"));
+    g_bad_load_pos = -1;
+
+    /* conv_load position mismatch (slot says 50 tokens, loaded seq reports pos=12) fails closed to full prefill */
+    SlotsOptions o27 = {.cap = 4, .ram_bytes = UINT64_MAX, .min_tokens = 8, .identity = 27};
+    Slots *s27 = slots_create(&o27, err);
+    assert(s27);
+    Server v27 = sv;
+    v27.slots = s27;
+    assert(conv_continue(&ca, &v27, p27, 40) && conv_read(&ca, &v27, G(p27), 40, 40, 0, false, &row));
+    for (int t = 40; t < 50; t++)
+      append_decoded(&ca, p27[t]);
+    conv_set_aside(&ca, &v27);
+    assert(conv_restart(&ca, &v27));
+    g_bad_load_pos = 12;
+    assert(conv_continue(&ca, &v27, p27, 60) && ca.held.n == 0 && ca.s->pos == 0 && !strcmp(ca.via, "none"));
+    g_bad_load_pos = -1;
+
+    /* conv_load rejects KeptHead with h.state == 0 without allocating point_room */
+    uint8_t *bad_zero = calloc(1, 32);
+    assert(bad_zero);
+    const uint64_t hdr[2] = {0, 16}; /* h.state = 0, h.point = 16 */
+    memcpy(bad_zero, hdr, sizeof hdr);
+    int32_t pz[60];
+    for (int t = 0; t < 60; t++)
+      pz[t] = 140000 + t;
+    bool kept_z = false;
+    assert(slots_put(s27, pz, 50, bad_zero, 32, 40, &kept_z, err) && kept_z);
+    assert(conv_continue(&ca, &v27, pz, 60) && ca.held.n == 0 && ca.s->pos == 0 && !strcmp(ca.via, "none"));
+
+    conv_destroy(&cb), conv_destroy(&ca);
+    slots_destroy(s27);
+    eng.apart = true;
   }
 
   conv_destroy(&c);

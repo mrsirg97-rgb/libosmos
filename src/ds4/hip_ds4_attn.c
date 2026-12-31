@@ -273,27 +273,37 @@ bool fwd_attention(Forward *f, int l, char *err)
       return osmos_fail(err, "the candidate blocks without their bits (max_ctx under them)");
     ix_skip = !ix_need && !ix_masked && max_vis <= (uint32_t)g->ix_topk;
   }
-  /* q_a, kv, comp_kv/comp_gate, and ix_proj all share layer_in's x16(b->x); then q_a_norm writes x16(b->qa),
-     shared by q_b and ix_q_b (skipping redundant mm_x16 conversions across all 4 KV and 8 IX source layers) */
+  /* q_a, kv, comp_kv/comp_gate, and ix_proj all share layer_in's x16(b->x); group same-type projections via
+     fwd_mat_group (mm_batch / mm_run2 / mv_slabs), then q_a_norm writes x16(b->qa), shared by q_b and ix_q_b */
   const bool x_ready = !f->probe;
-  bool ok = fwd_mat2(f, L->q_a, fwd_dev(f, L->q_a), QL, b->qa, QL, L->kv, fwd_dev(f, L->kv), HD, b->kv, HD, D, b->x, D,
-                     n, x_ready) &&
+  Ds4MatSpec x_specs[5];
+  uint32_t nx = 0;
+  x_specs[nx++] = (Ds4MatSpec){L->q_a, fwd_dev(f, L->q_a), QL, b->qa, QL};
+  x_specs[nx++] = (Ds4MatSpec){L->kv, fwd_dev(f, L->kv), HD, b->kv, HD};
+  if (kv_src)
+  {
+    if (ratio == 1)
+      x_specs[nx++] = (Ds4MatSpec){L->comp_kv, fwd_dev(f, L->comp_kv), HD, b->lat, HD};
+    else
+    {
+      x_specs[nx++] = (Ds4MatSpec){L->comp_kv, fwd_dev(f, L->comp_kv), HD, b->kvc, HD};
+      x_specs[nx++] = (Ds4MatSpec){L->comp_gate, fwd_dev(f, L->comp_gate), HD, b->scg, HD};
+    }
+  }
+  if (ix_src && !ix_skip)
+    x_specs[nx++] = (Ds4MatSpec){L->ix_proj, fwd_dev(f, L->ix_proj), nh, b->wix, nh};
+  bool ok = fwd_mat_group(f, x_specs, nx, D, b->x, D, n, x_ready) &&
             fwd_lora(f, DS4_SITE_Q_A, b->x, D, NULL, n, b->qa, QL) &&
             fwd_lora(f, DS4_SITE_KV, b->x, D, NULL, n, b->kv, HD);
-  if (ok && kv_src)
-    ok = ratio == 1 ? fwd_mat_ready(f, L->comp_kv, fwd_dev(f, L->comp_kv), HD, D, b->x, D, n, b->lat, HD, x_ready)
-                    : fwd_mat2(f, L->comp_kv, fwd_dev(f, L->comp_kv), HD, b->kvc, HD, L->comp_gate,
-                               fwd_dev(f, L->comp_gate), HD, b->scg, HD, D, b->x, D, n, x_ready);
-  if (ok && ix_src && !ix_skip)
-    ok = fwd_mat_ready(f, L->ix_proj, fwd_dev(f, L->ix_proj), nh, D, b->x, D, n, b->wix, nh, x_ready);
   const bool qa_x16 = !f->int4 || fwd_mm_takes(fwd_type(f, L->q_b), H * HD, QL) ||
                       (ix_src && !ix_skip && fwd_mm_takes(fwd_type(f, L->ix_q_b), nh * ih, QL));
   ok = ok && (qa_x16 ? ops_rms_x16(b->qa, QL, QL, fwd_f32(f, L->q_a_norm), g->rms_eps, n, b->qa, QL, b->x16,
                                    f->ovf_dev, NULL)
                      : ops_rms(b->qa, QL, QL, fwd_f32(f, L->q_a_norm), g->rms_eps, n, b->qa, QL, NULL)) &&
-       fwd_mat_ready(f, L->q_b, fwd_dev(f, L->q_b), H * HD, QL, b->qa, QL, n, b->q, H * HD, qa_x16) &&
-       (!ix_src || ix_skip ||
-        fwd_mat_ready(f, L->ix_q_b, fwd_dev(f, L->ix_q_b), nh * ih, QL, b->qa, QL, n, b->qix, nh * ih, qa_x16)) &&
+       ((ix_src && !ix_skip)
+            ? fwd_mat2(f, L->q_b, fwd_dev(f, L->q_b), H * HD, b->q, H * HD, L->ix_q_b, fwd_dev(f, L->ix_q_b), nh * ih,
+                       b->qix, nh * ih, QL, b->qa, QL, n, qa_x16)
+            : fwd_mat_ready(f, L->q_b, fwd_dev(f, L->q_b), H * HD, QL, b->qa, QL, n, b->q, H * HD, qa_x16)) &&
        fwd_lora(f, DS4_SITE_Q_B, b->qa, QL, NULL, n, b->q, H * HD) &&
        (!f->probe || ops_rope(b->q, H, HD, RD, H * HD, freqs, b->pos, false, n, NULL));
   /* every token's keys finished and into its sequence's window before any attends (a later one of a sequence reads

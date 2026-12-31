@@ -6,6 +6,22 @@
 #include "osmos/gpu/quant.h"
 #include "osmos/mem/rowstream.h"
 
+int hy4_engram_pace_layer(const Hy4Geometry *g)
+{
+  if (!g || g->n_engram < 2 || g->n_layers <= 0 || g->n_layers > HY4_MAX_LAYERS)
+    return -1;
+  int last = -1, prev = -1;
+  for (int l = 0; l < g->n_layers; l++)
+    if (g->engram[l])
+      prev = last, last = l;
+  /* Record the pace event 5 layers before the final Engram layer (leaving 4 full MoE layers = 5-25 ms of GPU runway
+     in flight when the event fires) so the final SSD read runs mid-step instead of at t=4 ms, keeping NVMe out of
+     >100 ms APST PS3 sleep before the next step's e=0 read. */
+  if (last < 9 || prev < 0 || last - 5 <= prev)
+    return -1;
+  return last - 5;
+}
+
 bool hy4_engram_offsets(Hy4Forward *f, const Hy4Run *run, uint32_t runs, uint32_t n, const int32_t *tokens,
                         bool issue_first)
 {
@@ -83,10 +99,24 @@ bool hy4_engram_layer(Hy4Forward *f, int e, uint32_t n)
             quant_dequant(t->type, f->eg_raw, count * (uint64_t)g->engram_dim, f->eg_rows, f->st));
   }
   const uint64_t at = (uint64_t)e * count;
-  const double t0 = root->pf.on ? osmos_now_s() : 0;
-  bool ok = rowstream_wait(&root->eg_rs);
-  if (ok && e + 1 < g->n_engram)
-    ok = rowstream_issue(&root->eg_rs, at + count, (uint32_t)count, root->eg_row_bytes);
+  double t0 = 0.0;
+  bool ok = true;
+  if (root->eg_pace_on && e == g->n_engram - 1)
+  {
+    /* Wait for the mid-step pace event (sleeping wait, zero CPU spin) while 4 MoE layers remain queued on the GPU,
+       then read this final Engram layer so NVMe stays warm into the next step's e=0. */
+    ok = gpu_event_wait(root->eg_pace_ev, false);
+    t0 = root->pf.on ? osmos_now_s() : 0.0;
+    ok = ok && rowstream_issue(&root->eg_rs, at, (uint32_t)count, root->eg_row_bytes) &&
+         rowstream_wait(&root->eg_rs);
+  }
+  else
+  {
+    t0 = root->pf.on ? osmos_now_s() : 0.0;
+    ok = rowstream_wait(&root->eg_rs);
+    if (ok && e + 1 < g->n_engram && !(root->eg_pace_on && e + 1 == g->n_engram - 1))
+      ok = rowstream_issue(&root->eg_rs, at + count, (uint32_t)count, root->eg_row_bytes);
+  }
   const double t1 = root->pf.on ? osmos_now_s() : 0;
   ok = ok && hipMemcpyAsync(f->eg_raw, rowstream_rows(&root->eg_rs, at), count * root->eg_row_bytes,
                             hipMemcpyHostToDevice, (hipStream_t)f->st) == hipSuccess &&

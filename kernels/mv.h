@@ -1644,6 +1644,64 @@ bool narrow_launch(const void* w, uint32_t rows, uint32_t cols, const float* x, 
   return hipGetLastError() == hipSuccess;
 }
 
+#if !defined(__CUDACC__)
+// Single-wave per (row, token) narrow matvec for HIP: spreads rows <= 4 across rows * n_tok CUs (e.g. Qwen4 mixer
+// inject 4x8192 at S=4/8 plain & drafted -> 16..256 WGs instead of 3..4) while keeping exact per-lane chunk FMA order
+// and warp reduction tree -> 0-ULP bit-identical to mv::kernel, mv::narrow_kernel, and q4x_hc_norm_inject_t.
+template <quant::Type T, int U = 4>
+__global__ __launch_bounds__(kWave) void narrow_r1_kernel(const uint8_t* __restrict__ w, uint32_t rows, uint32_t cols,
+                                                          const float* __restrict__ x, uint32_t xs, uint32_t n_tok,
+                                                          float* __restrict__ y, uint32_t ys) {
+  const uint32_t t0 = blockIdx.x, q = blockIdx.y;
+  const int lane = threadIdx.x;
+  if (t0 >= n_tok || q >= rows) return;
+  const uint8_t* base = quant::row_base<T>(w, q, cols);
+  const float* xt = x + (uint64_t) t0 * xs;
+  const uint32_t chunks = cols / quant::kChunk;
+  float acc = 0.0f;
+  uint32_t c = lane;
+  if constexpr (U > 1) {
+    for (; c + (uint32_t) (U - 1) * kWave < chunks; c += (uint32_t) U * kWave) {
+      float4 xa[U], xb[U];
+#pragma unroll
+      for (int u = 0; u < U; u++) {
+        const float4* xp = (const float4*) (xt + (uint64_t) (c + (uint32_t) u * kWave) * quant::kChunk);
+        xa[u] = xp[0], xb[u] = xp[1];
+      }
+#pragma unroll
+      for (int u = 0; u < U; u++) {
+        int k;
+        float v[quant::kChunk];
+        quant::decode<T>(quant::chunk_at<T>(base, q, c + (uint32_t) u * kWave, &k), k, v);
+        acc = fmaf(v[0], xa[u].x, acc), acc = fmaf(v[1], xa[u].y, acc), acc = fmaf(v[2], xa[u].z, acc),
+        acc = fmaf(v[3], xa[u].w, acc);
+        acc = fmaf(v[4], xb[u].x, acc), acc = fmaf(v[5], xb[u].y, acc), acc = fmaf(v[6], xb[u].z, acc),
+        acc = fmaf(v[7], xb[u].w, acc);
+      }
+    }
+  }
+  for (; c < chunks; c += kWave) {
+    const float4 a = ((const float4*) (xt + (uint64_t) c * quant::kChunk))[0];
+    const float4 b = ((const float4*) (xt + (uint64_t) c * quant::kChunk))[1];
+    int k;
+    float v[quant::kChunk];
+    quant::decode<T>(quant::chunk_at<T>(base, q, c, &k), k, v);
+    acc = fmaf(v[0], a.x, acc), acc = fmaf(v[1], a.y, acc), acc = fmaf(v[2], a.z, acc), acc = fmaf(v[3], a.w, acc);
+    acc = fmaf(v[4], b.x, acc), acc = fmaf(v[5], b.y, acc), acc = fmaf(v[6], b.z, acc), acc = fmaf(v[7], b.w, acc);
+  }
+  for (int o = kWave / 2; o > 0; o >>= 1) acc += __shfl_xor(acc, o, kWave);
+  if (lane == 0) y[(uint64_t) t0 * ys + q] = acc;
+}
+
+template <quant::Type T, int U = 4>
+bool narrow_r1_launch(const void* w, uint32_t rows, uint32_t cols, const float* x, uint32_t xs, uint32_t n_tok,
+                      float* y, uint32_t ys, hipStream_t s) {
+  if (!n_tok || !rows || rows > 65535u) return false;
+  narrow_r1_kernel<T, U><<<dim3(n_tok, rows), kWave, 0, s>>>((const uint8_t*) w, rows, cols, x, xs, n_tok, y, ys);
+  return hipGetLastError() == hipSuccess;
+}
+#endif
+
 template <quant::Type T, int R, int NW>
 bool wide_launch(const void* w, uint32_t rows, uint32_t cols, const float* x, uint32_t xs, uint32_t n_tok, float* y,
                  uint32_t ys, hipStream_t s) {

@@ -33,6 +33,8 @@ jobs:
         run: python3 tools/install/test_install.py
       - name: the bench drivers' pack configs
         run: python3 tools/serve/test_drive.py
+      - name: the benchmarks' shipped text
+        run: python3 tools/serve/test_bench_text.py
       - name: the DFlash2 converter's refusals
         run: python3 tools/convert/test_dflash2_gguf.py
       - name: the lossless DeepSeek-1214 GGUF converter

@@ -292,7 +292,7 @@ bool ds4_mgpu_create_stages(Forward *f, const ForwardOptions *o, uint32_t kv_tok
     s->bufs.ledger = s->stage_ledger;
     s->w = f->w, s->g = f->g;
     s->n_layers = f->n_layers, s->n_visits = f->n_visits, s->n_rings = f->n_rings;
-    s->max_ctx = f->max_ctx, s->max_tokens = f->max_tokens;
+    s->max_ctx = f->max_ctx, s->max_tokens = f->max_tokens, s->lanes = f->lanes;
     s->n_subs = f->n_subs, s->step = f->step, s->slots = f->slots;
     s->dec = f->dec, s->reach = f->reach;
     s->score_stride = f->score_stride, s->score_rows = f->score_rows;

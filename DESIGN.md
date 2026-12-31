@@ -6397,6 +6397,12 @@ at once, drafting).
   tokenizer, the template - as maya's front drives maya-ds4. one engine reader thread routes the child's lines by
   rid (T, PP, DONE, ERR) to the request waiting on them; a thread a connection, their number capped; a request's
   disconnect STOPs its rid.
+- **draft limits in a pack**: the benchmark driver forwards `draft_max` and `draft_cum` to osmos-serve,
+  but the same pack failed to load in osmos-api as an unknown key. A separate engine wrapper to pass a cap
+  (for example 7 instead of a 15-token DFlash2 block) leaves two configurations to keep in sync. Accept
+  the engine's bounds in osmos.json and forward positive values for a configured drafter. Zero or absent
+  leaves the engine policy alone. Refuse a fixed limit with `draft_widths` as the engine does. These are
+  launch settings, never request overrides. The target still verifies every proposal.
 - **the mapping** (maya's frontend.py for DeepSeek, and what rig sends): `tools` onto the first system message (an
   empty one put first if none); role `developer` as system; an assistant's `reasoning` as its reasoning_content.
   thinking on unless `chat_template_kwargs.enable_thinking` is false, `reasoning_effort` is "none" or

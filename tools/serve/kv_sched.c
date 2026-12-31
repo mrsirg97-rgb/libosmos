@@ -148,6 +148,22 @@ uint32_t multi_pages_reachable(const Multi *m)
   return p;
 }
 
+uint32_t multi_slot_token_cap(const Multi *m)
+{
+  const uint32_t cap = m->sv->max_ctx ? m->sv->max_ctx : UINT32_MAX;
+  uint32_t total_p = 0;
+  multi_kv_free(m, &total_p);
+  if (!total_p)
+    return cap;
+  const uint32_t pt = multi_kv_page_tokens(m);
+  const uint32_t committed = multi_committed_reading_pages(m, pt);
+  const uint32_t reserve = multi_count_state(m, ANSWERING);
+  const uint32_t reachable = multi_pages_reachable(m);
+  const uint32_t room_p = reachable > committed + reserve ? reachable - committed - reserve : 0;
+  const uint64_t room_tok = (uint64_t)room_p * pt;
+  return room_tok < cap ? (uint32_t)room_tok : cap;
+}
+
 /* Tier 1 + Tier 2 admission gate: account for prompt + 1st answer token boundary, already-committed READING pages,
    and 1 reserve page per ANSWERING lane; reuses pick_lane's LaneMatch without repeating conv_reach/slots_find */
 bool multi_can_admit(Multi *m, const Gen *g, LaneMatch *lm)
@@ -155,21 +171,32 @@ bool multi_can_admit(Multi *m, const Gen *g, LaneMatch *lm)
   uint32_t total_p = 0;
   multi_kv_free(m, &total_p);
   if (!total_p)
+  {
+    const uint32_t st = m->sv->slots && lm->slot_id >= 0 ? slots_tokens(m->sv->slots, lm->slot_id) : 0;
+    if (m->sv->max_ctx && st > m->sv->max_ctx)
+      lm->slot_id = -1, lm->slot_len = 0;
     return true;
+  }
   const uint32_t pt = multi_kv_page_tokens(m);
   const uint32_t want_p = kv_pages_for((uint64_t)g->n + 1, pt);
   const uint32_t had_i = oseq_pages(m->lane[lm->lane].c->s);
   const uint32_t committed = multi_committed_reading_pages(m, pt);
   const uint32_t reserve = multi_count_state(m, ANSWERING);
   const uint32_t target = want_p + committed + reserve;
-  if (multi_pages_reachable(m) < target)
+  const uint32_t reachable = multi_pages_reachable(m);
+  if (reachable < target)
     return false;
+  /* a kept conversation matched at its point loads whole: with no room for that, the prompt is read instead */
+  const uint32_t slot_tokens = m->sv->slots && lm->slot_id >= 0 ? slots_tokens(m->sv->slots, lm->slot_id) : 0;
+  if (slot_tokens && ((m->sv->max_ctx && slot_tokens > m->sv->max_ctx) ||
+                      (slot_tokens > lm->slot_len && kv_pages_for(slot_tokens, pt) + committed + reserve > reachable)))
+    lm->slot_id = -1, lm->slot_len = 0;
   /* lazy reclaim: only reclaim pages immediately required by conv_continue's slot load (if any);
      pin lm->slot_id across idle reclaim so saving evicted idle lanes cannot drop or stale-index it */
   uint32_t need_now = 0;
   if (m->sv->slots && lm->slot_id >= 0)
   {
-    const uint32_t sp = kv_pages_for(lm->slot_len, pt);
+    const uint32_t sp = kv_pages_for(slot_tokens, pt);
     need_now = sp + reserve > had_i ? sp + reserve - had_i : 0;
   }
   if (!need_now)

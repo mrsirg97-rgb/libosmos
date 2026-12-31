@@ -3,7 +3,7 @@
 
     python3 tools/serve/agent_bench.py (--config <pack dir|osmos.json> | --model <first shard>) \\
         [--picks <file>] [--dspark <drafter|inline>] [--agents 4] [--turns 8] [--seed 1] \\
-        [--fast] [--plain] [--json OUT.json] [--against BASE.json]
+        [--text code|prose | --prompts <token dir>] [--fast] [--plain] [--json OUT.json] [--against BASE.json]
 """
 import argparse
 import json
@@ -16,6 +16,7 @@ import threading
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import bench_text  # noqa: E402
 from drive import (  # noqa: E402
     Multi,
     default_slot_parent,
@@ -25,7 +26,6 @@ from drive import (  # noqa: E402
     pack_serve_args,
     with_drafter,
     pct,
-    read_ids,
 )
 
 
@@ -170,7 +170,9 @@ def main():
     ap.add_argument("--fast", action="store_true", help="fast regression preset (3 turns, short prompts, 0 tool sleep)")
     ap.add_argument("--plain", action="store_true", help="also run without drafter and verify bit-exactness")
     ap.add_argument("--seed", type=int, default=1)
-    ap.add_argument("--prompts", default=os.path.expanduser("~/bench/osmos-prompts"))
+    ap.add_argument("--text", default="code", choices=bench_text.KINDS, help="the shipped text the turns are cut from")
+    ap.add_argument("--prompts",
+                    help="a directory with calib16k.txt and p8192.txt, token ids of this model, in place of --text")
     ap.add_argument("--only", choices=("both", "osmos", "maya"), default=None)
     ap.add_argument("--osmos-flag", action="append", default=[])
     ap.add_argument("--json", help="write turns and answer hashes here")
@@ -197,6 +199,8 @@ def main():
     if only in ("both", "maya") and (not a.maya_exe or not a.maya_pack):
         if a.only == "maya" or a.maya_exe or a.maya_pack:
             ap.error("--maya-exe and --maya-pack must both be provided for maya")
+    if not a.prompts and not cfg.get("model"):
+        ap.error("--only maya needs --prompts (the shipped text is tokenized by the pack's model)")
     if only == "maya" and (a.against or a.plain):
         ap.error("--against and --plain check osmos hashes: not with --only maya")
     has_drafter = bool(cfg.get("drafter"))
@@ -208,7 +212,10 @@ def main():
     if a.ctx is None:
         a.ctx = 8192 if a.fast else 131072
     turns_n = a.turns if a.turns is not None else (3 if a.fast else 8)
-    text = Text(read_ids(os.path.join(a.prompts, "calib16k.txt")) + read_ids(os.path.join(a.prompts, "p8192.txt")))
+    read = (bench_text.load_dir(a.prompts, ["calib16k.txt", "p8192.txt"]) if a.prompts
+            else bench_text.load(a.text, cfg["model"], a.exe))
+    measured = bench_text.provenance(cfg, a.exe, [read]) if a.json and only in ("both", "osmos") else None
+    text = Text(read.ids)
     plan = workload(a.seed, a.agents, turns_n, fast=a.fast)
     news = [t["new"] for p in plan for t in p]
     total = sum(len(p) for p in plan)
@@ -273,7 +280,7 @@ def main():
                 print(f"  hashes: all {len(hashes)} turns match {a.against}", flush=True)
         if a.json:
             with open(a.json, "w", encoding="utf-8") as f:
-                json.dump({"hashes": hashes, "res": osmos_res}, f, indent=1)
+                json.dump({"measured": measured, "hashes": hashes, "res": osmos_res}, f, indent=1)
     print("\nevery turn answered" + (" and verified" if (a.plain and has_drafter) or a.against else "")
           if ok else "\na turn failed or differed (above)", flush=True)
     return 0 if ok else 1

@@ -83,6 +83,9 @@ static bool launches(Hy4Forward *f, const Hy4Run *run, uint32_t runs, uint32_t n
     (void)hipSetDevice(f->device_id);
   }
 #endif
+  /* Only steps with >= 8 tokens on unified-memory APUs exceed ~100 ms and risk NVMe APST PS3 sleep before next e=0. */
+  f->eg_pace_on = !read && n >= 8u && f->n_stages == 1u && f->is_unified && !f->tap && !f->probe && f->pf.on <= 1 &&
+                  f->eg_pace_layer >= 0 && f->eg_pace_ev != NULL;
   bool dot_ready = false;
   for (int l = f->layer_lo; ok && l < f->layer_hi; l++)
   {
@@ -99,10 +102,13 @@ static bool launches(Hy4Forward *f, const Hy4Run *run, uint32_t runs, uint32_t n
         next_fn = f->fn_out, next_rows = hc;
     }
     ok = hy4_layer(f, run, runs, n, l, read, dot_ready, next_fn, next_rows);
+    if (ok && f->eg_pace_on && l == f->eg_pace_layer)
+      ok = hipEventRecord((hipEvent_t)f->eg_pace_ev, (hipStream_t)f->st) == hipSuccess;
     dot_ready = next_fn != NULL;
     if (ok && f->tap && (ok = gpu_stream_drain(f->st)))
       f->tap(f->tap_arg, l, f->h, n, hc, D);
   }
+  f->eg_pace_on = false;
   f->x16 = f->x16_head;
   if (f->n_stages > 1u)
   {
@@ -250,6 +256,7 @@ static bool step(Hy4Forward *f, Hy4Seq *const *seqs, const uint32_t *lens, uint3
   if (!ok || over || fault)
   {
     f->head.rows = 0;
+    f->eg_pace_on = false;
     (void)rowstream_wait(&f->eg_rs);
     if (f->n_stages > 1u)
     {

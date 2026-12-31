@@ -189,6 +189,14 @@ static bool parse_response_format(const Json *body, Request *r, char *err)
   return osmos_fail(err, "response_format: text, json_object or json_schema");
 }
 
+const Json *request_offered_tools(const Request *r, const Dialect *d)
+{
+  if (!r->tools && d && d->arch && !strcmp(d->arch, "deepseek41") && r->messages && r->messages->type == JSON_ARRAY &&
+      r->messages->n > 0)
+    return json_get(r->messages->item[0], "tools");
+  return r->tools;
+}
+
 static bool parse_tool_choice(const Json *body, const Dialect *d, Request *r, char *err)
 {
   const Json *ptc = json_get(body, "parallel_tool_calls");
@@ -197,10 +205,7 @@ static bool parse_tool_choice(const Json *body, const Dialect *d, Request *r, ch
   if (!choice || choice->type == JSON_NULL)
     return r->tool_choice = TC_AUTO, true;
 
-  const Json *eff_tools = r->tools;
-  if (!eff_tools && d && d->arch && !strcmp(d->arch, "deepseek41") && r->messages &&
-      r->messages->type == JSON_ARRAY && r->messages->n > 0)
-    eff_tools = json_get(r->messages->item[0], "tools");
+  const Json *eff_tools = request_offered_tools(r, d);
   const bool has_tools = eff_tools && eff_tools->type == JSON_ARRAY && eff_tools->n > 0;
 
   if (choice->type == JSON_STRING)

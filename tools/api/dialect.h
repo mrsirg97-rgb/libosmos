@@ -37,6 +37,7 @@ typedef enum DialectField
   DIALECT_REASONING,
   DIALECT_CONTENT,
   DIALECT_DONE, /* a call, the end of turn, or a block the stream stops at: the parse at DONE says the rest */
+  DIALECT_CALL, /* DONE, at a block addressed to a tool (a call though its text may lack calls_open) */
 } DialectField;
 
 typedef struct Dialect

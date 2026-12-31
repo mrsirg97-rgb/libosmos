@@ -415,6 +415,15 @@ bool by_tokens(const void* w, uint32_t rows, uint32_t cols, const float* x, uint
     if (!out.y || (n_tok > 1 && out.ys < rows)) return false;
   if (cols % quant::Block<T>::values || cols % quant::kChunk) return false;
   if ((n_tok > 1 && xs < cols) || xs % quant::kChunk) return false;  // tokens apart; x's float4s whole
+#if !defined(__CUDACC__)
+  if constexpr (std::is_same_v<Out, SingleOut> && (T == quant::kF32 || T == quant::kBF16 || T == quant::kQ8_0)) {
+    // 1-wave per (row, token) eliminates wgs=3..4 CU starvation on narrow projections (e.g. Qwen4 mixer inject
+    // 4x8192 and sh_gate_inp 1x2048) while keeping n > 64 multi-row prefills on 1x-x-read narrow_kernel.
+    const uint32_t r1_max = (rows == 1u) ? 2048u : 64u;
+    if (rows <= (uint32_t) kNarrow.r && n_tok <= r1_max && (n_tok >= 2u || T != quant::kF32))
+      return mv::narrow_r1_launch<T, 4>(w, rows, cols, x, xs, n_tok, out.y, out.ys, s);
+  }
+#endif
   if (n_tok > MV_MAX_TOKENS) {  // a prompt's or multi-lane verify's: mv.h's wide tiles, each token's sums its own alone
     if constexpr (std::is_same_v<Out, SingleOut> && (T == quant::kF32 || T == quant::kQ8_0 || T == quant::kBF16)) {
       if (rows == 1u) return mv::narrow_launch<T, 1, 1, 4>(w, rows, cols, x, xs, n_tok, out.y, out.ys, s);

@@ -1,0 +1,8 @@
+{
+ "rev": "v0.39.1",
+ "sha256": {
+  "code.txt": "54cc04995c0e8d49f327203fa52fb07fa3b7b290200fb6a50b9e9aed4c162526",
+  "prose.txt": "2237c6b81365da2a0aa72ae03008f976c3353970b75864c595c4a56a65b6737a",
+  "session-code.json": "ad13102f6152e4107107be199a24a1fefb8b8ff60b8fadf6140e8bc197d5e9c6"
+ }
+}

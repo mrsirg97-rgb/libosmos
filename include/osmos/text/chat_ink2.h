@@ -14,6 +14,7 @@
 #define ICHAT_THINKING "<|content_thinking|>"
 #define ICHAT_TEXT "<|content_text|>"
 #define ICHAT_CALL "<|content_invoke_tool_json|>"
+#define ICHAT_CALL_TEXT "<|content_invoke_tool_text|>"
 
 bool ichat_render(const Json *messages, const Json *tools, const Json *effort, JsonBuf *out, char err[OSMOS_ERR]);
 bool ichat_render_with(const Json *messages, const Json *branch, const Json *tools, const Json *branch_tools,
@@ -27,7 +28,7 @@ typedef enum IchatBlock
 {
   ICHAT_BLOCK_THINKING, /* <|message_model|><|content_thinking|> */
   ICHAT_BLOCK_TEXT,     /* <|message_model|><|content_text|> */
-  ICHAT_BLOCK_CALL,     /* <|message_model|> and a name: a tool call's */
+  ICHAT_BLOCK_CALL,     /* <|message_model|>, a name or none, and a call's kind */
   ICHAT_BLOCK_END,      /* the end of turn */
   ICHAT_BLOCK_OTHER,    /* none the model writes */
 } IchatBlock;

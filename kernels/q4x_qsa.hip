@@ -333,12 +333,13 @@ bool g_score_naive = false;  // (tests, qxbench: ix_score_kernel itself - q4x_ix
 // jl = tid >> 2) own the 4 heads of the same key block so heads fold 0..heads-1 in-wave via shuffle with 0 dd LDS
 // and 0 final barrier - exact ix_score_kernel bits (0-ULP).
 constexpr uint32_t kOneTok = 8, kOB = 256 / kMaxHeads;
+template <uint32_t MAX_T = kOneTok>
 __device__ inline void ix_score_small_body(const float* __restrict__ q, const float* __restrict__ pooled, uint32_t m,
                                            uint32_t heads, int32_t p0, uint32_t ratio, uint32_t nv_last,
                                            uint32_t stride, float* __restrict__ score, const int32_t* __restrict__ bt,
                                            uint32_t bpp) {
   static_assert(kMaxHeads == 4 && kDim % kScoreStage == 0, "4 head slots; 32-dim stages");
-  __shared__ float qs[kOneTok][kMaxHeads][kScoreStage], ks[kOB][kScoreStage + 1];
+  __shared__ float qs[MAX_T][kMaxHeads][kScoreStage], ks[kOB][kScoreStage + 1];
   __shared__ uint64_t krow[kOB];
   const uint32_t tb = blockIdx.x * kOB;
   if (tb >= nv_last) return;
@@ -350,7 +351,7 @@ __device__ inline void ix_score_small_body(const float* __restrict__ q, const fl
   }
   __syncthreads();
   const uint32_t h = tid & 3u, jl = tid >> 2;
-  float dot[kOneTok] = {};
+  float dot[MAX_T] = {};
   for (uint32_t d0 = 0; d0 < (uint32_t) kDim; d0 += kScoreStage) {
     for (uint32_t i = tid; i < m * heads * kScoreStage; i += 256) {
       const uint32_t dd = i & (kScoreStage - 1), rh = i / kScoreStage;
@@ -365,8 +366,11 @@ __device__ inline void ix_score_small_body(const float* __restrict__ q, const fl
     if (h < heads) {
       const float* kp = ks[jl];
 #pragma unroll
-      for (uint32_t t = 0; t < kOneTok; t++) {
-        if (t >= m) break;
+      for (uint32_t t = 0; t < MAX_T; t++) {
+        if (t >= m) {
+          if constexpr (MAX_T > kOneTok) continue;  // clang fully unrolls a loop with a break to 8 at most
+          else break;
+        }
         float acc = dot[t];
         const float* qp = qs[t][h];
 #pragma unroll 8
@@ -380,8 +384,11 @@ __device__ inline void ix_score_small_body(const float* __restrict__ q, const fl
   const uint32_t base_lane = (tid & 31u) & ~3u;
   const uint32_t j = tb + jl;
 #pragma unroll
-  for (uint32_t t = 0; t < kOneTok; t++) {
-    if (t >= m) break;
+  for (uint32_t t = 0; t < MAX_T; t++) {
+    if (t >= m) {
+      if constexpr (MAX_T > kOneTok) continue;
+      else break;
+    }
     const float v = h < heads ? fmaxf(dot[t], 0.0f) * scale : 0.0f;
     const float v0 = osmos_shfl_f(v, (int) (base_lane + 0u));
     const float v1 = osmos_shfl_f(v, (int) (base_lane + 1u));
@@ -717,6 +724,7 @@ __global__ __launch_bounds__(kDim) void ix_ring_ctrl_kernel(Q4xIxPoolCtrl ctrl, 
       raw[(uint64_t) t * kDim + threadIdx.x];
 }
 
+template <uint32_t MAX_T = kOneTok>
 __global__ __launch_bounds__(256) void ix_score_small_ctrl_kernel(Q4xIxPickCtrl ctrl, uint32_t heads, uint32_t ratio,
                                                                   uint32_t blocks, float* scratch) {
   const uint32_t r = blockIdx.y;
@@ -724,8 +732,9 @@ __global__ __launch_bounds__(256) void ix_score_small_ctrl_kernel(Q4xIxPickCtrl 
   if (nv_last <= blocks) return;
   const uint64_t t0 = ctrl.off[r];
   const uint32_t bpp = ctrl.page_size / ratio;
-  ix_score_small_body(ctrl.q + t0 * heads * kDim, ctrl.pooled, ctrl.len[r], heads, ctrl.pos0[r], ratio, nv_last,
-                      nv_last, scratch + ctrl.score_off[r], ctrl.pages[r], bpp);
+  const uint32_t m = ctrl.len[r] < MAX_T ? ctrl.len[r] : MAX_T;
+  ix_score_small_body<MAX_T>(ctrl.q + t0 * heads * kDim, ctrl.pooled, m, heads, ctrl.pos0[r], ratio, nv_last, nv_last,
+                             scratch + ctrl.score_off[r], ctrl.pages[r], bpp);
 }
 
 template <uint32_t M>
@@ -1088,14 +1097,18 @@ extern "C" bool q4x_ix_pool_ctrl(const Q4xIxPoolCtrl* ctrl, uint32_t ratio, uint
 extern "C" bool q4x_ix_pick_ctrl(const Q4xIxPickCtrl* ctrl, uint32_t heads, uint32_t ratio, uint32_t blocks,
                                  float* scratch, uint64_t scratch_floats, void* stream) {
   if (!ctrl || !ctrl->n_runs || ctrl->n_runs > launches::kMaxGridY || !ctrl->n_tok || !ctrl->max_len ||
-      ctrl->max_len > kOneTok || !ctrl->nv_cap || !ctrl->q || !ctrl->pooled || !ctrl->sel || !ctrl->npick ||
+      ctrl->max_len > Q4X_CTRL_MAX_LEN || !ctrl->nv_cap || !ctrl->q || !ctrl->pooled || !ctrl->sel || !ctrl->npick ||
       !ctrl->pos0 || !ctrl->off || !ctrl->len || !ctrl->nv_last || !ctrl->score_off || !ctrl->pages || !scratch ||
       !heads || heads > kMaxHeads || ratio < 2 || !blocks ||
       !page_ok(reinterpret_cast<const int32_t*>(1), ctrl->page_size, ratio))
     return false;
   const hipStream_t s = st(stream);
-  ix_score_small_ctrl_kernel<<<dim3((ctrl->nv_cap + kOB - 1u) / kOB, ctrl->n_runs), 256, 0, s>>>(
-      *ctrl, heads, ratio, blocks, scratch);
+  if (ctrl->max_len <= kOneTok)
+    ix_score_small_ctrl_kernel<kOneTok><<<dim3((ctrl->nv_cap + kOB - 1u) / kOB, ctrl->n_runs), 256, 0, s>>>(
+        *ctrl, heads, ratio, blocks, scratch);
+  else
+    ix_score_small_ctrl_kernel<Q4X_CTRL_MAX_LEN><<<dim3((ctrl->nv_cap + kOB - 1u) / kOB, ctrl->n_runs), 256, 0, s>>>(
+        *ctrl, heads, ratio, blocks, scratch);
   if (!ok()) return false;
   const uint64_t cw = sel::chunk_words(ctrl->n_tok, blocks);
   if (ctrl->chunked && scratch_floats >= cw) {

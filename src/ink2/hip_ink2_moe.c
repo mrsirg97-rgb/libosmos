@@ -121,9 +121,16 @@ static bool moe_whole(Ink2Forward *f, int l, uint32_t n, char *err)
          ops_router_scored(f->logit, d->router_bias, E, K, g->route_scale, OPS_SCORE_SIGMOID, n, f->pick, pw, f->st) &&
          q4x_expert_tiles(f->pick, P, K, E, C, F, &et, f->st) &&
          ink2_moe_scales(f->pick, pw, f->t_where, scales, E, P, f->t_sg, f->t_su, f->t_a, picks, f->st);
-  /* Fuse gate+up+SwiGLU above MM_BATCH_TOKENS where eg/eu spill L2; small-batch FP16 decode prefers full-occupancy mm_group */
+  /* On HIP, fused mm_group_swiglu_ink2 (group_swiglu_kernel at max_cnt <= 16) beats unfused mm_group + ink2_swiglu_x16
+     by 1.33x-2.40x across n=1..64 while eliminating mm_x16_rows, eg/eu DRAM round-trips, and 3 launches/layer;
+     on CUDA keep n > MM_BATCH_TOKENS. */
+#ifdef __HIP_PLATFORM_AMD__
+  const bool fused_swiglu_n = true;
+#else
+  const bool fused_swiglu_n = n > MM_BATCH_TOKENS;
+#endif
   const bool fused_swiglu =
-      n > MM_BATCH_TOKENS && t[0]->type == t[1]->type && mm_group_swiglu_ink2_ok(t[0]->type, F, C) && n <= f->x16_rows;
+      fused_swiglu_n && t[0]->type == t[1]->type && mm_group_swiglu_ink2_ok(t[0]->type, F, C) && n <= f->x16_rows;
   const bool reuse_x16 = n == 1 && f->router16;
   if (fused_swiglu)
   {

@@ -81,10 +81,17 @@ bool launch_split_many(const AttnCore& c, const AttnStep* steps, uint32_t n_step
     const dim3 grid(nr, d.kv_heads, max_units);
     const uint32_t need = (max_tok * G + kFaTile - 1) / kFaTile;
     const uint32_t blocks = d.kv_heads * total_units;
+#if defined(__CUDACC__)
     uint32_t W = need <= 1 ? (sizeof(KV) == 1 ? 1u : 2u) : need <= 2 ? 2u : need <= 4 ? 4u : 8u;
+#else
+    // On HIP, W=1 for Kv8 G=3 hits 256 VGPRs + 40B scratch spill at S>=4 (blocks >= kFaDecodeWaves);
+    // W>=2 fits in 248 VGPRs with 0 spills and identical online-softmax tile sums (0-ULP).
+    uint32_t W = need <= 2 ? 2u : need <= 4 ? 4u : 8u;
+#endif
     while (W < 8 && blocks * W * 2 <= kFaDecodeWaves) W *= 2;
     const uint32_t fold_rows = tok_acc + (is_last ? pad_total : 0);
     bool launched = false;
+#if defined(__CUDACC__)
 #define FSW(g, w)                                                                                                  \
   if constexpr (w > 1 || sizeof(KV) == 1)                                                                          \
     if (G == g && W == w) {                                                                                        \
@@ -96,6 +103,18 @@ bool launch_split_many(const AttnCore& c, const AttnStep* steps, uint32_t n_step
       }                                                                                                            \
     }
 #define FS(g) FSW(g, 1) FSW(g, 2) FSW(g, 4) FSW(g, 8)
+#else
+#define FSW(g, w)                                                                                                  \
+  if (G == g && W == w) {                                                                                          \
+    fa_split_many_kernel<g, KV, w, kBatch><<<grid, w * 32, 0, stream>>>(a, sb, rel_proj);                          \
+    if (hipGetLastError() == hipSuccess) {                                                                         \
+      fa_fold_many_kernel<kBatch><<<fold_rows * d.heads, kFaHead, 0, stream>>>(fb, d.heads, x16, overflow,         \
+                                                                               grand_tok);                         \
+      launched = hipGetLastError() == hipSuccess;                                                                  \
+    }                                                                                                              \
+  }
+#define FS(g) FSW(g, 2) FSW(g, 4) FSW(g, 8)
+#endif
     FS(1) FS(2) FS(3) FS(4) FS(6) FS(8)
 #undef FS
 #undef FSW

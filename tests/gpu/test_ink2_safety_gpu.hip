@@ -597,6 +597,128 @@ static void check_mtp_mixed_scratch() {
   std::printf("  P1-6 ink2 MTP mixed local/global scratch sizing: ok\n");
 }
 
+static void check_ink2_group_swiglu_small_batch() {
+  // 0.39.2: mm_group_swiglu_ink2 (NVFP4 & MXFP8) at n_mat >= 16 and small max_cnt (1..24) 0-ULP == unfused
+  // mm_x16_rows + mm_group(gate) + mm_group(up) + ink2_swiglu_x16, plus mm_group n_mat >= 16 == solo n_mat=1.
+  struct Case { uint32_t ty, bval, bsz; const char* name; };
+  const Case cases[] = {{QTYPE_NVFP4, 64u, 36u, "NVFP4"}, {QTYPE_MXFP8, 32u, 33u, "MXFP8"}};
+  constexpr uint32_t F = 128u, C = 512u, NMAT = 24u, NX = 32u, MAX_C = 24u;
+  const uint32_t max_nt16 = ((MAX_C + MM_TILE - 1u) / MM_TILE) * MM_TILE;
+  const uint32_t max_slots = NMAT * max_nt16;
+  uint32_t rng = 392u;
+  auto nxt = [&]() {
+    rng = rng * 1664525u + 1013904223u;
+    return ((int32_t) (rng >> 8) - 0x800000) / 8388608.0f;
+  };
+  std::vector<float> hx((size_t) NX * C);
+  for (float& v : hx) v = nxt() * 0.25f;
+  float* dx = dev_z<float>(hx.size());
+  uint16_t* dx16 = dev_z<uint16_t>((size_t) NX * C);
+  int32_t *dov0 = dev_z<int32_t>(1), *dov1 = dev_z<int32_t>(1);
+  CHECK(hipMemcpy(dx, hx.data(), hx.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
+  CHECK(mm_x16_whole(dx, C, NX, C, dx16, dov0, nullptr));
+  for (const Case& cs : cases) {
+    CHECK(mm_group_swiglu_ink2_ok(cs.ty, F, C));
+    const uint64_t mat_b = (uint64_t) F * (C / cs.bval) * cs.bsz;
+    std::vector<uint8_t> hw(2u * NMAT * mat_b);
+    for (size_t i = 0; i < hw.size(); i++) hw[i] = (uint8_t) ((i * 53u + 17u) ^ (i >> 4));
+    for (uint64_t b = 0; b < 2u * NMAT * F * (C / cs.bval); b++) {
+      uint8_t* p = hw.data() + b * cs.bsz;
+      if (cs.ty == QTYPE_NVFP4) {
+        for (int j = 0; j < 4; j++) p[j] = (uint8_t) (0x20u + ((b + j) % 0x18u));  // valid ue4m3 scales
+      } else {
+        p[0] = (uint8_t) (118u + (b % 7u));
+        for (uint32_t j = 1; j < cs.bsz; j++)
+          if ((p[j] & 0x7Fu) == 0x7Fu) p[j] &= 0xFEu;
+      }
+    }
+    uint8_t* dw = dev_z<uint8_t>(hw.size());
+    CHECK(hipMemcpy(dw, hw.data(), hw.size(), hipMemcpyHostToDevice) == hipSuccess);
+    std::vector<const void*> hwg(NMAT), hwu(NMAT);
+    for (uint32_t m = 0; m < NMAT; m++) hwg[m] = dw + m * mat_b, hwu[m] = dw + (NMAT + m) * mat_b;
+    const void **dwg = dev_z<const void*>(NMAT), **dwu = dev_z<const void*>(NMAT);
+    CHECK(hipMemcpy(dwg, hwg.data(), NMAT * sizeof(void*), hipMemcpyHostToDevice) == hipSuccess &&
+          hipMemcpy(dwu, hwu.data(), NMAT * sizeof(void*), hipMemcpyHostToDevice) == hipSuccess);
+    uint16_t *dxe_in = dev_z<uint16_t>((size_t) max_slots * C), *dxe_ref = dev_z<uint16_t>((size_t) max_slots * F),
+             *dxe_got = dev_z<uint16_t>((size_t) max_slots * F);
+    float *deg = dev_z<float>((size_t) NMAT * MAX_C * F), *deu = dev_z<float>((size_t) NMAT * MAX_C * F),
+          *dsg = dev_z<float>((size_t) NMAT * MAX_C), *dsu = dev_z<float>((size_t) NMAT * MAX_C),
+          *dsolo = dev_z<float>((size_t) MAX_C * F);
+    int32_t *dcnt = dev_z<int32_t>(NMAT), *dgidx = dev_z<int32_t>(max_slots), *dhidx = dev_z<int32_t>(max_slots);
+    uint32_t *dxo = dev_z<uint32_t>(NMAT), *dyo = dev_z<uint32_t>(NMAT);
+    for (uint32_t mc : {1u, 4u, 16u, 24u}) {
+      const uint32_t nt16 = ((mc + MM_TILE - 1u) / MM_TILE) * MM_TILE, slots = NMAT * nt16;
+      std::vector<int32_t> hcnt(NMAT), hgidx(slots, -1), hhidx(slots, -1);
+      std::vector<uint32_t> hxo(NMAT), hyo(NMAT);
+      std::vector<float> hsg, hsu;
+      uint32_t p = 0;
+      for (uint32_t m = 0; m < NMAT; m++) {
+        const uint32_t c = (m == 3u) ? 0u : (m % 3u == 0u ? mc : std::max(1u, mc - 1u));
+        hcnt[m] = (int32_t) c;
+        hxo[m] = m * nt16 * C;
+        hyo[m] = p * F;
+        for (uint32_t t = 0; t < c; t++) {
+          hgidx[m * nt16 + t] = (int32_t) ((m * 7u + t * 3u) % NX);
+          hhidx[m * nt16 + t] = (int32_t) (p + t);
+          hsg.push_back(0.5f + 0.1f * (float) ((m + t) % 5u));
+          hsu.push_back(0.7f + 0.1f * (float) ((m * 3u + t) % 5u));
+        }
+        p += c;
+      }
+      CHECK(hipMemcpy(dcnt, hcnt.data(), NMAT * 4, hipMemcpyHostToDevice) == hipSuccess &&
+            hipMemcpy(dxo, hxo.data(), NMAT * 4, hipMemcpyHostToDevice) == hipSuccess &&
+            hipMemcpy(dyo, hyo.data(), NMAT * 4, hipMemcpyHostToDevice) == hipSuccess &&
+            hipMemcpy(dgidx, hgidx.data(), slots * 4, hipMemcpyHostToDevice) == hipSuccess &&
+            hipMemcpy(dhidx, hhidx.data(), slots * 4, hipMemcpyHostToDevice) == hipSuccess &&
+            hipMemcpy(dsg, hsg.data(), hsg.size() * 4, hipMemcpyHostToDevice) == hipSuccess &&
+            hipMemcpy(dsu, hsu.data(), hsu.size() * 4, hipMemcpyHostToDevice) == hipSuccess &&
+            hipMemset(dov0, 0, 4) == hipSuccess && hipMemset(dov1, 0, 4) == hipSuccess &&
+            hipMemset(dxe_ref, 0xA5, (size_t) slots * F * 2) == hipSuccess &&
+            hipMemset(dxe_got, 0x5A, (size_t) slots * F * 2) == hipSuccess);
+      CHECK(mm_x16_rows(dx, C, dgidx, slots, C, dxe_in, dov0, nullptr) &&
+            mm_group(cs.ty, dwg, dcnt, NMAT, mc, F, C, dxe_in, dxo, C, deg, dyo, F, nullptr) &&
+            mm_group(cs.ty, dwu, dcnt, NMAT, mc, F, C, dxe_in, dxo, C, deu, dyo, F, nullptr) &&
+            ink2_swiglu_x16(deg, deu, dsg, dsu, F, 4.0f, 12.0f, dhidx, slots, dxe_ref, dov0, nullptr));
+      CHECK(mm_group_swiglu_ink2(cs.ty, dwg, dwu, dcnt, NMAT, mc, F, C, dx16, dxo, dgidx, dsg, dsu, dyo, 4.0f, 12.0f,
+                                 dxe_got, dov1, nullptr));
+      CHECK(hipDeviceSynchronize() == hipSuccess);
+      int32_t ov0 = -1, ov1 = -1;
+      CHECK(hipMemcpy(&ov0, dov0, 4, hipMemcpyDeviceToHost) == hipSuccess &&
+            hipMemcpy(&ov1, dov1, 4, hipMemcpyDeviceToHost) == hipSuccess && ov0 == 0 && ov1 == 0);
+      std::vector<uint16_t> r16((size_t) slots * F), g16((size_t) slots * F);
+      CHECK(hipMemcpy(r16.data(), dxe_ref, r16.size() * 2, hipMemcpyDeviceToHost) == hipSuccess &&
+            hipMemcpy(g16.data(), dxe_got, g16.size() * 2, hipMemcpyDeviceToHost) == hipSuccess);
+      for (uint32_t m = 0; m < NMAT; m++) {
+        if (!hcnt[m]) continue;
+        const uint32_t mt16 = ((uint32_t) hcnt[m] + MM_TILE - 1u) / MM_TILE * MM_TILE;
+        CHECK(std::memcmp(r16.data() + (size_t) m * nt16 * F, g16.data() + (size_t) m * nt16 * F,
+                          (size_t) mt16 * F * 2) == 0);
+      }
+      // Verify mm_group n_mat=24 matches solo n_mat=1 for expert 0 (checks HIP group_ct<1> path at n_mat>=16)
+      const uint32_t z0 = 0u;
+      CHECK(mm_group(cs.ty, dwg, dcnt, 1u, (uint32_t) hcnt[0], F, C, dxe_in, dxo, C, dsolo, &dyo[0], F, nullptr));
+      (void) z0;
+      std::vector<float> gs((size_t) hcnt[0] * F), gb((size_t) hcnt[0] * F);
+      CHECK(hipMemcpy(gs.data(), dsolo, gs.size() * 4, hipMemcpyDeviceToHost) == hipSuccess &&
+            hipMemcpy(gb.data(), deg, gb.size() * 4, hipMemcpyDeviceToHost) == hipSuccess &&
+            std::memcmp(gs.data(), gb.data(), gs.size() * 4) == 0);
+    }
+    // Mutation check: swapping wg and wu must differ
+    CHECK(mm_group_swiglu_ink2(cs.ty, dwu, dwg, dcnt, NMAT, 4u, F, C, dx16, dxo, dgidx, dsg, dsu, dyo, 4.0f, 12.0f,
+                               dxe_got, dov1, nullptr));
+    std::vector<uint16_t> ra((size_t) NMAT * 16u * F), rb((size_t) NMAT * 16u * F);
+    CHECK(hipMemcpy(ra.data(), dxe_ref, ra.size() * 2, hipMemcpyDeviceToHost) == hipSuccess &&
+          hipMemcpy(rb.data(), dxe_got, rb.size() * 2, hipMemcpyDeviceToHost) == hipSuccess && ra != rb);
+    for (void* p : {(void*) dw, (void*) dwg, (void*) dwu, (void*) dxe_in, (void*) dxe_ref, (void*) dxe_got, (void*) deg,
+                    (void*) deu, (void*) dsg, (void*) dsu, (void*) dsolo, (void*) dcnt, (void*) dgidx, (void*) dhidx,
+                    (void*) dxo, (void*) dyo})
+      CHECK(hipFree(p) == hipSuccess);
+    std::printf("  0.39.2 ink2 mm_group_swiglu_ink2 + mm_group %s (n_mat=%u, max_cnt=1..24): 0-ULP ok\n", cs.name,
+                NMAT);
+  }
+  for (void* p : {(void*) dx, (void*) dx16, (void*) dov0, (void*) dov1}) CHECK(hipFree(p) == hipSuccess);
+}
+
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   std::printf("[test_ink2_safety_gpu] start\n");
@@ -608,6 +730,7 @@ int main() {
   check_null_api_guards();
   check_mtp_mixed_scratch();
   check_kernel_validations_and_edge_cases();
+  check_ink2_group_swiglu_small_batch();
   check_model_backed();
   std::printf("[test_ink2_safety_gpu] ok\n");
   return 0;

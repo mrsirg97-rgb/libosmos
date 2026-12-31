@@ -1,0 +1,1834 @@
+/* prefill scheduling (SRPT with bounded oldest-lane deferral), multi-lane batched prompt reading,
+   and coalesced first-token sampling (multi.h) */
+#include <stdio.h>
+#include <string.h>
+
+#include "multi.h"
+#include "osmos/err.h"
+
+/* pick the READING lane to advance: shortest remaining prompt first (tie-break oldest admission) so simultaneous
+   multi-chunk cold prompts finish sequentially instead of multiplying every lane's TTFT via round-robin chunking,
+   while capping deferral of the oldest READING lane at SERVE_SHORT_STREAK_MAX pieces (zero starvation) */
+static int pick_reading_lane(Multi *m, uint32_t pt, uint32_t reach, uint32_t n_ans, uint32_t budget, int *oldest_out)
+{
+  int oldest = -1, shortest = -1;
+  uint32_t shortest_rem = UINT32_MAX;
+  for (int i = 0; i < m->n; i++)
+  {
+    const Lane *ln = &m->lane[i];
+    if (ln->st != READING || !multi_piece_len(m, ln, pt, reach, n_ans, budget))
+      continue;
+    const uint32_t rem = ln->g.n - ln->c->held.n;
+    if (oldest < 0 || ln->used < m->lane[oldest].used)
+      oldest = i;
+    if (shortest < 0 || rem < shortest_rem || (rem == shortest_rem && ln->used < m->lane[shortest].used))
+      shortest = i, shortest_rem = rem;
+  }
+  if (oldest_out)
+    *oldest_out = oldest;
+  if (oldest < 0)
+  {
+    if (!n_ans)
+      for (int i = 0; i < m->n; i++)
+        if (m->lane[i].st == READING && (oldest < 0 || m->lane[i].used < m->lane[oldest].used))
+          oldest = i;
+    if (oldest_out)
+      *oldest_out = oldest;
+    if (oldest >= 0)
+      m->short_streak = 0;
+    return oldest;
+  }
+  if (shortest == oldest)
+    return m->short_streak = 0, oldest;
+  if (m->short_streak < SERVE_SHORT_STREAK_MAX)
+    return m->short_streak++, shortest;
+  return m->short_streak = 0, oldest;
+}
+
+static bool lane_has_pending_mark(const Lane *ln, uint32_t k)
+{
+  const uint32_t stop = conv_prompt_end(ln->c, ln->g.n, ln->g.mark);
+  return stop < ln->g.n && stop <= ln->c->held.n + k;
+}
+
+static void finish_prefill_one(Multi *m, Lane *ln, uint32_t row, bool pre_picked, int32_t picked_tok, double t1)
+{
+  Server *sv = m->sv;
+  if (ln->gram_st)
+  {
+    const int32_t mv = serve_grammar_mask_vocab(sv);
+    bool unc = false;
+    uint32_t n_al = 0;
+    if (!grammar_state_mask(ln->gram_st, sv->gram.vt, mv, ln->gram_mask, &unc, &n_al, ln->gram_cache))
+    {
+      osmos_fail(ln->c->err, "grammar: mask computation failed");
+      lane_fail(m, ln);
+      return;
+    }
+    if (!n_al)
+    {
+      osmos_fail(ln->c->err, "grammar: dead state (0 allowed tokens)");
+      lane_fail(m, ln);
+      return;
+    }
+    bool mask_active = !unc;
+    if (sv->answer.blank && sv->n_eos > 0 && answer_unbegun(&sv->answer, ln->c->held.v, ln->c->held.n, NULL, 0))
+    {
+      bool changed = false;
+      n_al = serve_grammar_mask_clear_if_nonempty(ln->gram_mask, mv, n_al, sv->eos, (uint32_t)sv->n_eos, &changed);
+      if (changed)
+        mask_active = true;
+    }
+    const bool ok =
+        mask_active
+            ? osmos_sample_masked(sv->e, row, 1, &ln->g.samp, NULL, NULL, (uint64_t)ln->c->held.n, ln->gram_mask,
+                                  ln->gram_mask_words, &ln->t, ln->c->err)
+            : osmos_sample_batch(sv->e, row, 1, &ln->g.samp, (uint64_t)ln->c->held.n, &ln->t, ln->c->err);
+    if (!ok)
+    {
+      lane_fail(m, ln);
+      return;
+    }
+  }
+  else
+  {
+    if (pre_picked)
+      ln->t = picked_tok;
+    else if (!osmos_sample_batch(sv->e, row, 1, &ln->g.samp, (uint64_t)ln->c->held.n, &ln->t, ln->c->err))
+    {
+      lane_fail(m, ln);
+      return;
+    }
+    if (!server_answer(sv, &ln->g.samp, &ln->c->held, NULL, 0, row, &ln->t, ln->c->err))
+    {
+      lane_fail(m, ln);
+      return;
+    }
+  }
+  ln->st = ANSWERING, ln->t1 = t1;
+  (void)multi_emit_pending(m, ln);
+}
+
+/* coalesce contiguous finishing prefill rows (always contiguous on reads_apart Phase 2) into one GPU sync per group */
+static void finish_prefill_batch(Multi *m, Lane *const *bl, const uint32_t *rows, uint32_t nb, double done_ms)
+{
+  Server *sv = m->sv;
+  Lane *fin[OSMOS_MAX_RUNS];
+  uint32_t frow[OSMOS_MAX_RUNS], nf = 0;
+  for (uint32_t i = 0; i < nb; i++)
+    if (bl[i]->c->held.n >= bl[i]->g.n)
+      fin[nf] = bl[i], frow[nf] = rows[i], nf++;
+  if (!nf)
+    return;
+  int32_t picks[OSMOS_MAX_RUNS] = {0};
+  bool picked[OSMOS_MAX_RUNS] = {false};
+  for (uint32_t j = 0; j < nf;)
+  {
+    if (fin[j]->gram_st)
+    {
+      j++;
+      continue;
+    }
+    const bool sampled = osmos_sampled(&fin[j]->g.samp);
+    uint32_t end = j + 1;
+    while (end < nf && !fin[end]->gram_st && frow[end] == frow[j] + (end - j) &&
+           osmos_sampled(&fin[end]->g.samp) == sampled &&
+           (!sampled || multi_same_samp_params(&fin[j]->g.samp, &fin[end]->g.samp)))
+      end++;
+    const uint32_t cnt = end - j;
+    if (!sampled)
+    {
+      char gerr[OSMOS_ERR] = "";
+      if (osmos_greedy(sv->e, frow[j], cnt, picks + j, gerr))
+        for (uint32_t q = j; q < end; q++)
+          picked[q] = true;
+    }
+    else if (cnt > 1)
+    {
+      uint64_t rseeds[OSMOS_MAX_RUNS], rpos[OSMOS_MAX_RUNS];
+      for (uint32_t q = 0; q < cnt; q++)
+        rseeds[q] = fin[j + q]->g.samp.seed, rpos[q] = (uint64_t)fin[j + q]->c->held.n;
+      char serr[OSMOS_ERR] = "";
+      if (osmos_sample_rows(sv->e, frow[j], cnt, &fin[j]->g.samp, rseeds, rpos, picks + j, serr))
+        for (uint32_t q = j; q < end; q++)
+          picked[q] = true;
+    }
+    j = end;
+  }
+  for (uint32_t j = 0; j < nf; j++)
+  {
+    finish_prefill_one(m, fin[j], frow[j], picked[j], picks[j], done_ms);
+    if (m->fatal)
+      return;
+  }
+  (void)multi_flush(m);
+}
+
+void multi_prefill_piece(Multi *m)
+{
+  Server *sv = m->sv;
+  const uint32_t pt = multi_kv_page_tokens(m);
+  const uint32_t n_ans = multi_count_state(m, ANSWERING), reach = multi_pages_reachable(m);
+  const uint32_t budget = multi_piece_budget(m, n_ans);
+  int oldest = -1;
+  const int pick = pick_reading_lane(m, pt, reach, n_ans, budget, &oldest);
+  if (pick < 0)
+    return;
+  Lane *bl[OSMOS_MAX_RUNS];
+  uint32_t bk[OSMOS_MAX_RUNS], bneed[OSMOS_MAX_RUNS];
+  bool in_batch[OSMOS_MAX_LANES] = {false};
+  bl[0] = &m->lane[pick];
+  in_batch[pick] = true;
+  uint32_t k0 = multi_piece_len(m, bl[0], pt, reach, n_ans, budget);
+  if (!k0)
+  {
+    const uint32_t rem0 = bl[0]->g.n - bl[0]->c->held.n;
+    k0 = rem0 < budget ? rem0 : budget;
+  }
+  bk[0] = k0;
+  bneed[0] = m->kv_pages ? multi_piece_need_k(bl[0], k0, pt) : 0;
+  uint32_t nb = 1, total_tok = k0, total_need = bneed[0];
+  uint32_t n_fin = bl[0]->c->held.n + k0 == bl[0]->g.n ? 1u : 0u;
+  bool has_oldest = oldest < 0 || pick == oldest;
+
+  const uint32_t batch_budget =
+      (osmos_block(sv->e) && sv->read_batch_cap && budget > sv->read_batch_cap) ? sv->read_batch_cap : budget;
+  const bool primary_batchable =
+      !lane_has_pending_mark(bl[0], k0) && !(bl[0]->g.n_img && conv_piece_has_images(&bl[0]->g, bl[0]->c->held.n, k0));
+  if (primary_batchable && total_tok < batch_budget)
+  {
+    while (nb < OSMOS_MAX_RUNS && n_fin < sv->round_tokens)
+    {
+      const uint32_t rem_budget = batch_budget - total_tok;
+      int best_j = -1;
+      uint32_t best_rem = UINT32_MAX, best_need = 0;
+      for (int j = 0; j < m->n; j++)
+      {
+        if (in_batch[j] || m->lane[j].st != READING)
+          continue;
+        if (!has_oldest && j != oldest && m->short_streak >= SERVE_SHORT_STREAK_MAX)
+          continue;
+        const Lane *cand = &m->lane[j];
+        const uint32_t rem_j = cand->g.n - cand->c->held.n;
+        if (!rem_j || rem_j > rem_budget)
+          continue;
+        if (lane_has_pending_mark(cand, rem_j))
+          continue;
+        if (cand->g.n_img && conv_piece_has_images(&cand->g, cand->c->held.n, rem_j))
+          continue;
+        const uint32_t add_need = m->kv_pages ? multi_piece_need_k(cand, rem_j, pt) : 0;
+        if (m->kv_pages && total_need + add_need + n_ans > reach)
+          continue;
+        if (best_j < 0 || rem_j < best_rem || (rem_j == best_rem && cand->used < m->lane[best_j].used))
+          best_j = j, best_rem = rem_j, best_need = add_need;
+      }
+      if (best_j < 0)
+        break;
+      in_batch[best_j] = true;
+      bl[nb] = &m->lane[best_j], bk[nb] = best_rem, bneed[nb] = best_need;
+      nb++, total_tok += best_rem, total_need += best_need, n_fin++;
+      if (best_j == oldest)
+        has_oldest = true, m->short_streak = 0;
+      else if (!has_oldest)
+        m->short_streak++;
+    }
+    /* Phase 2: partial-chunk multi-lane prefill packing — when budget remains after packing all whole-finishing lanes,
+       piggyback partial chunks of queued multi-chunk READING lanes to amortize weight sweeps (always on streamed
+       models where every sweep pays full NVMe/RAM I/O; on resident models only when total_tok is in [64, 256] so tiny
+       turns <64 tok keep instant TTFT and already-saturated >=256 tok tails preserve SRPT sequential completion).
+       discrete GPUs only: on Strix Halo a queued short turn waited 5-7x longer for its first token behind the piece
+       (150 tok on Qwen4-35B: 0.20 s -> 0.95 s), the long prompt done at most 3% sooner. */
+    if (sv->discrete && total_tok < batch_budget && nb < OSMOS_MAX_RUNS &&
+        (!sv->whole || (total_tok >= 64u && total_tok <= 256u)))
+    {
+      while (total_tok < batch_budget && nb < OSMOS_MAX_RUNS)
+      {
+        const uint32_t rem_budget = batch_budget - total_tok;
+        int best_j = -1;
+        uint32_t best_rem = UINT32_MAX, best_k = 0, best_need = 0;
+        for (int j = 0; j < m->n; j++)
+        {
+          if (in_batch[j] || m->lane[j].st != READING)
+            continue;
+          if (!has_oldest && j != oldest && m->short_streak >= SERVE_SHORT_STREAK_MAX)
+            continue;
+          const Lane *cand = &m->lane[j];
+          const uint32_t held = cand->c->held.n, rem_j = cand->g.n - held;
+          if (!rem_j)
+            continue;
+          uint32_t k_part = multi_piece_len(m, cand, pt, reach, total_need + n_ans, rem_budget);
+          if (!k_part)
+            continue;
+          if (k_part >= rem_j && n_fin >= sv->round_tokens)
+          {
+            if (rem_j <= 1)
+              continue;
+            k_part = rem_j - 1;
+          }
+          const uint32_t stop = conv_prompt_end(cand->c, cand->g.n, cand->g.mark);
+          if (stop < cand->g.n && held + k_part >= stop)
+          {
+            if (stop <= held + 1)
+              continue;
+            k_part = stop - held - 1;
+          }
+          if (!k_part || (cand->g.n_img && conv_piece_has_images(&cand->g, held, k_part)))
+            continue;
+          const uint32_t add_need = m->kv_pages ? multi_piece_need_k(cand, k_part, pt) : 0;
+          if (m->kv_pages && total_need + add_need + n_ans > reach)
+            continue;
+          if (best_j < 0 || rem_j < best_rem || (rem_j == best_rem && cand->used < m->lane[best_j].used))
+            best_j = j, best_rem = rem_j, best_k = k_part, best_need = add_need;
+        }
+        if (best_j < 0)
+          break;
+        in_batch[best_j] = true;
+        bl[nb] = &m->lane[best_j], bk[nb] = best_k, bneed[nb] = best_need;
+        nb++, total_tok += best_k, total_need += best_need;
+        if (m->lane[best_j].c->held.n + best_k == m->lane[best_j].g.n)
+          n_fin++;
+        if (best_j == oldest)
+          has_oldest = true, m->short_streak = 0;
+        else if (!has_oldest)
+          m->short_streak++;
+      }
+    }
+  }
+
+  if (total_need)
+  {
+    uint32_t free_p = multi_reclaim_idle(m, total_need + n_ans, -1);
+    while (!m->fatal && !n_ans && free_p < total_need && nb == 1 && multi_preempt_reading(m, bl[0]->used))
+      free_p = multi_kv_free(m, NULL);
+    if (m->fatal)
+      return;
+  }
+
+  if (nb == 1)
+  {
+    Lane *ln = bl[0];
+    const uint32_t n = ln->g.n, end = ln->c->held.n + bk[0];
+    uint32_t row = 0;
+    for (;;)
+    {
+      if (conv_read(ln->c, sv, &ln->g, end - ln->c->held.n, n, ln->g.mark, ln->g.spec, &row))
+        break;
+      if (osmos_kv_full(sv->e))
+      {
+        if (multi_reclaim_any(m, !n_ans, ln->used))
+          continue;
+        if (m->fatal)
+          return;
+        if (n_ans)
+        {
+          osmos_clear(ln->c->err);
+          return;
+        }
+        osmos_fail(ln->c->err, "KV cache pool full");
+      }
+      lane_fail(m, ln);
+      return;
+    }
+    const double done_ms = now_ms();
+    emit_pp(m, ln, n, done_ms - ln->t0);
+    if (ferror(stdout) && !multi_flush(m))
+      return;
+    if (ln->c->held.n < n)
+      return;
+    finish_prefill_one(m, ln, row, false, 0, done_ms);
+    (void)multi_flush(m);
+    return;
+  }
+
+  uint32_t ends[OSMOS_MAX_RUNS], rows[OSMOS_MAX_RUNS];
+  for (uint32_t i = 0; i < nb; i++)
+    ends[i] = bl[i]->c->held.n + bk[i];
+  char berr[OSMOS_ERR] = "";
+  for (;;)
+  {
+    Conv *cs[OSMOS_MAX_RUNS];
+    const Gen *gs[OSMOS_MAX_RUNS];
+    uint32_t rem_k[OSMOS_MAX_RUNS];
+    for (uint32_t i = 0; i < nb; i++)
+      cs[i] = bl[i]->c, gs[i] = &bl[i]->g, rem_k[i] = ends[i] - bl[i]->c->held.n;
+    if (conv_read_batch(cs, gs, rem_k, nb, sv, rows, berr))
+      break;
+    if (osmos_kv_full(sv->e))
+    {
+      /* never preempt within a batch: a member could be the victim, its ids then gone (one lane may, as above) */
+      if (multi_reclaim_any(m, !n_ans && nb == 1, bl[0]->used))
+        continue;
+      if (m->fatal)
+        return;
+      if (nb > 1)
+      {
+        nb = 1;
+        continue;
+      }
+      if (n_ans)
+        return;
+      snprintf(berr, sizeof berr, "KV cache pool full");
+    }
+    for (uint32_t i = 0; i < nb; i++)
+    {
+      snprintf(bl[i]->c->err, sizeof bl[i]->c->err, "%s", berr[0] ? berr : "prefill failed");
+      lane_fail(m, bl[i]);
+      if (m->fatal)
+        return;
+    }
+    return;
+  }
+  const double done_ms = now_ms();
+  for (uint32_t i = 0; i < nb; i++)
+    emit_pp_q(m, bl[i], bl[i]->g.n, done_ms - bl[i]->t0);
+  if (!multi_flush(m))
+    return;
+  finish_prefill_batch(m, bl, rows, nb, done_ms);
+}
+
+"""a manifest file fetched at its pinned commit (the `hf` CLI: huggingface_hub's) into <models>/.hf/<repo>/ - or a
+release asset (osmos's own GitHub release) into <models>/.releases/<tag>/ - then checked: its bytes and SHA-256 the
+manifest's before anything uses it. a file there already and right is not fetched again; a wrong one is refused, never
+used. a file past HF_CLI_MAX (the hub's 50 GB a file without Xet, which the CLI then refuses - and Xet's own
+download holds what it fetched in memory: a 105 GB shard, a 128 GB box) is fetched over HTTPS at the same pinned
+revision, resumed from its .part where a run stopped (0.11.0: Hy4-flash's Q4_K_M shards, 105 and 63 GB). one
+installer at a time fetches a file: the others wait on its .lock, then find it there and right (two packs sharing a
+file installed at once - every DeepSeek pack's Engram - fetch it once, never write one .part twice)."""
+import fcntl
+import os
+import shutil
+import subprocess
+import threading
+import time
+import urllib.error
+import urllib.request
+
+import userfiles
+
+
+class FetchError(Exception):
+    pass
+
+
+RELEASES = "https://github.com/mrsirg97-rgb/libosmos/releases/download"  # osmos's own: the NPU's kernels (0.7.0)
+HUB = "https://huggingface.co"
+HF_CLI_MAX = 256 << 20      # files > 256 MiB use parallel HTTPS Range directly (avoids hf/Xet stalls & RAM bloat)
+PIECE = 1 << 24
+PARALLEL_CHUNK = 8 << 20    # 8 MiB per HTTP Range chunk
+PARALLEL_MIN = 32 << 20     # use parallel Range streams when remaining bytes >= 32 MiB
+PARALLEL_WORKERS = 16       # concurrent Range connections (saturates per-stream CDN caps)
+PARALLEL_INFLIGHT = 24      # bounded sliding window (<= 192 MiB buffered while writing sequentially)
+PARALLEL_RETRIES = 6
+CDN_TTL = 900.0             # refresh redirected signed CDN URLs every 15 min
+
+
+def cache(models, entry):
+    if "release" in entry:
+        return os.path.join(models, ".releases", entry["release"])
+    return os.path.join(models, ".hf", entry["repo"].replace("/", "--"))
+
+
+def on_disk(models, entry):
+    """the bytes of entry a run already holds in the cache: its whole file (by size - the fetch checks its SHA), else
+    a stopped download's .part - the disk check's (0.11.2: a re-run asked for the whole pack again)"""
+    p = os.path.join(cache(models, entry), entry["path"])
+    if os.path.exists(p) and os.path.getsize(p) == entry["bytes"]:
+        return entry["bytes"]
+    part = p + ".part"
+    n = os.path.getsize(part) if os.path.exists(part) else 0
+    return n if n <= entry["bytes"] else 0
+
+
+def _asset(entry, d, p):
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    url = f"{RELEASES}/{entry['release']}/{entry['path']}"
+    print(f"  fetching {url} ({entry['bytes'] / 1e6:.1f} MB)", flush=True)
+    try:
+        with urllib.request.urlopen(url, timeout=60) as r, open(p + ".part", "wb") as f:
+            shutil.copyfileobj(r, f)
+    except OSError as x:
+        raise FetchError(f"{entry['path']}: the download failed ({x})")
+    os.replace(p + ".part", p)
+
+
+def _direct_serial(entry, url, part, have, opener):
+    """single-stream HTTPS fetch/resume (used for small files or servers that ignore Range)"""
+    req = urllib.request.Request(url, headers={"Range": f"bytes={have}-"} if have else {})
+    try:
+        with (opener or urllib.request.urlopen)(req, timeout=60) as r, open(part, "ab" if have else "wb") as f:
+            if have and getattr(r, "status", 206) != 206:   # (the server sent the whole file: start again)
+                f.truncate(0)
+            while True:
+                b = r.read(PIECE)
+                if not b:
+                    break
+                f.write(b)
+    except OSError as x:
+        raise FetchError(f"{entry['path']}: the download failed ({x}) - run again to resume it")
+
+
+def _read_exact(r, want):
+    buf = bytearray()
+    while len(buf) < want:
+        b = r.read(min(1 << 20, want - len(buf)))
+        if not b:
+            break
+        buf.extend(b)
+    return bytes(buf)
+
+
+def _direct_parallel(entry, url, part, have, opener):
+    """bounded sliding-window parallel HTTP Range fetch with strictly sequential append to .part (zero sparse holes on
+    interrupt, bounded RAM, automatic signed-URL refresh, clean fallback when a server ignores Range)"""
+    total = entry["bytes"]
+    open_fn = opener or urllib.request.urlopen
+    first_end = min(have + PARALLEL_CHUNK, total) - 1
+    first_want = first_end - have + 1
+    # Probe first chunk: verifies 206 Range support and captures any CDN redirect URL
+    try:
+        req = urllib.request.Request(url, headers={"Range": f"bytes={have}-{first_end}"})
+        with open_fn(req, timeout=60) as r:
+            status = getattr(r, "status", 206)
+            if status != 206:
+                # Server ignored Range and is streaming the whole file from offset 0
+                with open(part, "wb") as f:
+                    while True:
+                        b = r.read(PIECE)
+                        if not b:
+                            break
+                        f.write(b)
+                return
+            first_data = _read_exact(r, first_want)
+            cdn_init = r.geturl() if hasattr(r, "geturl") else url
+    except OSError as x:
+        raise FetchError(f"{entry['path']}: the download failed ({x}) - run again to resume it")
+    if len(first_data) != first_want:
+        raise FetchError(f"{entry['path']}: short read on first chunk ({len(first_data)} of {first_want}) - run again to resume it")
+
+    with open(part, "ab" if have else "wb") as f:
+        f.write(first_data)
+        written = have + first_want
+        if written >= total:
+            return
+
+        # Build remaining chunk descriptors [(idx, start, end)]
+        chunks = []
+        off = written
+        while off < total:
+            end = min(off + PARALLEL_CHUNK, total) - 1
+            chunks.append((len(chunks), off, end))
+            off = end + 1
+
+        cdn_lock = threading.Lock()
+        cdn_state = [cdn_init or url, time.monotonic()]
+
+        def get_url(force=False):
+            with cdn_lock:
+                now = time.monotonic()
+                if not force and now - cdn_state[1] < CDN_TTL:
+                    return cdn_state[0]
+                if opener is not None:
+                    cdn_state[0], cdn_state[1] = url, now
+                    return url
+                rq = urllib.request.Request(url, method="HEAD")
+                with open_fn(rq, timeout=30) as r:
+                    cdn_state[0] = r.geturl() if hasattr(r, "geturl") else url
+                    cdn_state[1] = time.monotonic()
+                    return cdn_state[0]
+
+        cond = threading.Condition()
+        ready = {}
+        next_dispatch = [0]
+        next_write = [0]
+        stop = [False]
+        first_err = [None]
+        window = max(PARALLEL_WORKERS, PARALLEL_INFLIGHT)
+
+        def worker():
+            while True:
+                with cond:
+                    while not stop[0] and (next_dispatch[0] - next_write[0] >= window):
+                        cond.wait()
+                    if stop[0] or next_dispatch[0] >= len(chunks):
+                        return
+                    idx, start, end = chunks[next_dispatch[0]]
+                    next_dispatch[0] += 1
+                want = end - start + 1
+                data = None
+                err = None
+                for attempt in range(PARALLEL_RETRIES):
+                    if stop[0]:
+                        return
+                    try:
+                        u = get_url(force=(attempt >= 2))
+                        rq = urllib.request.Request(u, headers={"Range": f"bytes={start}-{end}"})
+                        with open_fn(rq, timeout=60) as r:
+                            st = getattr(r, "status", 206)
+                            if st != 206:
+                                raise OSError(f"HTTP {st} (expected 206)")
+                            got = _read_exact(r, want)
+                        if len(got) != want:
+                            raise OSError(f"short read ({len(got)} of {want})")
+                        data = got
+                        break
+                    except Exception as x:
+                        err = x
+                        if attempt + 1 < PARALLEL_RETRIES and not stop[0]:
+                            # Skip real sleeps when running with a mock opener in unit tests
+                            if opener is None:
+                                time.sleep(min(2 * (attempt + 1), 15))
+                with cond:
+                    if data is None:
+                        if first_err[0] is None:
+                            first_err[0] = err
+                        stop[0] = True
+                    else:
+                        ready[idx] = data
+                    cond.notify_all()
+
+        n_workers = min(PARALLEL_WORKERS, len(chunks))
+        threads = [threading.Thread(target=worker, daemon=True) for _ in range(n_workers)]
+        for th in threads:
+            th.start()
+
+        t0 = time.monotonic()
+        done_new = first_want
+        last_log = t0
+        try:
+            while next_write[0] < len(chunks):
+                with cond:
+                    while next_write[0] not in ready and not stop[0]:
+                        cond.wait()
+                    if next_write[0] not in ready:
+                        break
+                    data = ready.pop(next_write[0])
+                    next_write[0] += 1
+                    cond.notify_all()
+                f.write(data)
+                written += len(data)
+                done_new += len(data)
+                now = time.monotonic()
+                if opener is None and (now - last_log >= 15.0 or next_write[0] == len(chunks)):
+                    dt = max(now - t0, 1e-6)
+                    rate = done_new / dt
+                    eta_m = (total - written) / max(rate, 1.0) / 60.0
+                    print(f"    {written / 1e9:6.2f} / {total / 1e9:.2f} GB ({written / total * 100:5.1f}%)  "
+                          f"{rate / 1e6:5.1f} MB/s  ETA {eta_m:5.1f} min", flush=True)
+                    last_log = now
+        except BaseException:
+            with cond:
+                stop[0] = True
+                cond.notify_all()
+            raise
+        finally:
+            with cond:
+                stop[0] = True
+                cond.notify_all()
+            for th in threads:
+                th.join()
+
+        if first_err[0] is not None:
+            raise FetchError(f"{entry['path']}: the download failed ({first_err[0]}) - run again to resume it")
+
+
+def _direct(entry, d, p, opener=None):
+    """the file over HTTPS at its revision into p, a run's .part resumed (parallel Range streams for large files)"""
+    os.makedirs(os.path.dirname(p), exist_ok=True)  # (its own folder: a path under one, as DeepSeek's engram/)
+    url = f"{HUB}/{entry['repo']}/resolve/{entry['revision']}/{entry['path']}"
+    part = p + ".part"
+    have = os.path.getsize(part) if os.path.exists(part) else 0
+    if have > entry["bytes"]:
+        os.remove(part)
+        have = 0
+    left = f", from {have / 1e9:.1f} GB" if have else ""
+    print(f"  fetching {entry['repo']}/{entry['path']} ({entry['bytes'] / 1e9:.1f} GB) at {entry['revision'][:12]}{left}",
+          flush=True)
+    if have < entry["bytes"]:
+        if entry["bytes"] - have >= PARALLEL_MIN:
+            _direct_parallel(entry, url, part, have, opener)
+        else:
+            _direct_serial(entry, url, part, have, opener)
+    got = os.path.getsize(part)
+    if got != entry["bytes"]:
+        raise FetchError(f"{entry['path']}: {got} bytes of {entry['bytes']} - run again to resume it")
+    os.replace(part, p)
+
+
+def fetcher(models, opener=None):
+    """fetch(entry) -> the checked file's path (opener: urllib's, or a test's)"""
+    exe = shutil.which("hf")
+
+    def fetch(entry):
+        d = cache(models, entry)
+        p = os.path.join(d, entry["path"])
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p + ".lock", "a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                print(f"  waiting: another installer is fetching {entry['path']}", flush=True)
+                fcntl.flock(lock, fcntl.LOCK_EX)
+            return locked(entry, d, p)
+
+    def locked(entry, d, p):
+        if not (os.path.exists(p) and userfiles.matches(p, entry)) and "release" in entry:
+            _asset(entry, d, p)
+            if not userfiles.matches(p, entry):
+                raise FetchError(f"{entry['path']}: its bytes or SHA-256 are not the manifest's - not used")
+        elif not (os.path.exists(p) and userfiles.matches(p, entry)) and entry["bytes"] > HF_CLI_MAX:
+            _direct(entry, d, p, opener)
+            if not userfiles.matches(p, entry):
+                os.remove(p)
+                raise FetchError(f"{entry['path']}: its bytes or SHA-256 are not the manifest's - not used")
+        elif not (os.path.exists(p) and userfiles.matches(p, entry)):
+            if not exe:
+                raise FetchError("the `hf` CLI is needed to download: pip install -U huggingface_hub")
+            print(f"  fetching {entry['repo']}/{entry['path']} ({entry['bytes'] / 1e9:.1f} GB) at "
+                  f"{entry['revision'][:12]}", flush=True)
+            r = subprocess.run([exe, "download", entry["repo"], entry["path"], "--revision", entry["revision"],
+                                "--local-dir", d])
+            if r.returncode != 0 or not os.path.exists(p):
+                raise FetchError(f"{entry['path']}: the download failed")
+            if not userfiles.matches(p, entry):
+                raise FetchError(f"{entry['path']}: its bytes or SHA-256 are not the manifest's - not used")
+        return p
+
+    return fetch
+
+#include "osmos/run/fit.h"
+
+#include <math.h>
+#include <stdio.h>
+
+#define FIT_BUDGET_CAP (FIT_BUDGET_NOW - 1ull) /* strictly below FIT_BUDGET_NOW sentinel */
+
+uint64_t fit_room(uint64_t gpu_free, uint64_t ram_available, uint64_t ram_kept)
+{
+  if (!ram_available)
+    return 0;
+  const uint64_t ram_plus = ram_available > UINT64_MAX - FIT_HEADROOM ? UINT64_MAX : ram_available + FIT_HEADROOM;
+  const uint64_t ram = ram_plus > ram_kept ? ram_plus - ram_kept : 0;
+  return ram < gpu_free ? ram : gpu_free;
+}
+
+uint64_t fit_ram_available(void)
+{
+  FILE *f = fopen("/proc/meminfo", "re");
+  unsigned long long kb = 0;
+  char line[256];
+  while (f && fgets(line, sizeof line, f))
+    if (sscanf(line, "MemAvailable: %llu kB", &kb) == 1)
+      break;
+  if (f)
+    fclose(f);
+  return kb > (UINT64_MAX >> 10) ? UINT64_MAX : (uint64_t)kb << 10;
+}
+
+uint64_t fit_budget(uint64_t built, uint64_t free_after, uint64_t headroom)
+{
+  if (free_after >= headroom)
+  {
+    const uint64_t add = free_after - headroom;
+    return built > FIT_BUDGET_CAP - add ? FIT_BUDGET_CAP : built + add;
+  }
+  return headroom - free_after < built ? built - (headroom - free_after) : 0;
+}
+
+static uint64_t add_clamped(uint64_t base, double step)
+{
+  if (!isfinite(step) || step <= 0.0)
+    return base;
+  const uint64_t room = base < FIT_BUDGET_CAP ? FIT_BUDGET_CAP - base : 0;
+  if (step >= (double)room)
+    return FIT_BUDGET_CAP;
+  return base + (uint64_t)step;
+}
+
+/* the next budget: the room past (or short of) the target, over what a byte of budget has cost so far - two builds'
+   room against their budgets (the pool's shrink and the units' padding both in it); 1 until there are two */
+static uint64_t next(uint64_t built, uint64_t room, uint64_t target, double cost)
+{
+  const double step = ((double)room - (double)target) / cost;
+  if (step >= 0.0)
+    return add_clamped(built, step);
+  return -step < (double)built ? built - (uint64_t)-step : 0;
+}
+
+bool fit_sized(FitBuild build, FitUnbuild unbuild, void *ctx, uint64_t headroom, uint64_t *budget, char err[OSMOS_ERR])
+{
+  return fit_sized_hint(build, unbuild, ctx, headroom, 0, NULL, budget, err);
+}
+
+/* a hint's budget moved by a room against the hint's: down by all of a room that shrank, up by a grown one over the
+   first step's cost - either way short of the memory, not past it (a cost measured between close builds is the
+   room's wobble) */
+static uint64_t hinted(uint64_t budget, uint64_t then, uint64_t now, uint64_t floor)
+{
+  if (budget < floor)
+    budget = floor;
+  const double d = (double)now - (double)then;
+  const double moved = d < 0.0 ? d : d / FIT_FIRST_COST;
+  if (moved >= 0.0)
+    return add_clamped(budget, moved);
+  return -moved < (double)(budget - floor) ? budget - (uint64_t)-moved : floor;
+}
+
+static bool sized(FitBuild build, FitUnbuild unbuild, void *ctx, uint64_t headroom, FitHint *hint, uint64_t *budget,
+                  char err[OSMOS_ERR]);
+
+bool fit_sized_hint(FitBuild build, FitUnbuild unbuild, void *ctx, uint64_t headroom, uint64_t start_room,
+                    FitHint *hint, uint64_t *budget, char err[OSMOS_ERR])
+{
+  if (!build || !unbuild || !budget)
+    return osmos_fail(err, "fit: missing build/unbuild callback or budget output"), false;
+  bool fast_failed = false;
+  if (hint && hint->budget && hint->start_room && start_room) /* the hint's build alone first: no dense build */
+  {
+    /* aimed at the middle of what it keeps (the window: the headroom to a slack past it), from the room the hint's build
+       left: the room's wobble between starts either side stays in it */
+    const uint64_t aim = headroom + FIT_SLACK / 2;
+    uint64_t want = hinted(hint->budget, hint->start_room, start_room, 0);
+    if (hint->room && !hint->capped)
+      want = hinted(want, aim, hint->room, 0);
+    if (want > 0) /* if room shrank so far want clamped to 0, skip straight to cold dense sizing */
+    {
+      uint64_t built = 0, room = 0;
+      char herr[OSMOS_ERR] = "";
+      for (int t = 0; t < 2; t++) /* the aimed build, and one step from it when it lands outside */
+      {
+        if (!want || !build(ctx, want, &built, &room, herr))
+          break; /* refused: sized as from cold, the dense build first */
+        const bool capped = room >= headroom && want > FIT_SLACK && built < want - FIT_SLACK;
+        if (capped || (room >= headroom && room - headroom <= FIT_SLACK))
+        {
+          *budget = built;
+          /* this start's own: its build (a capped one's: what it was given) at its room, the dense room moved alike
+             (what the dense build takes is the build's, not the machine's) */
+          if (start_room >= hint->start_room)
+          {
+            const uint64_t up = start_room - hint->start_room;
+            hint->dense_room = hint->dense_room > UINT64_MAX - up ? UINT64_MAX : hint->dense_room + up;
+          }
+          else
+          {
+            const uint64_t dn = hint->start_room - start_room;
+            hint->dense_room = hint->dense_room > dn ? hint->dense_room - dn : 0;
+          }
+          *hint = (FitHint){hint->dense_room, capped ? want : built, start_room, room, capped};
+          return true;
+        }
+        unbuild(ctx);
+        want = hinted(built, aim, room, 0); /* down by all of a shortfall, up by a surplus over the first cost */
+      }
+      fast_failed = true;
+    }
+    else
+      fast_failed = true;
+  }
+  FitHint cold = {0, 0, 0, 0, false};
+  FitHint *use_hint = fast_failed ? &cold : hint;
+  const bool ok = sized(build, unbuild, ctx, headroom, use_hint, budget, err);
+  if (ok && hint)
+  {
+    if (fast_failed)
+      *hint = cold;
+    hint->start_room = start_room;
+  }
+  return ok;
+}
+
+static bool sized(FitBuild build, FitUnbuild unbuild, void *ctx, uint64_t headroom, FitHint *hint, uint64_t *budget,
+                  char err[OSMOS_ERR])
+{
+  const uint64_t target = headroom + FIT_SLACK / 2; /* the window's middle: a step's error either side stays in it */
+  uint64_t built = 0, room = 0;
+  if (!build(ctx, 0, &built, &room, err))
+    return false; /* the dense build itself: nothing smaller to try */
+  const uint64_t dense = built;           /* the floor: the dense weights alone */
+  uint64_t ok = dense, over = UINT64_MAX; /* the largest budget that left the headroom (or the floor), the smallest
+                                             that did not or was refused */
+  uint64_t last = built, last_room = room;
+  uint64_t prev = built, prev_room = room; /* the build before last: two budgets, one room - a flat */
+  /* GPU memory a byte of budget takes: measured from two builds, at least 1 - until then FIT_FIRST_COST, the most the
+     units' padding has been, so the first step, the longest, lands short of the target, not past it into the RAM
+     kept free */
+  double cost = FIT_FIRST_COST;
+  const bool hinted_first = hint && hint->dense_room > 0 && hint->budget > dense;
+  const uint64_t dense_room = room;
+  uint64_t asked = 0; /* a capped build's budget (every expert resident in less): the hint's, so the next start's
+                         first step is capped again, not taken as all it may hold */
+  bool live = true;
+  for (int i = 1; i < FIT_BUILDS; i++)
+  {
+    if (live && room >= headroom &&
+        (room - headroom <= FIT_SLACK || (over != UINT64_MAX && over > built && over - built <= FIT_SLACK)))
+      break; /* in the window, or as close as the memory's steps allow */
+    if (live && room < headroom && built <= dense)
+      break; /* short at the floor: nothing smaller */
+    uint64_t want = next(last, last_room, target, cost);
+    if (i == 1 && hinted_first) /* the last start's budget, moved by this machine's room against that start's */
+    {
+      const uint64_t hw = hinted(hint->budget, hint->dense_room, dense_room, dense);
+      if (hw > dense)
+        want = hw;
+    }
+    /* on a flat short of the headroom - two budgets, the room moved less than half as far (a byte of budget costs at
+       least a byte off a flat: only the streamed pool's drift moves it there) - the room moves in steps, not with the
+       budget, so the shortfall says nothing of how far: stepped below the flat by one step, not crept across it a
+       fraction at a time */
+    const uint64_t moved = prev_room > last_room ? prev_room - last_room : last_room - prev_room;
+    const uint64_t apart = prev > last ? prev - last : last - prev;
+    if (live && last_room < headroom && prev_room < headroom && apart && moved < apart / 2)
+    {
+      const uint64_t low = prev < last ? prev : last;
+      want = low > dense + FIT_CHUNK ? low - FIT_CHUNK : dense;
+    }
+    if (over != UINT64_MAX && over > ok)
+    {
+      if (want >= over || want <= ok)
+        want = ok + (over - ok) / 2; /* outside the bracket: its middle */
+      if (over - ok <= FIT_SLACK)
+        want = ok; /* the bracket closed: the largest that left the headroom */
+    }
+    else if (over != UINT64_MAX) /* MemAvailable wobble inverted the bracket (over <= ok): step below over */
+      want = over > dense + FIT_SLACK ? over - FIT_SLACK : dense;
+    if (live)
+      unbuild(ctx);
+    char perr[OSMOS_ERR] = "";
+    live = build(ctx, want, &built, &room, perr);
+    if (!live)
+    {
+      over = want < over ? want : over; /* refused: past what fits (it cleaned up after itself) */
+      continue;
+    }
+    if (built != last && room != last_room)
+    {
+      /* a byte of budget takes at least a byte of the room (both its bounds: the GPU's and the RAM's; the units'
+         padding past it): a measure under 1 is the room's own wobble (MemAvailable's), and a step over it would go
+         past the target by the wobble over the cost */
+      const double c = ((double)last_room - (double)room) / ((double)built - (double)last);
+      cost = c >= 1.0 ? c : 1.0;
+    }
+    prev = last, prev_room = last_room;
+    last = built, last_room = room;
+    if (room >= headroom)
+      ok = built > ok ? built : ok;
+    else
+      over = built < over ? built : over;
+    if (room >= headroom && want > FIT_SLACK && built < want - FIT_SLACK)
+    {
+      asked = want; /* took less than it was given, the headroom left: every expert resident, nothing more to take
+                       (Hy4, Mini: four or five more whole builds at the same size) */
+      break;
+    }
+    if (i == 1 && hinted_first && room >= headroom && room - headroom <= FIT_SLACK)
+      break; /* the hint's step a little past the window (the room's wobble between starts): kept, not one more
+                whole build for a few experts */
+  }
+  if (!live || (room < headroom && built != ok)) /* never kept short of the headroom when a build that left it is known */
+  {
+    if (live)
+      unbuild(ctx);
+    if (!build(ctx, ok, &built, &room, err))
+      return false;
+  }
+  *budget = built;
+  if (hint)
+    *hint = (FitHint){dense_room, asked && built == ok ? asked : built, 0, room, asked && built == ok};
+  return true;
+}
+
+/* decode round planning: mandatory page guarantee (Tier 1/3/4), lane selection, batched drafting with
+   KV-full graceful degradation, and Tier 2 draft page-budget trim (multi.h) */
+#include <stdio.h>
+#include <string.h>
+
+#include "multi.h"
+#include "osmos/err.h"
+#include "osmos/mem/kv_pool.h"
+#include "osmos/run/draft.h"
+
+#define MAX_LANES OSMOS_MAX_LANES
+_Static_assert(MAX_LANES <= DRAFT_RANK_MAX_LANES, "draft_rank_alloc covers every lane");
+
+/* pages needed for lane ln's single mandatory next decode token */
+static uint32_t lane_next_page_need(const Lane *ln, uint32_t pt)
+{
+  const uint32_t cur = oseq_pages(ln->c->s);
+  const uint32_t want = kv_pages_for((uint64_t)oseq_position(ln->c->s) + 1, pt);
+  return want > cur ? want - cur : 0;
+}
+
+/* a drafting lane's k drafts capped by --draft-max, remaining thinking budget - 1 (while inside reasoning),
+   remaining limit - 1 (feeding ln->t alone already yields the final token), and max_ctx */
+int round_lane_cap(const Multi *m, const Lane *ln, int k)
+{
+  if (ln->think_st == THINK_FORCE || k <= 0)
+    return 0;
+  if (m->sv->draft_max && k > (int)m->sv->draft_max)
+    k = (int)m->sv->draft_max;
+  if (ln->think_st == THINK_IN)
+  {
+    const uint32_t rem = ln->g.think_budget > ln->think_count ? ln->g.think_budget - ln->think_count : 0;
+    const uint32_t tcap = rem > 1 ? rem - 1 : 0;
+    if ((uint32_t)k > tcap)
+      k = (int)tcap;
+  }
+  const long long left = ln->limit - ln->produced - 1;
+  if (k > left)
+    k = left > 0 ? (int)left : 0;
+  const uint32_t pos = (uint32_t)oseq_position(ln->c->s);
+  if (pos + (uint32_t)k + 2 >= m->sv->max_ctx)
+    k = pos + 3 <= m->sv->max_ctx ? (int)(m->sv->max_ctx - pos - 3) : 0;
+  return k > 0 ? k : 0;
+}
+
+/* Step A: guarantee enough free KV pages for every ANSWERING lane's mandatory next token via
+   Tier 1 (idle eviction) -> Tier 3 (lossless READING preemption) -> Tier 4 (youngest ANSWERING) */
+void round_ensure_decode_pages(Multi *m)
+{
+  if (!m->kv_pages || m->fatal)
+    return;
+  const uint32_t pt = multi_kv_page_tokens(m);
+  for (;;)
+  {
+    uint32_t need = 0;
+    for (int i = 0; i < m->n; i++)
+      if (m->lane[i].st == ANSWERING)
+        need += lane_next_page_need(&m->lane[i], pt);
+    if (!need || multi_reclaim_idle(m, need, -1) >= need || m->fatal)
+      return;
+    if (multi_preempt_reading(m, 0))
+      continue;
+    if (m->fatal)
+      return;
+    int victim = -1;
+    for (int i = 0; i < m->n; i++)
+    {
+      const Lane *ln = &m->lane[i];
+      if (ln->st != ANSWERING || !oseq_pages(ln->c->s))
+        continue;
+      if (victim < 0 || ln->used > m->lane[victim].used)
+        victim = i;
+    }
+    if (victim < 0)
+      return;
+    multi_refuse_kv_full(m, &m->lane[victim], victim);
+    if (m->fatal)
+      return;
+  }
+}
+
+/* collect active ANSWERING lanes and run batched drafting (oseq_draft_all) with per-lane fallback;
+   on osmos_kv_full degrade gracefully to k = 0 rather than killing an active ANSWERING lane */
+int round_plan_lanes(Multi *m, Lane **go, int32_t (*dr)[OSMOS_MAX_BLOCK], float (*cf)[OSMOS_MAX_BLOCK], int *k,
+                     uint32_t *need1_out)
+{
+  OsmosSeq *ds[MAX_LANES];
+  int32_t ys[MAX_LANES];
+  int n = 0, nd = 0, at[MAX_LANES];
+  for (int i = 0; i < m->n; i++)
+  {
+    Lane *ln = &m->lane[i];
+    if (ln->st != ANSWERING)
+      continue;
+    k[n] = 0, go[n] = ln;
+    n++;
+  }
+  const int slack = (int)m->sv->round_tokens - n;
+  const uint32_t pt = multi_kv_page_tokens(m), block = osmos_block(m->sv->e);
+  uint32_t need1 = 0;
+  if (m->kv_pages)
+    for (int j = 0; j < n; j++)
+      need1 += lane_next_page_need(go[j], pt);
+  uint32_t free_p = m->kv_pages ? multi_kv_free(m, NULL) : 0;
+  if (m->kv_pages && free_p < need1)
+    free_p = multi_reclaim_idle(m, need1, -1);
+  if (m->fatal)
+    return *need1_out = 0, 0;
+  uint32_t need_draft = need1;
+  const bool skip_draft =
+      m->sv->draft_max_lanes && (uint32_t)n > m->sv->draft_max_lanes && !m->sv->draft_max && m->sv->draft_cum == 0.0f;
+  for (int j = 0; !skip_draft && j < n; j++)
+  {
+    int cap_j = block ? round_lane_cap(m, go[j], (int)block) : 0;
+    if (!go[j]->g.spec || !oseq_draft_ready(go[j]->c->s) || slack <= 0 || cap_j <= 0)
+      continue;
+    if (m->kv_pages)
+    {
+      const uint64_t pos = (uint64_t)(uint32_t)oseq_position(go[j]->c->s);
+      const uint32_t p1 = kv_pages_for(pos + 1, pt), pd = kv_pages_for(pos + (uint32_t)cap_j + 1, pt);
+      const uint32_t extra = pd > p1 ? pd - p1 : 0;
+      if (extra > 0)
+      {
+        /* never evict a warm IDLE conversation just for an optional speculative page boundary;
+           clamp cap_j to tokens fitting inside already-available pages instead of skipping drafting */
+        const uint32_t spare_j = free_p > need_draft ? free_p - need_draft : 0;
+        const uint32_t allow = extra < spare_j ? extra : spare_j;
+        if (allow < extra)
+        {
+          const uint64_t max_pos = (uint64_t)(p1 + allow) * pt;
+          cap_j = max_pos > pos + 1 ? (int)(max_pos - (pos + 1)) : 0;
+          if (cap_j <= 0)
+            continue;
+        }
+        need_draft += allow;
+      }
+    }
+    at[nd] = j, ds[nd] = go[j]->c->s, ys[nd++] = go[j]->t;
+  }
+  int cnt[MAX_LANES];
+  char err[OSMOS_ERR] = "";
+  const float cum_min = m->sv->draft_cum > 0.0f
+                            ? m->sv->draft_cum
+                            : draft_lane_cum_min_for((uint32_t)n, block, m->sv->whole, m->sv->discrete,
+                                                     m->sv->resident_frac, OSMOS_DRAFT_CUM_MIN);
+  const float conf_min = cum_min < OSMOS_DRAFT_CONF_MIN ? cum_min : OSMOS_DRAFT_CONF_MIN;
+  if (nd && !oseq_draft_all(ds, ys, (uint32_t)nd, conf_min, cum_min, dr, cf, cnt, err))
+  {
+    if (osmos_kv_full(m->sv->e))
+      return *need1_out = need1, n; /* drafting is optional: skip drafts on KV pressure, keep every lane alive */
+    bool bad[MAX_LANES] = {false};
+    int k_ok[MAX_LANES] = {0};
+    int32_t dr_ok[MAX_LANES][OSMOS_MAX_BLOCK];
+    float cf_ok[MAX_LANES][OSMOS_MAX_BLOCK];
+    if (nd == 1)
+      bad[at[0]] = true, snprintf(go[at[0]]->c->err, sizeof go[at[0]]->c->err, "%s", err);
+    else
+      for (int d = 0; d < nd; d++)
+      {
+        cnt[d] = oseq_draft(ds[d], ys[d], conf_min, cum_min, dr[d], cf[d], go[at[d]]->c->err);
+        if (cnt[d] < 0)
+        {
+          if (osmos_kv_full(m->sv->e))
+            osmos_clear(go[at[d]]->c->err), cnt[d] = 0;
+          else
+            bad[at[d]] = true;
+        }
+        if (!bad[at[d]] && cnt[d] > 0)
+        {
+          const size_t c_n = (size_t)cnt[d];
+          k_ok[at[d]] = cnt[d];
+          memcpy(dr_ok[at[d]], dr[d], c_n * sizeof dr[0][0]);
+          memcpy(cf_ok[at[d]], cf[d], c_n * sizeof cf[0][0]);
+        }
+      }
+    int kept = 0;
+    uint32_t need1_kept = 0;
+    for (int j = 0; j < n; j++)
+    {
+      if (bad[j])
+      {
+        lane_fail(m, go[j]);
+        if (m->fatal)
+          break; /* FATAL is terminal: never emit ERR lines for remaining lanes after FATAL */
+      }
+      else
+      {
+        go[kept] = go[j], k[kept] = k_ok[j];
+        if (k_ok[j] > 0)
+        {
+          const size_t c_n = (size_t)k_ok[j];
+          memcpy(dr[kept], dr_ok[j], c_n * sizeof dr[0][0]);
+          memcpy(cf[kept], cf_ok[j], c_n * sizeof cf[0][0]);
+        }
+        if (m->kv_pages)
+          need1_kept += lane_next_page_need(go[kept], pt);
+        kept++;
+      }
+    }
+    *need1_out = need1_kept;
+    return m->fatal ? 0 : kept;
+  }
+  for (int j = nd - 1; j >= 0; j--)
+  {
+    k[at[j]] = cnt[j];
+    if (at[j] != j && cnt[j] > 0)
+    {
+      const size_t c_n = (size_t)cnt[j];
+      memcpy(dr[at[j]], dr[j], c_n * sizeof dr[0][0]);
+      memcpy(cf[at[j]], cf[j], c_n * sizeof cf[0][0]);
+    }
+  }
+  *need1_out = need1;
+  return n;
+}
+
+/* Tier 2 verify page budget: trim lowest-confidence marginal draft pages first if spare KV pages are tight */
+void round_trim_draft_pages(const Multi *m, Lane *const *go, int n, uint32_t need1,
+                            const float (*cf)[OSMOS_MAX_BLOCK], int *take)
+{
+  if (!m->kv_pages || n <= 0)
+    return;
+  const uint32_t pt = multi_kv_page_tokens(m);
+  const uint32_t free_p = multi_kv_free(m, NULL);
+  const uint32_t spare = free_p > need1 ? free_p - need1 : 0;
+  uint32_t p1[MAX_LANES], extra[MAX_LANES], total_extra = 0;
+  uint64_t pos[MAX_LANES];
+  for (int j = 0; j < n; j++)
+  {
+    pos[j] = (uint64_t)(uint32_t)oseq_position(go[j]->c->s);
+    p1[j] = kv_pages_for(pos[j] + 1, pt);
+    if (!take[j])
+    {
+      extra[j] = 0;
+      continue;
+    }
+    const uint32_t pk = kv_pages_for(pos[j] + 1 + (uint32_t)take[j], pt);
+    extra[j] = pk > p1[j] ? pk - p1[j] : 0;
+    total_extra += extra[j];
+  }
+  while (total_extra > spare)
+  {
+    int worst = -1;
+    float worst_cum = 2.0f;
+    for (int j = 0; j < n; j++)
+    {
+      if (!extra[j])
+        continue;
+      float c = 1.0f;
+      if (cf)
+      {
+        for (int d = 0; d < take[j]; d++)
+        {
+          const float p = cf[j][d];
+          c = (p >= 0.0f && p <= 1.0f) ? c * p : 0.0f;
+        }
+      }
+      if (worst < 0 || c < worst_cum || (c == worst_cum && j > worst))
+        worst = j, worst_cum = c;
+    }
+    if (worst < 0)
+      break;
+    extra[worst]--;
+    total_extra--;
+    const uint64_t max_pos = (uint64_t)(p1[worst] + extra[worst]) * pt;
+    take[worst] = max_pos > pos[worst] + 1 ? (int)(max_pos - (pos[worst] + 1)) : 0;
+  }
+}
+
+#!/usr/bin/env python3
+"""tools/serve/drive.py - hardened driver and shared helpers for osmos-serve's stdin/stdout protocol.
+
+    python3 tools/serve/drive.py --exe bin/osmos-serve -- <engine args>  <  requests (one per line: max_new spec ids_file)
+"""
+import argparse
+import glob
+import json
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+FNV_SEED, FNV_PRIME, MASK = 1469598103934665603, 1099511628211, (1 << 64) - 1
+
+
+class EngineStartError(SystemExit):
+    """Engine failed to emit READY; exits with documented status 2."""
+
+    def __init__(self, msg="the engine did not start"):
+        print(f"drive: {msg}", file=sys.stderr, flush=True)
+        super().__init__(2)
+
+
+def hash_tokens(toks):
+    h = FNV_SEED
+    for t in toks:
+        h = ((h ^ t) * FNV_PRIME) & MASK
+    return h
+
+
+def fnv_bytes(data):
+    h = FNV_SEED
+    for b in data:
+        h = ((h ^ b) * FNV_PRIME) & MASK
+    return f"{h:016x}"
+
+
+def read_ids(path):
+    with open(path, encoding="utf-8") as f:
+        return [int(x) for x in f.read().replace("\n", ",").split(",") if x.strip()]
+
+
+def pct(xs, p):
+    """Percentile p in [0, 100] over non-None values."""
+    s = sorted(x for x in xs if x is not None)
+    if not s:
+        return 0.0
+    return s[min(len(s) - 1, int(round(p / 100.0 * (len(s) - 1))))]
+
+
+def gpu_mib():
+    """Total AMD VRAM + GTT used in MiB across the first DRM card exposing mem_info_vram_used, or -1."""
+    for vram_p in sorted(glob.glob("/sys/class/drm/card*/device/mem_info_vram_used")):
+        dev = os.path.dirname(vram_p)
+        gtt_p = os.path.join(dev, "mem_info_gtt_used")
+        try:
+            with open(vram_p, encoding="utf-8") as vf:
+                vram = int(vf.read().strip())
+            gtt = 0
+            if os.path.exists(gtt_p):
+                with open(gtt_p, encoding="utf-8") as gf:
+                    gtt = int(gf.read().strip())
+            return (vram + gtt) // 1048576
+        except OSError:
+            continue
+    return -1
+
+
+def install_signal_cleanup():
+    """Translate SIGTERM/SIGINT into KeyboardInterrupt so context managers tear down child GPU engines."""
+    def _stop(sig, _frame):
+        raise KeyboardInterrupt(f"signal {sig}")
+
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGINT, _stop)
+
+
+def default_slot_parent(given=None):
+    """Return explicit --slot-parent (creating nothing if invalid), else ~/bench if it exists, else tempdir."""
+    if given:
+        return os.path.expanduser(given)
+    bench = os.path.expanduser("~/bench")
+    return bench if os.path.isdir(bench) else tempfile.gettempdir()
+
+
+def resolve_config_path(path):
+    p = os.path.expanduser(path)
+    return os.path.join(p, "osmos.json") if os.path.isdir(p) else p
+
+
+def _abs_from(base, val):
+    if not isinstance(val, str) or not val or os.path.isabs(val):
+        return val
+    return os.path.normpath(os.path.join(base, val))
+
+
+def load_pack_config(config_path):
+    """Load osmos.json (accepting a pack dir or file) and resolve all relative paths beside it."""
+    path = resolve_config_path(config_path)
+    base = os.path.dirname(os.path.abspath(path))
+    with open(path, encoding="utf-8") as f:
+        cfg = json.load(f)
+    for k in ("model", "engram", "overlay", "adapter", "picks", "lsa", "npu", "calib"):
+        if k in cfg:
+            cfg[k] = _abs_from(base, cfg[k])
+    if cfg.get("drafter") and cfg["drafter"] != "inline":
+        cfg["drafter"] = _abs_from(base, cfg["drafter"])
+    if isinstance(cfg.get("recur"), dict) and cfg["recur"].get("path"):
+        cfg["recur"] = dict(cfg["recur"], path=_abs_from(base, cfg["recur"]["path"]))
+    if isinstance(cfg.get("vision"), dict):
+        v = dict(cfg["vision"])
+        for k in ("mmproj", "rows"):
+            if k in v:
+                v[k] = _abs_from(base, v[k])
+        cfg["vision"] = v
+    if isinstance(cfg.get("slots"), dict) and cfg["slots"].get("dir"):
+        cfg["slots"] = dict(cfg["slots"], dir=_abs_from(base, cfg["slots"]["dir"]))
+    return cfg, path
+
+
+def drop_flag(args, *flags):
+    """Return a copy of argv list with any of `flags` (both `--flag val` and `--flag=val`) removed."""
+    out, skip, flag_set = [], False, set(flags)
+    prefixes = tuple(f + "=" for f in flag_set)
+    for x in args:
+        if skip:
+            skip = False
+            continue
+        if x in flag_set:
+            skip = True
+            continue
+        if x.startswith(prefixes):
+            continue
+        out.append(x)
+    return out
+
+
+def override_flag(args, flag, val):
+    """Replace any existing occurrences of `flag` in `args` and append `[flag, str(val)]` (a --dspark given also drops
+    the pack's --drafter-feature: its drafter's, not the one given)."""
+    drop = (flag, "--drafter-feature") if flag == "--dspark" else (flag,)
+    return drop_flag(args, *drop) + [flag, str(val)]
+
+
+def with_drafter(cfg, drafter):
+    """A copy of a pack's config with another drafter: the pack's drafter_feature (its drafter's) dropped."""
+    out = {k: v for k, v in cfg.items() if k != "drafter_feature"}
+    out["drafter"] = drafter
+    return out
+
+
+def pack_serve_args(cfg, include_drafter=True):
+    """Translate a loaded osmos.json dict into base osmos-serve CLI flags (excluding context/budget/parallel/slots)."""
+    args = []
+    if cfg.get("model"):
+        args += ["--model", str(cfg["model"])]
+    if cfg.get("engram"):
+        args += ["--engram", str(cfg["engram"])]
+    if cfg.get("stream_ngram"):
+        args.append("--stream-ngram")
+    if cfg.get("picks"):
+        args += ["--picks", str(cfg["picks"])]
+    if include_drafter and cfg.get("drafter"):
+        args += ["--dspark", str(cfg["drafter"])]
+        if cfg.get("drafter_feature"):
+            args += ["--drafter-feature", str(cfg["drafter_feature"])]
+    if cfg.get("overlay"):
+        args += ["--overlay", str(cfg["overlay"])]
+    if cfg.get("adapter"):
+        args += ["--adapter", str(cfg["adapter"])]
+        if cfg.get("adapter_strength"):
+            args += ["--adapter-strength", str(cfg["adapter_strength"])]
+        if cfg.get("adapter_rank"):
+            args += ["--adapter-rank", str(cfg["adapter_rank"])]
+        if cfg.get("adapter_layers"):
+            args += ["--adapter-layers", str(cfg["adapter_layers"])]
+    if cfg.get("lsa"):
+        args += ["--lsa", str(cfg["lsa"])]
+    if cfg.get("no_guess"):
+        args.append("--no-guess")
+    if cfg.get("kv_q8"):
+        args.append("--kv-q8")
+    if cfg.get("kv_q4"):
+        args.append("--kv-q4")
+    if cfg.get("devices"):
+        args += ["--devices", str(cfg["devices"])]
+    if cfg.get("cpu_threads"):
+        args += ["--cpu-threads", str(cfg["cpu_threads"])]
+    if cfg.get("int8") is False:
+        args.append("--no-int8")
+    if cfg.get("int4") == "dense":
+        args.append("--int4-dense")
+    elif cfg.get("int4"):
+        args.append("--int4")
+    if cfg.get("dense_quant") == "q8":
+        args.append("--q8-dense")
+    elif cfg.get("dense_quant") == "q5k":
+        args.append("--q5k-dense")
+    if cfg.get("calib"):
+        args += ["--calib", str(cfg["calib"])]
+    if cfg.get("draft_depth") is False:
+        args.append("--no-draft-depth")
+    if include_drafter and cfg.get("drafter") and cfg.get("draft_widths"):
+        args.append("--draft-widths")
+    if cfg.get("keep"):
+        args += ["--keep", str(cfg["keep"])]
+    if cfg.get("draft_max"):
+        args += ["--draft-max", str(cfg["draft_max"])]
+    if cfg.get("draft_cum"):
+        args += ["--draft-cum", str(cfg["draft_cum"])]
+    if cfg.get("rope_stages"):
+        args += ["--rope-stages", str(cfg["rope_stages"])]
+    if cfg.get("npu"):
+        args += ["--npu", str(cfg["npu"])]
+        if cfg.get("npu_share"):
+            args += ["--npu-share", str(cfg["npu_share"])]
+    if isinstance(cfg.get("recur"), dict) and cfg["recur"].get("path"):
+        rc = cfg["recur"]
+        args += ["--recur", str(rc["path"]), "--recur-passes", str(rc.get("passes", 2))]
+        if rc.get("cd"):
+            args += ["--recur-cd", str(rc["cd"])]
+        if rc.get("cd_ref"):
+            args += ["--recur-cd-ref", str(rc["cd_ref"])]
+        if rc.get("prompt_split"):
+            args.append("--recur-prompt-split")
+    return args
+
+
+class Checker:
+    """Shared pass/fail reporter for tools/serve/*_test.py."""
+
+    def __init__(self, name=""):
+        self.name = name
+        self.failed = []
+
+    def check(self, what, ok):
+        print(f"  {'ok  ' if ok else 'FAIL'} {what}", flush=True)
+        if not ok:
+            self.failed.append(what)
+        return ok
+
+    def exit_code(self, ok_msg="every check passed"):
+        prefix = f"[{self.name}] " if self.name else ""
+        if self.failed:
+            print(f"{prefix}FAILED ({len(self.failed)}): {'; '.join(self.failed)}", flush=True)
+            return 1
+        print(f"{prefix}{ok_msg}", flush=True)
+        return 0
+
+
+def _parse_int(tok):
+    try:
+        return int(tok)
+    except ValueError:
+        return None
+
+
+def _parse_done(f, framed):
+    off = 1 if framed else 0
+    if len(f) < 9 + off:
+        return {"done": f, "finish": f[5 + off] if len(f) > 5 + off else "?", "reused": 0, "accepted": 0, "drafted": 0}
+    return {
+        "done": f,
+        "produced": int(f[1 + off]),
+        "prompt_len": int(f[2 + off]),
+        "prompt_ms": float(f[3 + off]),
+        "decode_ms": float(f[4 + off]),
+        "finish": f[5 + off],
+        "accepted": int(f[6 + off]),
+        "drafted": int(f[7 + off]),
+        "reused": int(f[8 + off]),
+    }
+
+
+def _stop_proc(p, timeout=30, drain_stdout=True):
+    if p is None:
+        return None
+    drainer = None
+    try:
+        if drain_stdout and p.stdout and not p.stdout.closed:
+            def _drain():
+                try:
+                    for _ in p.stdout:
+                        pass
+                except (OSError, ValueError):
+                    pass
+            drainer = threading.Thread(target=_drain, daemon=True)
+            drainer.start()
+        if p.poll() is None and p.stdin and not p.stdin.closed:
+            try:
+                p.stdin.write("QUIT\n")
+                p.stdin.flush()
+            except OSError:
+                pass
+        if p.poll() is None:
+            try:
+                p.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                p.terminate()
+                try:
+                    p.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                    p.wait(timeout=5)
+    finally:
+        for stream in (p.stdin, p.stdout):
+            if stream and not stream.closed:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+        if drainer is not None:
+            drainer.join(timeout=2)
+    return p.returncode
+
+
+class Engine:
+    """Single-conversation unframed osmos-serve driver (supports `with Engine(...) as e:`)."""
+
+    def __init__(self, exe, args, env=None):
+        self.p = subprocess.Popen(
+            [exe, *args, "--serve"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+            env=env,
+        )
+        self.notes = []
+        self.fatal = None
+        self._closed = False
+        try:
+            for line in self.p.stdout:
+                s = line.strip()
+                if s.startswith("NOTE "):
+                    self.notes.append(s)
+                elif s.startswith("FATAL "):
+                    self.fatal = s
+                elif s.startswith("READY "):
+                    return
+            rc = _stop_proc(self.p, timeout=5)
+            self._closed = True
+            detail = self.fatal or f"exit {rc}"
+            raise EngineStartError(f"the engine did not start ({detail})")
+        except BaseException:
+            self.close()
+            raise
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
+
+    def gen(self, ids, max_new, spec=0, extra=""):
+        t0 = time.monotonic()
+        self.p.stdin.write(f"GEN {max_new} spec={spec}{extra} {','.join(map(str, ids))}\n")
+        self.p.stdin.flush()
+        out = {"tokens": [], "times": [], "pp": [], "first_s": None}
+        for line in self.p.stdout:
+            s = line.strip()
+            f = s.split()
+            if not f:
+                continue
+            if f[0] == "T" and len(f) >= 2:
+                now = time.monotonic()
+                if out["first_s"] is None:
+                    out["first_s"] = now - t0
+                out["tokens"].append(int(f[-1]))
+                out["times"].append(now)
+            elif f[0] == "PP":
+                out["pp"].append(s)
+            elif f[0] == "DONE":
+                out.update(_parse_done(f, framed=False), s=time.monotonic() - t0)
+                return out
+            elif f[0] == "ERR":
+                out.update(err=s, s=time.monotonic() - t0)
+                return out
+            elif f[0] == "FATAL":
+                self.fatal = s
+                out.update(err=s, fatal=s, s=time.monotonic() - t0)
+                return out
+            elif f[0] == "NOTE":
+                self.notes.append(s)
+        raise RuntimeError(f"the engine ended unexpectedly ({self.fatal or f'rc={self.p.poll()}'})")
+
+    def img(self, h, path):
+        self.p.stdin.write(f"IMG {h} {path}\n")
+        self.p.stdin.flush()
+        for line in self.p.stdout:
+            s = line.strip()
+            if s.startswith("NOTE "):
+                self.notes.append(s)
+                continue
+            return s
+        raise RuntimeError("the engine ended during IMG")
+
+    def close(self):
+        if self._closed:
+            return self.p.returncode if self.p else 0
+        self._closed = True
+        return _stop_proc(self.p, timeout=600)
+
+    def quit(self):
+        return self.close()
+
+
+class Multi:
+    """Framed osmos-serve --parallel N driver (supports `with Multi(...) as m:`)."""
+
+    def __init__(self, exe, args, env=None):
+        self.p = subprocess.Popen(
+            [exe, *args, "--serve"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+            env=env,
+        )
+        self.notes = []
+        self.req = {}
+        self.imgs = {}
+        self.img_errs = {}
+        self.unframed_errs = []
+        self.cv = threading.Condition()
+        self._send_mu = threading.Lock()
+        self.log = []
+        self.closed = False
+        self.fatal = None
+        self.t = None
+        self._proc_closed = False
+        try:
+            for line in self.p.stdout:
+                s = line.strip()
+                if s.startswith("NOTE "):
+                    self.notes.append(s)
+                elif s.startswith("FATAL "):
+                    self.fatal = s
+                elif s.startswith("READY "):
+                    break
+            else:
+                rc = _stop_proc(self.p, timeout=5)
+                self._proc_closed = True
+                raise EngineStartError(f"the engine did not start ({self.fatal or f'exit {rc}'})")
+            self.t = threading.Thread(target=self._read, daemon=True)
+            self.t.start()
+        except BaseException:
+            self.close()
+            raise
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
+
+    def _read(self):
+        try:
+            for line in self.p.stdout:
+                s = line.strip()
+                if not s:
+                    continue
+                if s.startswith("NOTE "):
+                    with self.cv:
+                        self.notes.append(s)
+                        self.cv.notify_all()
+                    continue
+                if s.startswith("FATAL "):
+                    with self.cv:
+                        self.fatal = s
+                        self.cv.notify_all()
+                    continue
+                f = s.split()
+                kind = f[0]
+                if kind not in ("T", "PP", "DONE", "ERR", "IMG"):
+                    continue
+                now = time.monotonic()
+                rid = _parse_int(f[1]) if len(f) >= 2 else None
+                with self.cv:
+                    self.log.append((now, kind, rid if rid is not None else -1))
+                    if kind == "IMG":
+                        if rid is not None and len(f) >= 6:
+                            self.imgs[(rid, f[2])] = (int(f[3]), int(f[4]), int(f[5]))
+                        self.cv.notify_all()
+                        continue
+                    if kind == "ERR" and rid is None:
+                        self.unframed_errs.append(s)
+                        self.cv.notify_all()
+                        continue
+                    r = self.req.get(rid) if rid is not None else None
+                    if r is None:
+                        if kind == "ERR":
+                            if rid is not None:
+                                self.img_errs[rid] = s
+                            self.unframed_errs.append(s)
+                        self.cv.notify_all()
+                        continue
+                    if kind == "T" and len(f) >= 3:
+                        r["tokens"].append(int(f[2]))
+                        r["times"].append(now)
+                    elif kind == "PP":
+                        r["pp"].append(f)
+                    elif kind == "DONE":
+                        r.update(_parse_done(f, framed=True), s=now - r["t0"])
+                    elif kind == "ERR":
+                        r.update(err=s, s=now - r["t0"])
+                    self.cv.notify_all()
+        except Exception as e:  # noqa: BLE001
+            with self.cv:
+                self.fatal = self.fatal or f"reader error: {e}"
+        finally:
+            with self.cv:
+                self.closed = True
+                self.cv.notify_all()
+
+    def send(self, rid, ids, max_new, spec=0, extra=""):
+        line = f"GEN {max_new} rid={rid} spec={spec}{extra} {','.join(map(str, ids))}\n"
+        with self._send_mu:
+            now = time.monotonic()
+            with self.cv:
+                self.req[rid] = {"tokens": [], "times": [], "pp": [], "t0": now}
+            self.p.stdin.write(line)
+            self.p.stdin.flush()
+            return now
+
+    def send_many(self, items):
+        """Atomically write multiple GEN lines in deterministic order before flushing."""
+        lines = []
+        with self._send_mu:
+            now = time.monotonic()
+            with self.cv:
+                for it in items:
+                    if len(it) == 4:
+                        rid, ids, max_new, spec = it
+                        extra = ""
+                    else:
+                        rid, ids, max_new, spec, extra = it
+                    self.req[rid] = {"tokens": [], "times": [], "pp": [], "t0": now}
+                    lines.append(f"GEN {max_new} rid={rid} spec={spec}{extra} {','.join(map(str, ids))}\n")
+            self.p.stdin.write("".join(lines))
+            self.p.stdin.flush()
+            return now
+
+    def send_img(self, rid, h, path):
+        line = f"IMG {'' if rid is None else f'rid={rid} '}{h} {path}\n"
+        with self._send_mu:
+            if rid is not None:
+                with self.cv:
+                    self.img_errs.pop(rid, None)
+            self.p.stdin.write(line)
+            self.p.stdin.flush()
+
+    def wait_img(self, rid, h, timeout=600):
+        with self.cv:
+            if not self.cv.wait_for(
+                lambda: (rid, h) in self.imgs or rid in self.img_errs or self.closed or self.fatal is not None,
+                timeout,
+            ):
+                raise RuntimeError(f"IMG rid={rid} {h}: timed out after {timeout} s")
+            if (rid, h) in self.imgs:
+                return self.imgs[(rid, h)]
+            if rid in self.img_errs:
+                raise RuntimeError(f"IMG rid={rid} {h}: {self.img_errs[rid]}")
+            raise RuntimeError(f"IMG rid={rid} {h}: engine closed ({self.fatal})")
+
+    def wait_unframed_err(self, count=1, timeout=60):
+        with self.cv:
+            if not self.cv.wait_for(lambda: len(self.unframed_errs) >= count or self.closed, timeout):
+                raise RuntimeError(f"expected {count} unframed ERR(s), timed out")
+            return list(self.unframed_errs)
+
+    def stop(self, rid):
+        with self._send_mu:
+            self.p.stdin.write(f"STOP {rid}\n")
+            self.p.stdin.flush()
+
+    def wait(self, rid, until=lambda r: "done" in r or "err" in r, timeout=3600):
+        with self.cv:
+            ok = self.cv.wait_for(lambda: until(self.req[rid]) or self.closed or self.fatal is not None, timeout)
+            if not ok:
+                raise RuntimeError(f"request {rid}: no answer in {timeout} s")
+            r = self.req[rid]
+            if not until(r):
+                raise RuntimeError(f"request {rid}: engine ended early ({self.fatal or f'rc={self.p.poll()}'})")
+            return r
+
+    def close(self):
+        if self._proc_closed:
+            return self.p.returncode if self.p else 0
+        self._proc_closed = True
+        rc = _stop_proc(self.p, timeout=600, drain_stdout=self.t is None)
+        if self.t is not None:
+            self.t.join(timeout=10)
+        return rc
+
+    def quit(self):
+        return self.close()
+
+
+if __name__ == "__main__":
+    install_signal_cleanup()
+    ap = argparse.ArgumentParser(description="Drive osmos-serve's single-conversation stdin/stdout protocol.")
+    ap.add_argument("--exe", default="bin/osmos-serve")
+    ap.add_argument("args", nargs=argparse.REMAINDER)
+    a = ap.parse_args()
+    args = a.args[1:] if a.args[:1] == ["--"] else a.args
+    with Engine(a.exe, args) as e:
+        for req in sys.stdin:
+            if not req.strip():
+                continue
+            max_new, spec, path = req.split()
+            r = e.gen(read_ids(path), int(max_new), int(spec))
+            if "err" in r:
+                print(r["err"], flush=True)
+                continue
+            first_s = f"{r['first_s']:.2f} s" if r["first_s"] is not None else "n/a"
+            dr_s = f", drafted {r['drafted']}, accepted {r['accepted']}" if r.get("drafted") else ""
+            print(f"{path}: {len(r['tokens'])} tokens, hash {hash_tokens(r['tokens']):016x}, reused {r['reused']}, "
+                  f"finish {r['finish']}, first token {first_s}, all {r['s']:.1f} s{dr_s}", flush=True)

@@ -156,6 +156,8 @@ static void e_stats(const void *p, OsmosStats *s)
   s->draft_passes = ((const Eng *)p)->draft_passes;
   s->kv_bytes = lfm3_forward_kv_bytes(f), s->kv_pages = lfm3_forward_kv_pages(f);
   s->kv_used = lfm3_forward_kv_used(f), s->kv_page_tokens = KV_PAGE_TOKENS;
+  s->draft_max_lanes = lfm3_draft_max_lanes(f);
+  s->draft_widths = lfm3_draft_widths(f);
   lfm3_forward_dq_note(f, s->dense_quant, sizeof s->dense_quant);
   lfm3_forward_adapter_note(f, s->adapter, sizeof s->adapter);
 }
