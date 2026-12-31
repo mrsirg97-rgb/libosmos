@@ -1,13 +1,11 @@
 #pragma once
 #include "attention.h"
+#include "buffers.h"
+#include "experts.h"
 #include "ops.h"
-#include "products.h"
 #include <algorithm>
-#include <cstdio>
 #include <cstring>
-#include <stdexcept>
 #include <unordered_map>
-#include <utility>
 #include <vector>
 extern "C"
 {
@@ -16,74 +14,6 @@ extern "C"
 #include "osmos/model/qtype.h"
 #include "osmos/run/engine.h"
 }
-
-inline void ok(hipError_t e)
-{
-  if (e != hipSuccess)
-    throw std::runtime_error(hipGetErrorString(e));
-}
-
-template <class T = float> class HipBuf
-{
-public:
-  HipBuf() = default;
-  explicit HipBuf(size_t n, bool zero = true) : ptr_(alloc_mem(n, zero)) {}
-  ~HipBuf() { reset(); }
-  HipBuf(const HipBuf &) = delete;
-  HipBuf &operator=(const HipBuf &) = delete;
-  HipBuf(HipBuf &&o) noexcept : ptr_(o.ptr_) { o.ptr_ = nullptr; }
-  HipBuf &operator=(HipBuf &&o) noexcept
-  {
-    if (this != &o)
-      reset(), ptr_ = o.ptr_, o.ptr_ = nullptr;
-    return *this;
-  }
-  void reset() noexcept
-  {
-    if (ptr_)
-    {
-      (void)hipFree(ptr_);
-      ptr_ = nullptr;
-    }
-  }
-  T *get() const noexcept { return ptr_; }
-  operator T *() const noexcept { return ptr_; }
-
-private:
-  T *ptr_ = nullptr;
-  static T *alloc_mem(size_t n, bool zero)
-  {
-    if (n > SIZE_MAX / sizeof(T))
-      throw std::runtime_error("device allocation overflow");
-    if (n == 0)
-      return nullptr;
-    T *p = nullptr;
-    ok(hipMalloc(&p, n * sizeof(T)));
-    if (zero)
-    {
-      const hipError_t e = hipMemset(p, 0, n * sizeof(T));
-      if (e != hipSuccess)
-      {
-        (void)hipFree(p);
-        ok(e);
-      }
-    }
-    return p;
-  }
-};
-
-struct FileGuard
-{
-  FILE *f = nullptr;
-  explicit FileGuard(FILE *p) : f(p) {}
-  ~FileGuard()
-  {
-    if (f)
-      fclose(f);
-  }
-  FileGuard(const FileGuard &) = delete;
-  FileGuard &operator=(const FileGuard &) = delete;
-};
 
 // What a conversation leaves behind besides its tokens. Keys and values are held in whole spans (attention.h).
 constexpr size_t state_size = size_t(mamba_blocks) * inner * state, history_size = size_t(mamba_blocks) * channels * (taps - 1);
@@ -149,7 +79,7 @@ public:
         x(max_chunk * hidden), y(max_chunk * hidden), sum(max_chunk * hidden), a(max_chunk * active * width),
         b(max_chunk * active * hidden), mixed(max_chunk * inner), shared(max_chunk * shared_width),
         scores(max_chunk * experts), coef(max_chunk * active), rows(max_chunk * kv), logits(vocab),
-        shares(share_size(cap)), routes(1), x16(max_chunk * inner * sizeof(_Float16)),
+        shares(share_size(cap)), x16(max_chunk * inner * sizeof(_Float16)),
         scratch(std::max(ops_argmax_scratch(1), ops_sample_scratch(1)))
   {
     load(path, g);
@@ -234,8 +164,8 @@ private:
   std::string prefix;
   HipBuf<int> ids, index, picked; // picked: the token, then the flag an input past F16's range sets
   HipBuf<float> x, y, sum, a, b, mixed, shared, scores, coef, rows, logits, shares;
-  HipBuf<Routes> routes;
   HipBuf<byte_t> x16, scratch;
+  Experts routed;
 
   byte_t *at(const char *key) const { return weights.at(prefix + key).get(); }
   int *overflow() const { return picked.get() + 1; }
@@ -291,13 +221,12 @@ private:
   {
     gate<<<dim3(experts / 4, n), 128>>>(floats("ffn_gate_inp.weight"), y.get(), scores.get());
     select_routes<<<n, 32>>>(scores.get(), floats("exp_probs_b.bias"), index.get(), coef.get());
-    group_routes<<<1, experts>>>(index.get(), routes.get(), n);
-    expert_rows<false><<<dim3(width / kBlockRows, experts), kBlock>>>(at("ffn_up_exps.weight"), y.get(), a.get(), routes.get());
-    expert_rows<true><<<dim3(hidden / kBlockRows, experts), kBlock>>>(at("ffn_down_exps.weight"), a.get(), b.get(), routes.get());
+    if (!routed.run(at("ffn_up_exps.weight"), at("ffn_down_exps.weight"), index.get(), y.get(), a.get(), b.get(), n, overflow()))
+      throw std::runtime_error(prefix + "ffn_exps: the experts were not launched");
     dense("ffn_up_shexp.weight", y.get(), shared.get(), hidden, shared_width, n);
     relu2_rows<<<dim3(shared_width / 128, n), 128>>>(shared.get(), shared_width);
     residual("ffn_down_shexp.weight", shared.get(), shared_width, n);
-    mix<<<dim3(hidden / 128, n), 128>>>(x.get(), b.get(), coef.get());
+    mix<<<dim3(hidden / 128, n), 128>>>(x.get(), b.get(), routed.where(), coef.get());
   }
   void attend(int i, int n)
   {

@@ -112,14 +112,6 @@ __global__ void select_routes(const float *p, const float *bias, int *ids, float
       coeff[k] *= 2.5f / (total + 1e-20f);
 }
 
-__global__ void mix(float *x, const float *out, const float *coeff)
-{
-  int t = blockIdx.y, i = blockIdx.x * 128 + threadIdx.x;
-  float a = 0;
-  for (int k = 0; k < active; k++)
-    a += out[(t * active + k) * hidden + i] * coeff[t * active + k];
-  x[t * hidden + i] += a;
-}
 __device__ float silu(float x) { return x / (1 + expf(-x)); }
 __global__ void conv(const float *in, float *hist, const float *w, const float *bias, float *out, int count)
 {
