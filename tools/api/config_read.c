@@ -214,6 +214,19 @@ static bool field(Config *c, const char *cfg_dir, const char *k, const Json *v, 
     return config_path_val(v, cfg_dir, c->calib, sizeof c->calib, false, k, err);
   if (!strcmp(k, "draft_depth"))
     return bool_field(v, &c->no_draft_depth, true, k, err);
+  if (!strcmp(k, "draft_max"))
+  {
+    long long n = 0;
+    if (!json_num_i64(v, 0, OSMOS_MAX_BLOCK, &n))
+      return osmos_fail(err, "osmos.json: %s: an integer from 0 to %u", k, (unsigned)OSMOS_MAX_BLOCK);
+    c->draft_max = (unsigned)n;
+    return true;
+  }
+  if (!strcmp(k, "draft_cum"))
+    return json_num_f64(v, &c->draft_cum) && c->draft_cum >= 0 && c->draft_cum <= 1 &&
+                   (c->draft_cum == 0 || (float)c->draft_cum >= FLT_MIN)
+               ? true
+               : config_fail(err, "0 (automatic) or a positive normal float up to 1", k);
   if (!strcmp(k, "draft_widths"))
     return bool_field(v, &c->draft_widths, false, k, err);
   if (!strcmp(k, "stats"))
@@ -355,6 +368,14 @@ bool config_read(const char *path, Config *c, char err[OSMOS_ERR])
     return config_fail(err, "needs picks (experts are ranked by picks)", "keep");
   if (ok && c->drafter_feature[0] && (!c->drafter[0] || !strcmp(c->drafter, "inline")))
     return config_fail(err, "needs a drafter file (a DFlash2 drafter's taps)", "drafter_feature");
+  if (ok && (c->draft_max || c->draft_cum > 0))
+  {
+    const char *limit = c->draft_max ? "draft_max" : "draft_cum";
+    if (!c->drafter[0])
+      return config_fail(err, "needs a drafter", limit);
+    if (c->draft_widths)
+      return config_fail(err, "cannot be combined with draft_widths", limit);
+  }
   if (ok && c->draft_widths && !c->drafter[0])
     return config_fail(err, "needs a drafter", "draft_widths");
   if (ok && c->kv_tokens && c->kv_gb > 0)

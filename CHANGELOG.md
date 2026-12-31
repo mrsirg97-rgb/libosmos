@@ -19,11 +19,16 @@ HIP (`gfx1151`) low-power and multi-stream efficiency release targeting kernel r
   - Marked `index_score_dot4_body`, HIP `dot4_fallback_row`, `index_score_body`, and `attn_ds4` body helpers `always_inline` on HIP (preserving CUDA `__noinline__`) to remove AMDGPU ABI callee-save stack frames: **`12/12` spilling `attn_score_dot4` kernels (up to `748 B`) → `0/12` (`0 B`)** (`-31%` on `index_score_dot4<1,1>`, VGPRs `256 → 176` on `<8,4>`) and **`3/5` spilling `attn_score` kernels (up to `96 B`) → `0/5` (`0 B`)**.
   - Added `fwd_mat_group` in `hip_ds4_mat.c` merging `BF16` `comp_kv + comp_gate + ix_proj` via `mv_slabs` to cut launches/token, and drained `f->s2` on error paths.
 - **`lfm3` HIP `draft_max_lanes` + opt-in `draft_widths` & `m5` `Q8_0` screen cap (`include/osmos/lfm3/forward.h`, `src/lfm3/hip_lfm3_draft_make.c`, `src/run/hip_engine_lfm3.c`, `src/m5/hip_m5_head.c`, `tests/gpu/{test_lfm3_safety_gpu,test_m5_head_gpu}.hip`):**
-  - Added `lfm3_draft_max_lanes` (on unified HIP non-int4 DFlash2: `2` streams on `Q4_0`, `4` on `Q8_0`, overridable via `--draft-max`/`--draft-cum`) and opt-in `lfm3_draft_widths` (stays opt-in via `--draft-widths` / `"draft_widths": true`), so `osmos1.7b-q4` no longer loses speed to its drafter at `S=4/8`: `501 / 656 → 584 / 775 tok/s` (`+17%` / `+18%`, `140W`, one compiler). Above the cap no stream drafts, so these are plain decode speeds; `--draft-widths` acts only at or below it. `S=1/2` draft as before.
+  - Added `lfm3_draft_max_lanes` (on unified HIP non-int4 DFlash2: `2` streams on `Q4_0`, `4` on `Q8_0`, overridden by `--draft-max`, `--draft-cum` or `--draft-widths`) and opt-in `lfm3_draft_widths` (stays opt-in via `--draft-widths` / `"draft_widths": true`), so `osmos1.7b-q4` no longer loses speed to its drafter at `S=4/8`: `501 / 656 → 584 / 775 tok/s` (`+17%` / `+18%`, `140W`, one compiler). Above the cap no stream drafts, so these are plain decode speeds. `S=1/2` draft as before.
   - The `Q8_0` cap trades prose for code. At `70W`, 512 decoded: code gains `+18%` / `+13%` over plain at `S=3/4` (`352` / `425 tok/s`); prose runs level with plain while every stream answers (`306` / `371 tok/s`), but its last stream ends about `8%` / `10%` later.
   - Raised `m5_head_defer` `Q4_0` screening cap for `Q8_0` heads from `12` to `16` rows (exact `wide_kernel` tile boundary); `nemochonk-nano --q8-dense` decodes at the same speed as before (within `0.2%`).
 - **Docs & Charts (`README.md`, `tools/docs/make_charts.py`, `docs/charts/{low_power_70w,multi_stream_scaling}-{light,dark}.png`):**
   - Split AMD Strix Halo benchmarks into **Performance (140W)** and **Low Power (70W)** sections with new 8-family `70W` scaling, speed-retention, and `J/tok` charts, and added a collapsible catalog of all 21 installable packs.
+
+### Draft Limits in a Pack (`tools/api/{config.h,config_read.c,config_argv.c}`, `tests/test_api_safety.c`)
+
+- `osmos-api` takes `draft_max` and `draft_cum` from `osmos.json`, as the benchmarks already did, and starts the engine with them ([#192](https://github.com/mrsirg97-rgb/libosmos/pull/192), thanks to `@mdad-elec`). Absent or `0`: as before. Bad values, no drafter, or `draft_widths` set too: refused when the pack is read.
+- Either also lifts `osmos1.7b`'s new stream cap. `session_bench.py --plain` drops both with the drafter.
 
 ### Conversation Reuse (`tools/serve/{conv_read,conv,kv_sched}.c`, `src/serve/slots*.c`)
 
@@ -61,7 +66,6 @@ HIP (`gfx1151`) low-power and multi-stream efficiency release targeting kernel r
 
 - **The compiler counts:** ROCm 10.1 (clang 24) decodes `osmos1.7b-q4` plain about `10%` slower at `S=8` than ROCm 10.0 (clang 23), same tokens. Compare releases built with one compiler.
 - **Suites:** `make tests`, ASan + UBSan, TSan, API tests (`305` run, `28` skipped), full GPU suite (`140` passed, `0` failed, `37` skipped). New GPU cases for `fwd_mat_group` and `Q5_KR` SwiGLU, each checked to fail when the code behind it is broken.
-
 ## [0.39.1]: NPU Linux 7.4 `amdxdna` `-EFAULT` Diagnostics & Imported DMA-BUF Pre-Faulting
 
 Addresses [#188](https://github.com/mrsirg97-rgb/libosmos/issues/188) (thanks to `@nackenlanger` for reporting the Linux 7.4 NPU `-EFAULT` failure and tracking down the upstream `amdxdna` commits `df4d5352063a`, `e32e83a6c5ec`, and `amd/xdna-driver#1915`):

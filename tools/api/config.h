@@ -5,8 +5,8 @@
 #include "api.h"
 #include "osmos/model/dense_quant.h"
 
-#define CONFIG_ARGS_MAX 112 /* config_argv's every flag and its NULL */
-#define CONFIG_NUMS_MAX 32  /* bump-allocated numeric string slots for config_argv */
+#define CONFIG_ARGS_MAX 116 /* config_argv's every flag and its NULL */
+#define CONFIG_NUMS_MAX 34  /* bump-allocated numeric string slots for config_argv */
 
 /* a pack's osmos.json (the installer's: tools/install/layout.py) - what the engine is started with */
 typedef struct Config
@@ -39,6 +39,8 @@ typedef struct Config
   char calib[PATH_MAX];
   bool no_draft_depth;
   bool draft_widths;
+  unsigned draft_max; /* 0: engine default. Positive limits require a drafter and exclude draft_widths. */
+  double draft_cum;   /* 0: engine default, else cumulative confidence floor through 1 */
   char keep[16];
   bool profile;
   char drafter_feature[16];

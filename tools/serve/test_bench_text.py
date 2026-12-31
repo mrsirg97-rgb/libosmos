@@ -122,18 +122,18 @@ class BenchText(unittest.TestCase):
         self.assertEqual([len(p) for p in got], [4096] * 8)
         self.assertEqual(len({tuple(p) for p in got}), 8)
 
-    def test_session_bench_plain_strips_draft_widths(self):
+    def test_session_bench_plain_strips_the_drafters_settings(self):
         cfg_path = os.path.join(self.dir, "osmos.json")
-        with open(cfg_path, "w", encoding="utf-8") as f:
-            json.dump({"pack": "p", "model": "/m.gguf", "drafter": "/d.gguf", "draft_widths": True,
-                       "max_context": 4096}, f)
         fake_api = os.path.join(self.dir, "check-api")
         with open(fake_api, "w", encoding="utf-8") as f:
             f.write("#!/usr/bin/env python3\nimport json, sys\ncfg = json.load(open(sys.argv[sys.argv.index('--config')+1]))\n"
-                    "assert 'drafter' not in cfg and 'draft_widths' not in cfg, cfg\n")
+                    "assert not [k for k in cfg if k.startswith('draft')], cfg\n")
         os.chmod(fake_api, 0o755)
-        with session_bench.Api(fake_api, cfg_path, 0, True, None, {}) as api:
-            self.assertEqual(api.p.wait(10), 0)
+        for limit in ({"draft_widths": True}, {"draft_max": 7, "draft_cum": 0.15}):
+            with open(cfg_path, "w", encoding="utf-8") as f:
+                json.dump({"pack": "p", "model": "/m.gguf", "drafter": "/d.gguf", "max_context": 4096, **limit}, f)
+            with session_bench.Api(fake_api, cfg_path, 0, True, None, {}) as api:
+                self.assertEqual(api.p.wait(10), 0, limit)
 
     def test_decode_bench_fails_upfront_when_json_missing_api(self):
         os.unlink(self.api)

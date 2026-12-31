@@ -39,9 +39,8 @@ class Api:
             cfg.update(settings)
             cfg["slots"] = dict(cfg.get("slots") or {}, dir=os.path.join(self.dir, "slots"))
             if plain:
-                cfg.pop("drafter", None)
-                cfg.pop("drafter_feature", None)
-                cfg.pop("draft_widths", None)
+                for k in ("drafter", "drafter_feature", "draft_widths", "draft_max", "draft_cum"):
+                    cfg.pop(k, None)
             self.cfg = os.path.join(self.dir, "osmos.json")
             with open(self.cfg, "w", encoding="utf-8") as f:
                 json.dump(cfg, f)
