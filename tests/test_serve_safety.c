@@ -2792,20 +2792,44 @@ static void test_v0392_fixes(void)
 {
   /* 1) --draft-widths overrides family draft_max_lanes cap; default (no draft_widths) still caps above draft_max_lanes */
   {
+    /* Deterministic round_plan_lanes check (matches H7: zero stdin_reader scheduling dependency under TSan) */
+    Osmos e_plan = {.apart = false, .block = 4, .draft_toks = {7, 7}, .draft_cnt = 2};
+    Server sv_plan = {.e = &e_plan, .max_ctx = 4096, .round_tokens = 64, .whole = true, .draft_max_lanes = 2};
+    OsmosSeq sqs[4];
+    Conv cs[4];
+    Lane lns[4];
+    for (int i = 0; i < 4; i++)
+    {
+      sqs[i] = (OsmosSeq){.e = &e_plan, .pos = 16};
+      cs[i] = (Conv){.s = &sqs[i]};
+      lns[i] = (Lane){.c = &cs[i], .st = ANSWERING, .t = 5, .limit = 64, .produced = 1, .g = {.spec = true}};
+    }
+    Lane *go[4];
+    int32_t dr[4][OSMOS_MAX_BLOCK];
+    float cf[4][OSMOS_MAX_BLOCK];
+    int k[4];
+    uint32_t need1 = 0;
+    Multi m_plan = {.sv = &sv_plan, .lane = lns, .n = 4};
+    assert(round_plan_lanes(&m_plan, go, dr, cf, k, &need1) == 4 && e_plan.draft_calls == 0);
+    for (int i = 0; i < 4; i++)
+      assert(k[i] == 0);
+    sv_plan.draft_widths = (DraftWidths){.n = 1, .w = {{16, 100}}, .step = 16, .step_us = 100};
+    assert(round_plan_lanes(&m_plan, go, dr, cf, k, &need1) == 4 && e_plan.draft_calls == 4);
+    for (int i = 0; i < 4; i++)
+      assert(k[i] == 2);
+
+    /* End-to-end serve_multi_fd check with draft_widths active above draft_max_lanes */
     const char *in = "GEN 4 rid=1 spec=1 10,11,12,13\n"
                      "GEN 4 rid=2 spec=1 20,21,22,23\n"
                      "GEN 4 rid=3 spec=1 30,31,32,33\n"
                      "GEN 4 rid=4 spec=1 40,41,42,43\n";
-    Osmos e_cap = {.kv_pages = 32, .kv_page_tokens = 512, .block = 4, .next_tok = 7, .draft_cnt = 2,
-                   .draft_toks = {7, 7}, .draft_max_lanes = 2};
     Osmos e_dw = {.kv_pages = 32, .kv_page_tokens = 512, .block = 4, .next_tok = 7, .draft_cnt = 2,
                   .draft_toks = {7, 7}, .draft_max_lanes = 2,
                   .draft_widths = {.n = 1, .w = {{16, 100}}, .step = 16, .step_us = 100}};
-    int rc0 = -1, rc1 = -1;
-    char *o0 = run_session(&e_cap, 4, true, in, strlen(in), 4, 0, &rc0);
+    int rc1 = -1;
     char *o1 = run_session(&e_dw, 4, true, in, strlen(in), 4, 0, &rc1);
-    assert(rc0 == 0 && rc1 == 0 && e_cap.draft_calls == 0 && e_dw.draft_calls > 0);
-    free(o0), free(o1);
+    assert(rc1 == 0 && e_dw.draft_calls > 0);
+    free(o1);
   }
 
   /* 2) pick_lane + slots_find_under: oversized point-matched Slots entry (> KV room or > max_ctx) must NOT evict
