@@ -58,7 +58,8 @@ std::unique_ptr<Model> open_model(const char *path, int cap, int copies)
   return std::make_unique<Model>(path, g.get(), cap);
 }
 
-// One prompt's greedy ids to stdout, its times to stderr; CASCADE_LOGITS names a file for the first step's logits.
+// One prompt's greedy ids to stdout, its times to stderr; CASCADE_LOGITS names a file for the logits after each
+// chunk read.
 int run_once(const char *path, int chunk, int gen)
 {
   std::vector<int> prompt;
@@ -73,22 +74,26 @@ int run_once(const char *path, int chunk, int gen)
   auto mp = open_model(path, int(prompt.size()) + gen, 1);
   Model &m = *mp;
   const OsmosSampling greedy = {};
+  const char *to = getenv("CASCADE_LOGITS");
+  FileGuard dump(to ? fopen(to, "wbx") : nullptr);
+  if (to && !dump.f)
+    throw std::runtime_error("cannot create logits dump");
   const auto start = Clock::now();
+  int id = -1;
+  std::vector<float> logits;
   while (m.pos < int(prompt.size()))
-    m.forward(prompt.data() + m.pos, std::min(chunk, int(prompt.size()) - m.pos));
-  int id = m.pick(greedy);
-  const double read = since(start);
-  const auto logits = m.read_logits();
-  if (const char *to = getenv("CASCADE_LOGITS"))
   {
-    FileGuard dump(fopen(to, "wbx"));
-    if (!dump.f || fwrite(logits.data(), sizeof(float), vocab, dump.f) != vocab)
-      throw std::runtime_error("cannot create logits dump");
-    FILE *raw = dump.f;
-    dump.f = nullptr;
-    if (fclose(raw))
-      throw std::runtime_error("cannot create logits dump");
+    m.forward(prompt.data() + m.pos, std::min(chunk, int(prompt.size()) - m.pos));
+    if (!to && m.pos < int(prompt.size()))
+      continue;
+    id = m.pick(greedy);
+    logits = m.read_logits();
+    if (to && fwrite(logits.data(), sizeof(float), vocab, dump.f) != vocab)
+      throw std::runtime_error("cannot write logits dump");
   }
+  const double read = since(start);
+  if (to && fflush(dump.f))
+    throw std::runtime_error("cannot write logits dump");
   fprintf(stderr, "prompt=%zu chunk=%d first=%d logit=%.8g ttft_s=%.6f\n", prompt.size(), chunk, id, logits[id], read);
   const auto decode = Clock::now();
   int made = 1;

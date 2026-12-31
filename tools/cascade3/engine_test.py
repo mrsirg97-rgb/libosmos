@@ -3,7 +3,7 @@ osmos-api beside ENGINE.
 
   tokens     chats' text as the engine's tokenizer reads it: NVIDIA's ids
   parity     a prompt read 1, 7, 512 and 2048 tokens at a time: the first step's logits bit for bit, the same tokens
-  reference  the 28-token prompt's logits against the NumPy forward (reference.py), every one within 0.01
+  reference  28 and 279 rows' logits against the NumPy forward (reference.py): their KL, median and top tokens
   answers    Paris, a get_weather call, a label recalled past 900 tokens
   sessions   a kept prompt extended, replayed, evicted, RESET; one that leaves it read from the start
   cancel     a STOP during a long read ends it; the same prompt goes on from there to the answer it has uncancelled
@@ -19,14 +19,16 @@ from cases import CALL, PARIS, Reference, recall, user
 
 ENGINE, MODEL, ROOT = sys.argv[1:4]
 REF = Reference(ROOT)
-EOS = 11
+EOS, VOCAB = 11, 131072
+HERE = os.path.dirname(os.path.abspath(__file__))
 
 
 def once(ids, chunk, new, logits):
     p = subprocess.run([ENGINE, MODEL, str(chunk), str(new)], input=" ".join(map(str, ids)), text=True, check=True,
                        capture_output=True, env=dict(os.environ, CASCADE_LOGITS=logits))
     print("  " + p.stderr.replace("\n", "  "), flush=True)
-    with open(logits, "rb") as f:
+    with open(logits, "rb") as f:  # a row a chunk: the last is the first step's
+        f.seek(-VOCAB * 4, os.SEEK_END)
         return [int(t) for t in p.stdout.split()], f.read()
 
 
@@ -87,10 +89,13 @@ def parity():
             assert text == want if want else text.count("<function=get_weather>\n<parameter=city>\nParis\n") == 1, text
         long = REF.ids({"messages": [recall("blue", 8000)]})
         assert once(long, 2048, 8, f"{tmp}/long2048") == once(long, 512, 8, f"{tmp}/long512"), "long: bits differ between chunks"
-        with open(f"{tmp}/ids", "w") as f:
-            print(*paris, file=f)
-        subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "reference.py"), MODEL,
-                        f"{tmp}/ids", f"{tmp}/paris2048"], check=True, env=dict(os.environ, OPENBLAS_NUM_THREADS="4"))
+        checks = []
+        for name, ids in (("paris", paris), ("call", call)):
+            with open(f"{tmp}/{name}.ids", "w") as f:
+                print(*ids, file=f)
+            checks.append(subprocess.Popen([sys.executable, os.path.join(HERE, "reference.py"), MODEL, f.name, f"{tmp}/{name}1"],
+                                           env=dict(os.environ, OPENBLAS_NUM_THREADS="4")))
+        assert [c.wait() for c in checks] == [0, 0], "the logits left the reference"
     print("parity, reference and answers: ok", flush=True)
 
 
