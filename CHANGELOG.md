@@ -2,7 +2,7 @@
 
 ## [0.39.2]: Strix Halo Low-Power & Multi-Stream Efficiency Pass Across All 8 Families — Zero-Spill HIP Kernels, LFM3 Drafted `+17–18%` at `S=4/8`, Conversation Reuse Fixes, Reproducible Benchmarks & Split `140W` / `70W` Tables
 
-HIP (`gfx1151`) low-power and multi-stream efficiency release targeting kernel register spills, narrow-batch SwiGLU fusion, launch overhead, stream overlap, and multi-lane drafting efficiency across all 8 `libosmos` model families. The new kernels are HIP only. Shared `hy4`, `ds4` and `m5` code that CUDA also runs did change (`hy4`'s `s2` overlap and Engram pacing, `ds4`'s `fwd_mat_group`, `m5`'s 16-row screen cap). **100% 0-ULP bit-exact parity** holds across stream counts (`S=1/2/4/8`), `plain == drafted`, `140W == 70W`, and `v0.39.1` reference hashes (`0` token diffs, `0` leaked GPU bytes).
+HIP (`gfx1151`) low-power and multi-stream efficiency release targeting kernel register spills, narrow-batch SwiGLU fusion, launch overhead, stream overlap, and multi-lane drafting efficiency across all 8 `libosmos` model families. The new kernels are HIP only. Shared `hy4`, `ds4` and `m5` code that CUDA also runs did change (`hy4`'s `s2` overlap, `ds4`'s `fwd_mat_group` and VRAM reserve, `m5`'s 16-row screen cap). **100% 0-ULP bit-exact parity** holds across stream counts (`S=1/2/4/8`), `plain == drafted`, `140W == 70W`, and `v0.39.1` reference hashes (`0` token diffs, `0` leaked GPU bytes).
 
 ### Kernel & Per-Family Changes
 
@@ -14,10 +14,11 @@ HIP (`gfx1151`) low-power and multi-stream efficiency release targeting kernel r
   - Eliminated 24/25 `fa_split_many_kernel` spills (`kQHalf = !kQLds`: `25/66` max `112 B` → `1/54` max `8 B`), enabled `group_ct<1>` routing, and extended `ink2` fused SwiGLU to `n >= 1`.
   - `inkling-2-mini` at `140W`, both releases built with one compiler: plain `98.0 → 101.3 tok/s` and drafted `134.2 → 138.5 tok/s` at `S=8` (`+3%`), level at `S=1`.
 - **`hy4` scope-owned `s2` shared-expert overlap & mid-step Engram SSD pacing (`src/hy4/{hy4_impl.h,hip_hy4_{engram,make,mat,mgpu,moe,resident,step}.c}`, `tests/gpu/test_hy4_safety_gpu.hip`):**
-  - Added scope-owned secondary stream (`s2`) overlapping the `hy4` shared expert with routed MoE work (`95.5%` overlap) and `n >= 8` mid-step Engram SSD pacing (`eg_pace_ev`) (`+0.6–1.4%`, `140W`).
+  - Added scope-owned secondary stream (`s2`) overlapping the `hy4` shared expert with routed MoE work (`95.5%` overlap) and `n >= 8` mid-step Engram SSD pacing (`eg_pace_ev`, unified memory only) (`+0.6–1.4%`, `140W`).
 - **Zero-spill HIP `ds4` dot4/indexer, `fwd_mat_group` batching & error-path `s2` drain (`kernels/{attn_score_dot4.hip,attn_score.hip,attn_core_latent.h,mm.h}`, `src/ds4/{ds4_impl.h,hip_ds4_{attn,ffn,mat}.c}`, `tests/gpu/test_ds4_safety_gpu.hip`):**
   - Marked `index_score_dot4_body`, HIP `dot4_fallback_row`, `index_score_body`, and `attn_ds4` body helpers `always_inline` on HIP (preserving CUDA `__noinline__`) to remove AMDGPU ABI callee-save stack frames: **`12/12` spilling `attn_score_dot4` kernels (up to `748 B`) → `0/12` (`0 B`)** (`-31%` on `index_score_dot4<1,1>`, VGPRs `256 → 176` on `<8,4>`) and **`3/5` spilling `attn_score` kernels (up to `96 B`) → `0/5` (`0 B`)**.
-  - Added `fwd_mat_group` in `hip_ds4_mat.c` merging `BF16` `comp_kv + comp_gate + ix_proj` via `mv_slabs` to cut launches/token, and drained `f->s2` on error paths.
+  - Added `fwd_mat_group` in `hip_ds4_mat.c` merging `BF16` `comp_kv + comp_gate + ix_proj` via `mv_slabs` to cut launches/token, and drained `f->s2` on error paths. `W4A4` groups go to the kernel at most 4 at a time.
+  - On discrete GPUs each stage now reserves VRAM for the lanes it was started with, not a guess from its layer count.
 - **`lfm3` HIP `draft_max_lanes` + opt-in `draft_widths` & `m5` `Q8_0` screen cap (`include/osmos/lfm3/forward.h`, `src/lfm3/hip_lfm3_draft_make.c`, `src/run/hip_engine_lfm3.c`, `src/m5/hip_m5_head.c`, `tests/gpu/{test_lfm3_safety_gpu,test_m5_head_gpu}.hip`):**
   - Added `lfm3_draft_max_lanes` (on unified HIP non-int4 DFlash2: `2` streams on `Q4_0`, `4` on `Q8_0`, overridden by `--draft-max`, `--draft-cum` or `--draft-widths`) and opt-in `lfm3_draft_widths` (stays opt-in via `--draft-widths` / `"draft_widths": true`), so `osmos1.7b-q4` no longer loses speed to its drafter at `S=4/8`: `501 / 656 → 584 / 775 tok/s` (`+17%` / `+18%`, `140W`, one compiler). Above the cap no stream drafts, so these are plain decode speeds. `S=1/2` draft as before.
   - The `Q8_0` cap trades prose for code. At `70W`, 512 decoded: code gains `+18%` / `+13%` over plain at `S=3/4` (`352` / `425 tok/s`); prose runs level with plain while every stream answers (`306` / `371 tok/s`), but its last stream ends about `8%` / `10%` later.
@@ -36,11 +37,12 @@ HIP (`gfx1151`) low-power and multi-stream efficiency release targeting kernel r
 - The point is now kept with no extra step: a token back where the family can, else at the prompt's end. Packs with two maths keep their path.
 - A conversation set aside while another used its lane was stored with its reply but not its point, so a reply changed on return was read whole too. The point is now stored with it, in RAM and in the slot folder; an exact reply still goes on from its end. First token after a swap, reply changed, about 3K tokens: `muse-glimmer-1.5` `4.9 → 0.23 s`, `qwen4-35b-a3b-fp8` `1.46 → 0.11 s`. Slot folders from earlier versions stay readable; an earlier version drops the ones written with a point and reads those conversations again.
 - `session_bench.py` fails when a step reads its conversation again.
+- A kept conversation too long for the context or the KV pool is passed over, so a warm lane is not given up for it. One whose position does not match its tokens is refused and the prompt read.
 
 ### A Tool Call Nobody Offered (`tools/api/{reply,chat,anthropic,request,dialect,answer}.c`, `tests/api/test_api.py`)
 
 - With no tools in the request, a model could still try a call (an agent log pasted into a chat does it), and one that was not well formed failed the whole answer: a `500`, or an error at the stream's end. The answer now ends normally with the text said before the call, on both endpoints and all 9 families; the call itself is left out and logged.
-- Still an error: tools offered, `response_format` set, a call with nothing said before it, any other break of the format. Muse's error for a call without its wrapper now says "tool call", not "answer".
+- Still an error: tools offered, `response_format` set, a call with nothing said before it, any other break of the format, before the call too (what was said is parsed on its own first). Muse's error for a call without its wrapper now says "tool call", not "answer".
 
 ### Reproducible Benchmarks (`tools/serve/{bench_text,decode_bench,throughput_bench,agent_bench,session_bench}.py`, `tools/serve/workload/`)
 
