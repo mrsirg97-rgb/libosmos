@@ -367,7 +367,10 @@ __device__ inline void ix_score_small_body(const float* __restrict__ q, const fl
       const float* kp = ks[jl];
 #pragma unroll
       for (uint32_t t = 0; t < MAX_T; t++) {
-        if (t >= m) break;
+        if (t >= m) {
+          if constexpr (MAX_T > kOneTok) continue;  // clang fully unrolls a loop with a break to 8 at most
+          else break;
+        }
         float acc = dot[t];
         const float* qp = qs[t][h];
 #pragma unroll 8
@@ -382,7 +385,10 @@ __device__ inline void ix_score_small_body(const float* __restrict__ q, const fl
   const uint32_t j = tb + jl;
 #pragma unroll
   for (uint32_t t = 0; t < MAX_T; t++) {
-    if (t >= m) break;
+    if (t >= m) {
+      if constexpr (MAX_T > kOneTok) continue;
+      else break;
+    }
     const float v = h < heads ? fmaxf(dot[t], 0.0f) * scale : 0.0f;
     const float v0 = osmos_shfl_f(v, (int) (base_lane + 0u));
     const float v1 = osmos_shfl_f(v, (int) (base_lane + 1u));

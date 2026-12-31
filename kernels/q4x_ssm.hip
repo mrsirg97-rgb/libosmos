@@ -381,7 +381,10 @@ __device__ __attribute__((always_inline)) inline void ssm_prep_body(
   for (uint32_t t = 0; t < MAX_T; t++) win[H + t] = t < n_tok ? run.x[(uint64_t) t * ch + c] : 0.0f;
 #pragma unroll
   for (uint32_t t = 0; t < MAX_T; t++) {
-    if (t >= n_tok) break;
+    if (t >= n_tok) {
+      if constexpr (MAX_T > kConvRun) continue;  // clang fully unrolls a loop with a break to 8 at most
+      else break;
+    }
     float sum = 0;
 #pragma unroll
     for (int k = 0; k < (int) TAPS; k++) sum += win[t + k] * wk[k];
