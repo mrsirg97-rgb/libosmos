@@ -160,6 +160,7 @@ uint64_t q4x_seq_state_bytes(const Q4xSeq *s);
 bool q4x_seq_save_to(const Q4xSeq *s, StateSink sink, void *ctx, char err[OSMOS_ERR]);
 bool q4x_seq_load_from(Q4xSeq *s, uint64_t bytes, StateSource src, void *ctx, char err[OSMOS_ERR]);
 uint64_t q4x_seq_mark_bytes(const Q4xSeq *s);
+uint64_t q4x_seq_mark_bytes_back(const Q4xSeq *s, uint32_t back);
 bool q4x_seq_mark_save(const Q4xSeq *s, void *out, uint64_t bytes, char err[OSMOS_ERR]);
 bool q4x_seq_mark_save_back(const Q4xSeq *s, uint32_t back, void *out, uint64_t bytes, char err[OSMOS_ERR]);
 bool q4x_seq_mark_load(Q4xSeq *s, const void *in, uint64_t bytes, char err[OSMOS_ERR]);
@@ -274,7 +275,8 @@ q4x_seq_mark_bytes .. q4x_seq_mark_load
   layer's raw keys' ring - not the attention rows and pooled keys below the position, which only grow. so a mark is
   the sequence's own while it holds the same tokens below the mark's position (no load, reset or rollback under it
   since): load refuses a mark past the position or of another sequence's size, a broken sequence; the caller keeps
-  the tokens. a mark's size is the same whatever the position.
+  the tokens. a mark's size is the same whatever the position, but for
+  a DFlash2 drafter's rows (its window's at most), which it carries: q4x_seq_mark_bytes_back a mark's `back` tokens ago.
 
 q4x_step
   runs sequences' tokens in one step (seqs[i] the next lens[i] tokens, consecutive; each sequence once, runs 1 ..

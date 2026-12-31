@@ -77,12 +77,11 @@ Q4xDflash *q4x_dflash_create_for(const Gguf *g, const Q4xDflashTarget *target, c
 void q4x_dflash_destroy(Q4xDflash *d);
 
 /* DFlash2 KV-ring cursor state (ring rows, position p at p % ring): [lo, pos) are contiguous valid seeded positions;
-   hi is the highest position (exclusive) written into the ring under lineage gen, so any position < hi - ring was
-   overwritten by wrap-around. */
+   hi is the highest position (exclusive) written into the ring since the last reset or rewind, so any position
+   < hi - ring was overwritten by wrap-around. */
 typedef struct DfCursor
 {
   int32_t lo, pos, hi;
-  uint64_t gen;
   uint64_t seed_gen; /* generation of this sequence's latest async seed (0 when verified or reset) */
 } DfCursor;
 
@@ -151,10 +150,9 @@ static inline void df_ovf_record_overflow(DfOvfTracker *t)
   t->clean_gen = t->next_gen;
 }
 
-static inline void df_cursor_reset(DfCursor *c, int32_t pos, uint64_t next_gen)
+static inline void df_cursor_reset(DfCursor *c, int32_t pos)
 {
   c->lo = c->pos = c->hi = pos;
-  c->gen = next_gen;
   c->seed_gen = 0;
 }
 
@@ -172,8 +170,8 @@ static inline void df_cursor_seed(DfCursor *c, uint32_t ring, int32_t from, int3
   }
 }
 
-/* Rewind cursor after rolling back sequence to pos. Returns true iff seeded positions were discarded (gen bumped). */
-static inline bool df_cursor_rewind(DfCursor *c, uint32_t ring, int32_t pos, uint64_t next_gen)
+/* Rewind cursor after rolling back sequence to pos. Returns true iff seeded positions were discarded. */
+static inline bool df_cursor_rewind(DfCursor *c, uint32_t ring, int32_t pos)
 {
   if (c->pos <= pos)
     return false;
@@ -189,37 +187,17 @@ static inline bool df_cursor_rewind(DfCursor *c, uint32_t ring, int32_t pos, uin
   c->hi = pos;
   if (c->lo == c->pos)
     c->seed_gen = 0;
-  c->gen = next_gen;
   return true;
 }
 
-/* Restore cursor on mark load at pos with lineage mark_gen. Preserves all unoverwritten ring positions
-   [max(lo, hi - ring), pos) when the mark matches the current lineage, then advances gen so stale marks from the
-   abandoned tail cannot match a diverged branch. Returns true if any ring context was preserved. */
-/* the lineage a mark saved at the target's pos names: none (0; generations start at 1) while the drafter lags - its
-   rows [c->pos, pos) are unseeded, and a rollback into them discards no seeded row (no new gen) */
-static inline uint64_t df_cursor_mark_gen(const DfCursor *c, int32_t pos) { return c->pos == pos ? c->gen : 0u; }
-
-static inline bool df_cursor_mark_restore(DfCursor *c, uint32_t ring, int32_t pos, uint64_t mark_gen, uint64_t next_gen)
+/* rows of [pos - window, pos) the drafter would lack after a rewind to pos: never seeded, or overwritten since */
+static inline uint32_t df_cursor_lost(const DfCursor *c, uint32_t ring, uint32_t window, int32_t pos)
 {
-  if (!ring || mark_gen != c->gen || pos < c->lo || pos > c->pos)
-  {
-    df_cursor_reset(c, pos, next_gen);
-    return false;
-  }
-  int64_t lo = (int64_t)c->lo;
-  const int64_t wrap = (int64_t)c->hi - (int64_t)ring;
-  if (wrap > lo)
-    lo = wrap;
-  if (lo > (int64_t)pos)
-    lo = (int64_t)pos;
-  c->lo = (int32_t)lo;
-  c->pos = pos;
-  c->hi = pos;
-  if (c->lo == c->pos)
-    c->seed_gen = 0;
-  c->gen = next_gen;
-  return c->lo < c->pos;
+  const int64_t want = pos > (int32_t)window ? (int64_t)pos - (int64_t)window : 0;
+  int64_t have = (int64_t)c->hi - (int64_t)ring > (int64_t)c->lo ? (int64_t)c->hi - (int64_t)ring : (int64_t)c->lo;
+  if (have > pos || c->pos < pos)
+    have = pos;
+  return have > want ? (uint32_t)(have - want) : 0u;
 }
 
 #endif

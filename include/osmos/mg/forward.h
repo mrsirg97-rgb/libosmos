@@ -84,6 +84,7 @@ bool mg_seq_reset(MgSeq *s, char err[OSMOS_ERR]);
 int32_t mg_seq_position(const MgSeq *s);
 uint32_t mg_seq_pages(const MgSeq *s);
 uint32_t mg_seq_reach(const MgSeq *s);
+uint32_t mg_seq_draft_lost(const MgSeq *s, uint32_t n);
 bool mg_seq_prompt(MgSeq *s, uint32_t end);
 bool mg_seq_rollback(MgSeq *s, uint32_t n);
 bool mg_seq_draft_ready(const MgSeq *s);
@@ -121,6 +122,9 @@ bool mg_seq_save_to(const MgSeq *s, StateSink sink, void *ctx, char err[OSMOS_ER
 bool mg_seq_load_from(MgSeq *s, uint64_t bytes, StateSource src, void *ctx, char err[OSMOS_ERR]);
 uint64_t mg_seq_mark_bytes(const MgSeq *s);
 bool mg_seq_mark_save(const MgSeq *s, void *out, uint64_t bytes, char err[OSMOS_ERR]);
+/* the mark as saved `back` tokens ago (within mg_seq_reach), the drafter seeded to there and no further */
+uint64_t mg_seq_mark_bytes_back(const MgSeq *s, uint32_t back);
+bool mg_seq_mark_save_back(const MgSeq *s, uint32_t back, void *out, uint64_t bytes, char err[OSMOS_ERR]);
 bool mg_seq_mark_load(MgSeq *s, const void *in, uint64_t bytes, char err[OSMOS_ERR]);
 
 #endif

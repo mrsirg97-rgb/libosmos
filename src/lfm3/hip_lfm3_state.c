@@ -2,13 +2,13 @@
 #include <string.h>
 
 #include "lfm3_impl.h"
+#include "osmos/dflash/dflash_state.h"
 #include "osmos/err.h"
 #include "osmos/gpu/state_seq.h"
 #include "osmos/run/gpu.h"
 
 #define STATE_MAGIC 0x53334d4cu /* "LM3S" */
 #define MARK_MAGIC 0x4b334d4cu  /* "LM3K" */
-#define STATE_VERSION 2u
 
 /* Explicit zero-padded header (no uninitialized stack padding ever hashed or serialized) */
 typedef struct Header
@@ -19,8 +19,9 @@ typedef struct Header
   uint32_t closed;
   uint32_t stage;
   uint32_t pad;
+  DfStateHead df;
 } Header;
-_Static_assert(sizeof(Header) == 32, "Header has no implicit padding");
+_Static_assert(sizeof(Header) == 48, "Header has no implicit padding");
 
 /* Emit 1 or 2 StateParts for the h oldest-first ShortConv history rows in the flat circular ring */
 static int add_conv_parts(const Lfm3Seq *s, int l, uint32_t cur, StatePart *p, int n, int cap)
@@ -46,6 +47,19 @@ static int add_conv_parts(const Lfm3Seq *s, int l, uint32_t cur, StatePart *p, i
   return n;
 }
 
+static DfStateView lfm3_s_df(const Lfm3Seq *s)
+{
+  const Lfm3Forward *f = s->f;
+  const uint32_t window = f->df ? (uint32_t)f->df->geo.window : 0u;
+  return (DfStateView){f->df, f->df_id, f->df_ring, window, s->dk, s->dv, &f->df_ovf_trk};
+}
+
+static bool lfm3_s_df_settle(const Lfm3Seq *s, char err[OSMOS_ERR])
+{
+  Lfm3Forward *f = s->f;
+  return !f->df || df_state_settle(&f->df_ovf_trk, &f->df_ovf, f->df_pin_overflow, f->st, &f->st_busy, err);
+}
+
 static bool lfm3_s_broken(const void *seq) { return ((const Lfm3Seq *)seq)->broken; }
 static void lfm3_s_mark_broken(void *seq) { ((Lfm3Seq *)seq)->broken = true; }
 static void lfm3_s_reset(void *seq) { (void)lfm3_seq_reset((Lfm3Seq *)seq, NULL); }
@@ -60,9 +74,8 @@ static int32_t lfm3_s_pos(const void *head, bool is_mark)
 static bool lfm3_s_pre_save(const void *seq, bool is_mark, char err[OSMOS_ERR])
 {
   (void)is_mark;
-  (void)err;
   lfm3_join_closer(((const Lfm3Seq *)seq)->f);
-  return true;
+  return lfm3_s_df_settle(seq, err);
 }
 
 static bool lfm3_s_pre_load(void *seq, bool is_mark, char err[OSMOS_ERR])
@@ -89,18 +102,23 @@ static void lfm3_s_fill(const void *seq, void *head, bool is_mark)
   const Lfm3Seq *s = seq;
   Header *h = head;
   h->magic = is_mark ? MARK_MAGIC : STATE_MAGIC;
-  h->version = STATE_VERSION;
+  h->version = LFM3_STATE_VERSION;
   h->identity = lfm3_identity(s->f);
   h->pos = s->pos, h->closed = s->closed, h->stage = s->stage, h->pad = 0;
+  const DfStateView v = lfm3_s_df(s);
+  h->df = df_state_fill(&v, &s->df, s->pos);
 }
 
 static const char *lfm3_s_check(const void *seq, const void *head, bool is_mark)
 {
   const Lfm3Seq *s = seq;
   const Header *h = head;
-  const char *bad = state_head_check(h->magic, is_mark ? MARK_MAGIC : STATE_MAGIC, h->version, STATE_VERSION,
+  const char *bad = state_head_check(h->magic, is_mark ? MARK_MAGIC : STATE_MAGIC, h->version, LFM3_STATE_VERSION,
                                      h->identity, lfm3_identity(s->f));
   if ((bad = bad ? bad : state_pos_check(h->pos, is_mark ? (uint32_t)s->pos : s->f->max_ctx)))
+    return bad;
+  const DfStateView v = lfm3_s_df(s);
+  if ((bad = df_state_check(&v, &h->df, h->pos)))
     return bad;
   if (is_mark)
   {
@@ -157,7 +175,8 @@ static int lfm3_s_parts(const void *seq, const void *head, bool is_mark, bool fo
                                   (uint64_t)LSA_BUCKETS * LSA_CAP * 4);
     }
   }
-  return n;
+  const DfStateView v = lfm3_s_df(s);
+  return df_state_parts(&v, &h->df, h->pos, p, n, cap);
 }
 
 static void lfm3_s_commit(void *seq, const void *head, bool is_mark)
@@ -169,7 +188,7 @@ static void lfm3_s_commit(void *seq, const void *head, bool is_mark)
   s->pos = h->pos, s->back = 0, s->prompt_end = 0;
   s->cur = (uint32_t)s->f->w->geo.conv_taps - 1u;
   s->closed = h->closed, s->stage = h->stage, s->step_n = 0, s->broken = false;
-  df_cursor_reset(&s->df, s->pos, ++s->f->df_gen);
+  df_state_commit(&h->df, &s->df, s->pos);
 }
 
 static StateSeqOps lfm3_s_ops(const Lfm3Seq *s)
@@ -198,7 +217,7 @@ static StateSeqOps lfm3_s_ops(const Lfm3Seq *s)
 uint64_t lfm3_seq_state_bytes(const Lfm3Seq *s)
 {
   const StateSeqOps ops = lfm3_s_ops(s);
-  return state_seq_bytes(&ops, s, false);
+  return s && lfm3_s_df_settle(s, NULL) ? state_seq_bytes(&ops, s, false) : 0;
 }
 
 bool lfm3_seq_save_to(const Lfm3Seq *s, StateSink sink, void *ctx, char err[OSMOS_ERR])
@@ -216,7 +235,7 @@ bool lfm3_seq_load_from(Lfm3Seq *s, uint64_t bytes, StateSource src, void *ctx, 
 uint64_t lfm3_seq_mark_bytes(const Lfm3Seq *s)
 {
   const StateSeqOps ops = lfm3_s_ops(s);
-  return state_seq_bytes(&ops, s, true);
+  return s && lfm3_s_df_settle(s, NULL) ? state_seq_bytes(&ops, s, true) : 0;
 }
 
 bool lfm3_seq_mark_save(const Lfm3Seq *s, void *out, uint64_t bytes, char err[OSMOS_ERR])

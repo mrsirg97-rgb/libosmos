@@ -2,20 +2,20 @@
 #include <string.h>
 
 #include "mg_impl.h"
+#include "osmos/dflash/dflash_state.h"
 #include "osmos/err.h"
 #include "osmos/gpu/state_seq.h"
 #include "osmos/run/gpu.h"
 
 #define MG_STATE_MAGIC 0x53474d4fu /* "OMGS" */
 #define MG_MARK_MAGIC 0x4b474d4fu  /* "OMGK" */
-#define MG_STATE_VER 1u
-
 typedef struct MgStateHeader
 {
   uint32_t magic, version;
   uint64_t identity;
   int32_t pos;
   uint32_t pad;
+  DfStateHead df;
 } MgStateHeader;
 
 /* Collect live SWA ring window [lo, pos) in 1 or 2 exact ring-aligned slices per SWA layer (constant <= 82 MiB!) */
@@ -51,6 +51,18 @@ static int swa_parts(const MgSeq *s, int32_t pos, StatePart *p, int cap)
   return n;
 }
 
+static DfStateView mg_s_df(const MgSeq *s)
+{
+  const MgForward *f = s->f;
+  return (DfStateView){f->df, f->df_id, f->df_ring, f->df_window, s->dk, s->dv, &f->df_ovf_trk};
+}
+
+static bool mg_s_df_settle(const MgSeq *s, char err[OSMOS_ERR])
+{
+  MgForward *f = s->f;
+  return !f->df || df_state_settle(&f->df_ovf_trk, &f->df_ovf, f->df_pin_overflow, f->st, &f->st_busy, err);
+}
+
 static bool mg_s_broken(const void *seq) { return ((const MgSeq *)seq)->broken; }
 static void mg_s_mark_broken(void *seq) { ((MgSeq *)seq)->broken = true; }
 static bool mg_s_drain(const void *seq) { return mg_drain_if_busy(((const MgSeq *)seq)->f); }
@@ -63,6 +75,12 @@ static int32_t mg_s_pos(const void *head, bool is_mark)
   return ((const MgStateHeader *)head)->pos;
 }
 
+static bool mg_s_pre_save(const void *seq, bool is_mark, char err[OSMOS_ERR])
+{
+  (void)is_mark;
+  return mg_s_df_settle(seq, err);
+}
+
 static void mg_s_post_save(const void *seq, bool is_mark)
 {
   (void)is_mark;
@@ -72,8 +90,9 @@ static void mg_s_post_save(const void *seq, bool is_mark)
 static void mg_s_fill(const void *seq, void *head, bool is_mark)
 {
   const MgSeq *s = seq;
-  *(MgStateHeader *)head =
-      (MgStateHeader){is_mark ? MG_MARK_MAGIC : MG_STATE_MAGIC, MG_STATE_VER, mg_identity(s->f), s->pos, 0};
+  const DfStateView v = mg_s_df(s);
+  *(MgStateHeader *)head = (MgStateHeader){is_mark ? MG_MARK_MAGIC : MG_STATE_MAGIC, MG_STATE_VER, mg_identity(s->f),
+                                           s->pos, 0, df_state_fill(&v, &s->df, s->pos)};
 }
 
 static const char *mg_s_check(const void *seq, const void *head, bool is_mark)
@@ -84,7 +103,10 @@ static const char *mg_s_check(const void *seq, const void *head, bool is_mark)
                                      h->identity, mg_identity(s->f));
   if (!bad && h->pad != 0)
     bad = is_mark ? "mg: mark header pad is nonzero" : "mg: state header pad is nonzero";
-  return bad ? bad : state_pos_check(h->pos, is_mark ? (uint32_t)s->pos : s->f->max_ctx);
+  if (!bad)
+    bad = state_pos_check(h->pos, is_mark ? (uint32_t)s->pos : s->f->max_ctx);
+  const DfStateView v = mg_s_df(s);
+  return bad ? bad : df_state_check(&v, &h->df, h->pos);
 }
 
 static int mg_s_parts(const void *seq, const void *head, bool is_mark, bool for_load, StatePart *p, int cap)
@@ -92,7 +114,8 @@ static int mg_s_parts(const void *seq, const void *head, bool is_mark, bool for_
   (void)for_load;
   const MgSeq *s = seq;
   const MgStateHeader *h = head;
-  int n = swa_parts(s, h->pos, p, cap);
+  const DfStateView v = mg_s_df(s);
+  int n = df_state_parts(&v, &h->df, h->pos, p, swa_parts(s, h->pos, p, cap), cap);
   if (n < 0 || is_mark)
     return n;
   const MgForward *f = s->f;
@@ -120,7 +143,7 @@ static void mg_s_commit(void *seq, const void *head, bool is_mark)
   s->f->st_busy = false;
   s->pos = h->pos, s->back = 0, s->prompt_end = 0, s->broken = false, s->step_n = 0;
   if (s->f->df)
-    df_cursor_reset(&s->df, s->pos, ++s->f->df_gen);
+    df_state_commit(&h->df, &s->df, s->pos);
 }
 
 static StateSeqOps mg_s_ops(const MgSeq *s)
@@ -136,6 +159,7 @@ static StateSeqOps mg_s_ops(const MgSeq *s)
                        .mark_broken = mg_s_mark_broken,
                        .drain = mg_s_drain,
                        .reset = mg_s_reset,
+                       .pre_save = mg_s_pre_save,
                        .post_save = mg_s_post_save,
                        .fill_head = mg_s_fill,
                        .check_head = mg_s_check,
@@ -148,7 +172,7 @@ static StateSeqOps mg_s_ops(const MgSeq *s)
 uint64_t mg_seq_state_bytes(const MgSeq *s)
 {
   const StateSeqOps ops = mg_s_ops(s);
-  return state_seq_bytes(&ops, s, false);
+  return s && mg_s_df_settle(s, NULL) ? state_seq_bytes(&ops, s, false) : 0;
 }
 
 bool mg_seq_save_to(const MgSeq *s, StateSink sink, void *ctx, char err[OSMOS_ERR])
@@ -166,13 +190,37 @@ bool mg_seq_load_from(MgSeq *s, uint64_t bytes, StateSource src, void *ctx, char
 uint64_t mg_seq_mark_bytes(const MgSeq *s)
 {
   const StateSeqOps ops = mg_s_ops(s);
-  return state_seq_bytes(&ops, s, true);
+  return s && mg_s_df_settle(s, NULL) ? state_seq_bytes(&ops, s, true) : 0;
 }
 
 bool mg_seq_mark_save(const MgSeq *s, void *out, uint64_t bytes, char err[OSMOS_ERR])
 {
   const StateSeqOps ops = mg_s_ops(s);
   return state_seq_mark_save(&ops, s, out, bytes, err);
+}
+
+/* the sequence as a rollback of `back` would leave its rings: nothing in them moves, so a copy at that position */
+static bool seq_back(const MgSeq *s, uint32_t back, MgSeq *at)
+{
+  if (!s || back > mg_seq_reach(s) || back >= (uint32_t)s->pos)
+    return false;
+  *at = *s;
+  at->pos -= (int32_t)back;
+  return true;
+}
+
+uint64_t mg_seq_mark_bytes_back(const MgSeq *s, uint32_t back)
+{
+  MgSeq at;
+  return seq_back(s, back, &at) ? mg_seq_mark_bytes(&at) : 0;
+}
+
+bool mg_seq_mark_save_back(const MgSeq *s, uint32_t back, void *out, uint64_t bytes, char err[OSMOS_ERR])
+{
+  MgSeq at;
+  if (!seq_back(s, back, &at))
+    return osmos_fail(err, "mg: a mark past the rollback's reach");
+  return mg_seq_mark_save(&at, out, bytes, err);
 }
 
 bool mg_seq_mark_load(MgSeq *s, const void *in, uint64_t bytes, char err[OSMOS_ERR])

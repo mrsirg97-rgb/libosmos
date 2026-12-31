@@ -2,6 +2,7 @@
 #include <string.h>
 
 #include "ink2_impl.h"
+#include "osmos/dflash/dflash_state.h"
 #include "osmos/err.h"
 #include "osmos/gpu/ink2_ops.h"
 #include "osmos/gpu/state_seq.h"
@@ -10,7 +11,7 @@
 
 #define STATE_MAGIC 0x32474e494b4e49ull /* "INKLNG2" */
 #define MARK_MAGIC 0x4b52414d324b4e49ull
-#define STATE_VERSION 2u
+#define STATE_VERSION 3u /* 3: the drafter's context */
 
 uint64_t ink2_compute_identity(const Ink2Forward *f)
 {
@@ -54,7 +55,27 @@ typedef struct Head
   uint64_t magic, identity;
   uint32_t version;
   int32_t pos;
+  DfStateHead dr; /* DFlash2's rows, or the MTP head's (its lo the seeded range's start) */
 } Head;
+
+static DfStateView df_view(const Ink2Seq *s)
+{
+  const Ink2Forward *f = s->f;
+  const uint32_t window = f->df ? (uint32_t)f->df->geo.window : 0u;
+  return (DfStateView){f->df, f->drafter_id, f->df_ring, window, s->dk, s->dv, &f->df_ovf_tr};
+}
+
+static bool df_settle(const Ink2Seq *s, char err[OSMOS_ERR])
+{
+  Ink2Forward *f = s->f;
+  return !f->df || df_state_settle(&f->df_ovf_tr, &f->df_ovf, f->df_pin_overflow, f->st, &f->st_busy, err);
+}
+
+static bool ink2_s_pre_save(const void *seq, bool is_mark, char err[OSMOS_ERR])
+{
+  (void)is_mark;
+  return df_settle(seq, err);
+}
 
 static bool ink2_s_broken(const void *seq) { return ((const Ink2Seq *)seq)->failed; }
 static void ink2_s_mark_broken(void *seq) { ((Ink2Seq *)seq)->failed = true; }
@@ -87,7 +108,9 @@ static int32_t ink2_s_pos(const void *head, bool is_mark)
 static void ink2_s_fill(const void *seq, void *head, bool is_mark)
 {
   const Ink2Seq *s = seq;
-  *(Head *)head = (Head){is_mark ? MARK_MAGIC : STATE_MAGIC, ink2_identity(s->f), STATE_VERSION, s->pos};
+  const DfStateView v = df_view(s);
+  *(Head *)head = (Head){is_mark ? MARK_MAGIC : STATE_MAGIC, ink2_identity(s->f), STATE_VERSION, s->pos,
+                         s->f->mtp ? ink2_mtp_state_fill(s) : df_state_fill(&v, &s->df, s->pos)};
 }
 
 static const char *ink2_s_check(const void *seq, const void *head, bool is_mark)
@@ -96,7 +119,10 @@ static const char *ink2_s_check(const void *seq, const void *head, bool is_mark)
   const Head *h = head;
   const char *bad = state_head_check(h->magic, is_mark ? MARK_MAGIC : STATE_MAGIC, h->version, STATE_VERSION,
                                      h->identity, ink2_identity(s->f));
-  return bad ? bad : state_pos_check(h->pos, is_mark ? (uint32_t)s->pos : s->f->max_ctx);
+  if (!bad)
+    bad = state_pos_check(h->pos, is_mark ? (uint32_t)s->pos : s->f->max_ctx);
+  const DfStateView v = df_view(s);
+  return bad ? bad : s->f->mtp ? ink2_mtp_state_check(s, &h->dr, h->pos) : df_state_check(&v, &h->dr, h->pos);
 }
 
 static int ink2_s_parts(const void *seq, const void *head, bool is_mark, bool for_load, StatePart *p, int cap)
@@ -130,7 +156,9 @@ static int ink2_s_parts(const void *seq, const void *head, bool is_mark, bool fo
       p[n++] = state_part_paged(f->v_pool[l], (uint64_t)h->pos * vr, s->kv.h_pages, KV_PAGE_TOKENS * vr);
     }
   }
-  return n;
+  const DfStateView v = df_view(s);
+  return f->mtp ? ink2_mtp_state_parts(s, &h->dr, h->pos, is_mark, p, n, cap)
+                : df_state_parts(&v, &h->dr, h->pos, p, n, cap);
 }
 
 static void ink2_s_commit(void *seq, const void *head, bool is_mark)
@@ -140,6 +168,10 @@ static void ink2_s_commit(void *seq, const void *head, bool is_mark)
   const Head *h = head;
   s->f->st_busy = false;
   ink2_seq_settle(s, h->pos);
+  if (s->f->mtp)
+    ink2_mtp_state_commit(s, &h->dr, h->pos);
+  else
+    df_state_commit(&h->dr, &s->df, h->pos);
 }
 
 static StateSeqOps ink2_s_ops(const Ink2Seq *s)
@@ -156,6 +188,7 @@ static StateSeqOps ink2_s_ops(const Ink2Seq *s)
                        .drain = ink2_s_drain,
                        .reset = ink2_s_reset,
                        .on_partial_mark = ink2_s_mark_broken,
+                       .pre_save = ink2_s_pre_save,
                        .post_save = ink2_s_post_save,
                        .fill_head = ink2_s_fill,
                        .check_head = ink2_s_check,
@@ -168,13 +201,13 @@ static StateSeqOps ink2_s_ops(const Ink2Seq *s)
 uint64_t ink2_seq_state_bytes(const Ink2Seq *s)
 {
   const StateSeqOps ops = ink2_s_ops(s);
-  return state_seq_bytes(&ops, s, false);
+  return s && df_settle(s, NULL) ? state_seq_bytes(&ops, s, false) : 0;
 }
 
 uint64_t ink2_seq_mark_bytes(const Ink2Seq *s)
 {
   const StateSeqOps ops = ink2_s_ops(s);
-  return state_seq_bytes(&ops, s, true);
+  return s && df_settle(s, NULL) ? state_seq_bytes(&ops, s, true) : 0;
 }
 
 bool ink2_seq_save_to(const Ink2Seq *s, StateSink sink, void *ctx, char err[OSMOS_ERR])

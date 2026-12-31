@@ -233,7 +233,6 @@ typedef struct DfBatchCtx
   bool (*settle_ovf)(void *host_ctx, char err[OSMOS_ERR]);
   bool (*reset_ovf)(void *host_ctx, char err[OSMOS_ERR]);
   void (*cleanup_err)(void *host_ctx);
-  uint64_t (*next_gen)(void *host_ctx); /* optional: lineage generator when invalidating poisoned cursor */
 } DfBatchCtx;
 
 bool df_seed_all_exec(const DfBatchCtx *b, const DfSeqView *lanes, const int32_t *from, const int32_t *to,
@@ -243,7 +242,7 @@ bool df_draft_all_exec(const DfBatchCtx *b, const DfSeqView *lanes, const int32_
                        uint32_t stride, int *counts, char err[OSMOS_ERR]);
 
 /* Standard DfBatchCtx bridge shared by families using DfStdHost + OverflowFlag + stream busy flag (LFM3, MC5, MG,
-   Ink2): eliminates per-family make_host / ovf_hit / settle_ovf / reset_ovf / cleanup_err / next_gen boilerplate */
+   Ink2): eliminates per-family make_host / ovf_hit / settle_ovf / reset_ovf / cleanup_err boilerplate */
 typedef struct DfStdBridge
 {
   DfStdHost proto;
@@ -251,7 +250,6 @@ typedef struct DfStdBridge
   OverflowFlag *df_ovf;
   bool *st_busy;
   bool *tok_busy;        /* optional (LFM3) */
-  uint64_t *df_gen;
   bool mm_gate_all;      /* true (LFM3): pass use_mm && proto.all_mm to DfStdHost.mm */
   void (*customize_host)(void *fam_ctx, DfHost *host); /* optional post-init override (MG FQ4) */
 } DfStdBridge;

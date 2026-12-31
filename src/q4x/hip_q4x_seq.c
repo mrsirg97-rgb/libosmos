@@ -2,6 +2,7 @@
 #include <string.h>
 #include <sys/stat.h>
 
+#include "osmos/dflash/dflash_state.h"
 #include "osmos/gpu/mgpu.h"
 #include "osmos/gpu/state_parts.h"
 #include "osmos/gpu/state_seq.h"
@@ -16,12 +17,12 @@
    position's blocks and its raw keys' ring - then a checksum */
 
 #define STATE_MAGIC 0x53583451u /* "Q4XS" */
-#define STATE_VERSION 6u /* 2: the attention cache in Q8_0; 3: QSA's pooled keys and ring; 4: the MTP head's
+#define STATE_VERSION 7u /* 2: the attention cache in Q8_0; 3: QSA's pooled keys and ring; 4: the MTP head's
                             cache, indexer and pending h (a forward with a head: its identity says so); 5: the last
                             cells' rotary positions (images: osmos/model/mrope.h); 6: widened Q4X_IX_RING for MTP
-                            draft+rollback safety */
+                            draft+rollback safety; 7: DFlash2's rows */
 #define MARK_MAGIC 0x4b4d3451u /* "Q4MK" */
-#define MARK_VERSION 7u        /* 6: trailing 8-byte StatePartsHash checksum; 7: widened Q4X_IX_RING */
+#define MARK_VERSION 8u        /* 6: trailing 8-byte StatePartsHash checksum; 7: widened Q4X_IX_RING; 8: DFlash2's rows */
 
 typedef struct Header
 {
@@ -30,6 +31,7 @@ typedef struct Header
   int32_t pos, n_last;
   int32_t last[Q4X_MAX_NGRAM];
   int32_t pend_pos, pad; /* the head's pending h's position (-1: none) */
+  DfStateHead df;        /* DFlash2's rows */
   MropeRing mring;       /* the last cells' rotary positions */
 } Header;
 
@@ -40,17 +42,40 @@ typedef struct MarkHeader
   int32_t pos, n_last;
   int32_t last[Q4X_MAX_NGRAM];
   int32_t pend_pos, pad; /* the head's pending h's (-1: none) */
-  uint64_t df_gen;       /* the sequence's DFlash2 ring lineage at the mark */
+  DfStateHead df;        /* DFlash2's rows: with the mark, so whatever overwrote the ring since */
   MropeRing mring;       /* the last cells' rotary positions */
 } MarkHeader;
 
 typedef StatePart Part;
 
-#define MAX_PARTS (1 + 4 * Q4X_MAX_STATES + 5)
+#define MAX_PARTS (1 + 4 * Q4X_MAX_STATES + 5 + 4 * Q4X_DFLASH_MAX_LAYERS)
 
 _Static_assert(sizeof(Header) <= STATE_SEQ_MAX_HEAD, "Q4X Header fits STATE_SEQ_MAX_HEAD");
 _Static_assert(sizeof(MarkHeader) <= STATE_SEQ_MAX_HEAD, "Q4X MarkHeader fits STATE_SEQ_MAX_HEAD");
 _Static_assert(MAX_PARTS <= STATE_SEQ_MAX_PARTS, "Q4X MAX_PARTS fits STATE_SEQ_MAX_PARTS");
+
+static DfStateView df_view(const Q4xSeq *s)
+{
+  const Q4xForward *f = s->f;
+  const uint32_t window = f->df ? (uint32_t)f->df->geo.window : 0u;
+  return (DfStateView){f->df, f->df_id, f->df_ring, window, s->dk, s->dv, &f->df_ovf_tr};
+}
+
+static bool df_settle(const Q4xSeq *s, char err[OSMOS_ERR])
+{
+  Q4xForward *f = s->f;
+  return !f->df || df_state_settle(&f->df_ovf_tr, &f->df_ovf, f->df_pin_overflow, f->s0, &f->st_busy, err);
+}
+
+/* DFlash2's rows after a state's or mark's own n parts, on the first stage's device as its rings are */
+static int df_parts(const Q4xSeq *s, const DfStateHead *h, int32_t pos, Part *p, int n, int cap)
+{
+  const DfStateView v = df_view(s);
+  const int m = df_state_parts(&v, h, pos, p, n, cap);
+  for (int i = n; i < m && s->f->n_stages > 1u; i++)
+    p[i].device_id = s->f->device_id;
+  return m;
+}
 
 /* the parts of a sequence at position pos (slot `cur`), in the string's order: their count */
 static int parts(const Q4xSeq *s, int32_t pos, uint32_t cur, Part *p)
@@ -235,7 +260,7 @@ bool q4x_seq_reset(Q4xSeq *s)
   memset(s->last, 0, sizeof s->last);
   memset(&s->mring, 0, sizeof s->mring), s->step_mpos = NULL;
   s->pend_pos = -1, s->step_n = 0, s->mtp_own = 0, s->mtp_seed_from = -1, s->mtp_seed_gen = 0; /* the head: nothing pending, no step */
-  df_cursor_reset(&s->df, 0, ++s->f->df_gen_next);                        /* the drafter: no context */
+  df_cursor_reset(&s->df, 0); /* the drafter: no context */
   s->broken = !ok;                                                        /* a reset that failed leaves it refused */
   return ok;
 }
@@ -292,6 +317,8 @@ static void q4x_s_reset(void *seq) { (void)q4x_seq_reset((Q4xSeq *)seq); }
 static bool q4x_s_pre_save(const void *seq, bool is_mark, char err[OSMOS_ERR])
 {
   const Q4xSeq *s = seq;
+  if (!df_settle(s, err))
+    return false;
   if (!is_mark && !s->broken && s->f->mtp && s->mtp_own < s->pos && !q4x_mtp_own_rows(s->f, (Q4xSeq *)s, s->pos))
     return osmos_fail(err, "a GPU call failed (zeroing unowned MTP rows before save)");
   return true;
@@ -300,17 +327,19 @@ static bool q4x_s_pre_save(const void *seq, bool is_mark, char err[OSMOS_ERR])
 static void q4x_s_fill_head(const void *seq, void *head, bool is_mark)
 {
   const Q4xSeq *s = seq;
+  const DfStateView v = df_view(s);
   if (is_mark)
   {
     MarkHeader *h = head;
     h->magic = MARK_MAGIC, h->version = MARK_VERSION, h->identity = q4x_identity(s->f);
-    h->df_gen = df_cursor_mark_gen(&s->df, s->pos);
+    h->df = df_state_fill(&v, &s->df, s->pos);
     fill_meta(s, &h->pos, &h->n_last, h->last, &h->pend_pos, &h->mring);
   }
   else
   {
     Header *h = head;
     h->magic = STATE_MAGIC, h->version = STATE_VERSION, h->identity = q4x_identity(s->f);
+    h->df = df_state_fill(&v, &s->df, s->pos);
     fill_meta(s, &h->pos, &h->n_last, h->last, &h->pend_pos, &h->mring);
   }
 }
@@ -318,17 +347,18 @@ static void q4x_s_fill_head(const void *seq, void *head, bool is_mark)
 static const char *q4x_s_check_head(const void *seq, const void *head, bool is_mark)
 {
   const Q4xSeq *s = seq;
+  const DfStateView v = df_view(s);
   if (is_mark)
   {
     const MarkHeader *h = head;
     const char *bad = state_head_check(h->magic, MARK_MAGIC, h->version, MARK_VERSION, h->identity, q4x_identity(s->f));
-    if ((bad = bad ? bad : state_pos_check(h->pos, (uint32_t)s->pos)))
+    if ((bad = bad ? bad : state_pos_check(h->pos, (uint32_t)s->pos)) || (bad = df_state_check(&v, &h->df, h->pos)))
       return bad;
     return check_meta(s, h->pos, h->n_last, h->last, h->pend_pos, &h->mring);
   }
   const Header *h = head;
   const char *bad = state_head_check(h->magic, STATE_MAGIC, h->version, STATE_VERSION, h->identity, q4x_identity(s->f));
-  if ((bad = bad ? bad : state_pos_check(h->pos, s->f->max_ctx)))
+  if ((bad = bad ? bad : state_pos_check(h->pos, s->f->max_ctx)) || (bad = df_state_check(&v, &h->df, h->pos)))
     return bad;
   return check_meta(s, h->pos, h->n_last, h->last, h->pend_pos, &h->mring);
 }
@@ -340,12 +370,15 @@ static int32_t q4x_s_head_pos(const void *head, bool is_mark)
 
 static int q4x_s_parts(const void *seq, const void *head, bool is_mark, bool for_load, StatePart *out, int cap)
 {
-  (void)cap;
   const Q4xSeq *s = seq;
   const uint32_t cur = for_load ? 0u : s->cur;
   if (is_mark)
-    return mark_parts(s, cur, out);
-  return parts(s, ((const Header *)head)->pos, cur, out);
+  {
+    const MarkHeader *h = head;
+    return df_parts(s, &h->df, h->pos, out, mark_parts(s, cur, out), cap);
+  }
+  const Header *h = head;
+  return df_parts(s, &h->df, h->pos, out, parts(s, h->pos, cur, out), cap);
 }
 
 static KvSeqPages *q4x_s_kv(void *seq) { return &((Q4xSeq *)seq)->kv; }
@@ -367,7 +400,7 @@ static void q4x_s_commit(void *seq, const void *head, bool is_mark)
     s->mring = h->mring, s->step_mpos = NULL;
     s->pend_pos = h->pend_pos < h->pos ? h->pend_pos : -1, s->step_n = 0;
     s->mtp_own = s->mtp_own < h->pos ? s->mtp_own : h->pos, s->mtp_seed_from = -1, s->mtp_seed_gen = 0;
-    (void)df_cursor_mark_restore(&s->df, s->f->df ? s->f->df_ring : 0u, s->pos, h->df_gen, ++s->f->df_gen_next);
+    df_state_commit(&h->df, &s->df, s->pos);
   }
   else
   {
@@ -379,7 +412,7 @@ static void q4x_s_commit(void *seq, const void *head, bool is_mark)
         s->stage_seq[d]->kv_synced = 0;
     s->pend_pos = h->pend_pos, s->step_n = 0;
     s->mtp_own = s->f->mtp ? h->pos : 0, s->mtp_seed_from = -1, s->mtp_seed_gen = 0;
-    df_cursor_reset(&s->df, s->pos, ++s->f->df_gen_next);
+    df_state_commit(&h->df, &s->df, s->pos);
     memcpy(s->last, h->last, sizeof h->last);
     s->mring = h->mring, s->step_mpos = NULL;
     s->broken = false;
@@ -412,7 +445,7 @@ static StateSeqOps q4x_state_ops(const Q4xSeq *s)
 uint64_t q4x_seq_state_bytes(const Q4xSeq *s)
 {
   const StateSeqOps ops = q4x_state_ops(s);
-  return state_seq_bytes(&ops, s, false);
+  return s && df_settle(s, NULL) ? state_seq_bytes(&ops, s, false) : 0;
 }
 
 bool q4x_seq_save_to(const Q4xSeq *s, StateSink sink, void *ctx, char err[OSMOS_ERR])
@@ -454,9 +487,13 @@ bool q4x_seq_rollback(Q4xSeq *s, uint32_t n)
   memmove(s->last, s->last + n, (size_t)(keep - (int)n) * sizeof *s->last);
   s->n_last = s->n_last > (int)n ? s->n_last - (int)n : 0;
   s->pos -= (int32_t)n, s->back -= n;
+  /* Clear rolled-back M-RoPE slots [pos, pos + n) so a subsequent state/mark save never carries >pos tail entries
+     into ring_ok() (MROPE_RING - Q4X_MAX_BACK >= ix_ratio recent cells remain intact per mrope_fits). */
+  for (uint32_t i = 0; i < n; i++)
+    memset(s->mring.at[(uint32_t)(s->pos + (int32_t)i) % MROPE_RING], 0, sizeof s->mring.at[0]);
   kv_pool_trim(s->f->kv_pool, &s->kv, (uint64_t)s->pos);
   if (s->f->df && s->df.pos > s->pos)
-    (void)df_cursor_rewind(&s->df, s->f->df_ring, s->pos, ++s->f->df_gen_next);
+    (void)df_cursor_rewind(&s->df, s->f->df_ring, s->pos);
   if (s->pend_pos >= s->pos)
     s->pend_pos = -1;
   if (s->mtp_own > s->pos)
@@ -473,7 +510,22 @@ bool q4x_seq_rollback(Q4xSeq *s, uint32_t n)
 uint64_t q4x_seq_mark_bytes(const Q4xSeq *s)
 {
   const StateSeqOps ops = q4x_state_ops(s);
-  return state_seq_bytes(&ops, s, true);
+  return s && df_settle(s, NULL) ? state_seq_bytes(&ops, s, true) : 0;
+}
+
+uint64_t q4x_seq_mark_bytes_back(const Q4xSeq *s, uint32_t back)
+{
+  if (!back)
+    return q4x_seq_mark_bytes(s);
+  if (!s || s->broken || s->f->vision || s->pos <= 0 || back > s->back || back >= (uint32_t)s->pos ||
+      !df_settle(s, NULL))
+    return 0;
+  const int32_t pos = s->pos - (int32_t)back;
+  const DfStateView v = df_view(s);
+  const DfStateHead h = df_state_fill(&v, &s->df, pos);
+  StatePart p[STATE_SEQ_MAX_PARTS];
+  const int n = df_parts(s, &h, pos, p, mark_parts(s, s->cur, p), STATE_SEQ_MAX_PARTS);
+  return n < 0 ? 0 : state_parts_bytes(sizeof(MarkHeader), p, n);
 }
 
 bool q4x_forward_can_mark_back(const Q4xForward *f) { return f && !f->vision; }
@@ -510,14 +562,17 @@ bool q4x_seq_mark_save_back(const Q4xSeq *s, uint32_t back, void *out, uint64_t 
   if (h.n_last > 0)
     memcpy(h.last, s->last + back, (size_t)h.n_last * sizeof *h.last);
   h.pend_pos = f->mtp ? s->pend_pos : -1;
-  h.df_gen = df_cursor_mark_gen(&s->df, pos);
+  if (!df_settle(s, err))
+    return false;
+  const DfStateView v = df_view(s);
+  h.df = df_state_fill(&v, &s->df, pos);
   const int32_t c0 = pos > MROPE_RING ? pos - MROPE_RING : 0;
   for (int32_t c = c0; c < pos; c++)
     for (int a = 0; a < MROPE_AXES; a++)
       h.mring.at[(uint32_t)c % MROPE_RING][a] = c;
   const uint32_t cur = (s->cur + Q4X_SLOTS - back) % Q4X_SLOTS;
   StatePart p[STATE_SEQ_MAX_PARTS];
-  const int n = mark_parts(s, cur, p);
+  const int n = df_parts(s, &h.df, pos, p, mark_parts(s, cur, p), STATE_SEQ_MAX_PARTS);
   if (n < 0 || n > STATE_SEQ_MAX_PARTS || bytes != state_parts_bytes(sizeof h, p, n))
     return osmos_fail(err, "a mark's room not its size");
   if (!q4x_s_drain(s))

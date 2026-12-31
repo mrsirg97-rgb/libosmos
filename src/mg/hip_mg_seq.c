@@ -70,6 +70,13 @@ int32_t mg_seq_position(const MgSeq *s) { return s ? s->pos : -1; }
 uint32_t mg_seq_pages(const MgSeq *s) { return s ? s->kv.n_pages : 0; }
 uint32_t mg_seq_reach(const MgSeq *s) { return s && !s->broken ? s->back : 0; }
 
+uint32_t mg_seq_draft_lost(const MgSeq *s, uint32_t n)
+{
+  if (!s || !s->f->df || n > mg_seq_reach(s))
+    return 0;
+  return df_cursor_lost(&s->df, s->f->df_ring, s->f->df_window, s->pos - (int32_t)n);
+}
+
 bool mg_seq_prompt(MgSeq *s, uint32_t end)
 {
   if (!s || s->broken || end > s->f->max_ctx)
@@ -97,7 +104,7 @@ bool mg_seq_rollback(MgSeq *s, uint32_t n)
   if (s->f->kv_pool)
     kv_pool_trim(s->f->kv_pool, &s->kv, (uint64_t)s->pos);
   if (s->f->df)
-    df_cursor_rewind(&s->df, s->f->df_ring, s->pos, ++s->f->df_gen);
+    df_cursor_rewind(&s->df, s->f->df_ring, s->pos);
   return true;
 }
 
@@ -119,6 +126,6 @@ bool mg_seq_reset(MgSeq *s, char err[OSMOS_ERR])
   s->pos = 0, s->back = 0, s->prompt_end = 0, s->broken = false;
   s->step_n = 0;
   if (s->f->df)
-    df_cursor_reset(&s->df, 0, ++s->f->df_gen);
+    df_cursor_reset(&s->df, 0);
   return true;
 }

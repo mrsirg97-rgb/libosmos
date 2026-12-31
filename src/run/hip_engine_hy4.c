@@ -351,4 +351,5 @@ const OsmosFamily osmos_hy4 = {
     e_can_mark_back,
     s_mark_save_back,
     s_mark_bytes_back,
+    NULL,
 };

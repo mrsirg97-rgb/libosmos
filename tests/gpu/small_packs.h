@@ -24,19 +24,19 @@ static const SmallPack kSmallPacks[] = {
      "/Models/osmos/minicpm5/MiniCPM5-15B-A2.5B-DSpark.gguf"},
 };
 
-static std::string small_pack_path(const SmallPack& p) {
+static inline std::string small_pack_path(const SmallPack& p) {
   const char* home = std::getenv("HOME");
   return std::string(home ? home : "") + p.path;
 }
 
-static std::string small_pack_drafter(const SmallPack& p) {
+static inline std::string small_pack_drafter(const SmallPack& p) {
   const char* home = std::getenv("HOME");
   return p.drafter ? std::string(home ? home : "") + p.drafter : std::string();
 }
 
-static bool small_pack_here(const SmallPack& p) { return access(small_pack_path(p).c_str(), R_OK) == 0; }
+static inline bool small_pack_here(const SmallPack& p) { return access(small_pack_path(p).c_str(), R_OK) == 0; }
 
-static OsmosOptions small_pack_options(const OsmosModel* m, uint32_t ctx) {
+static inline OsmosOptions small_pack_options(const OsmosModel* m, uint32_t ctx) {
   OsmosOptions o = {};
   o.max_ctx = ctx, o.budget = osmos_facts(m).streams ? 1ull << 40 : 0;
   return o;

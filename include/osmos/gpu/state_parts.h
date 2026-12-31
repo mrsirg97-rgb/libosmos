@@ -134,6 +134,21 @@ static inline StatePart state_part_paged(void *dev, uint64_t bytes, const int32_
   return state_part_paged_dev(dev, bytes, pages, page_bytes, -1);
 }
 
+/* a ring's rows [lo, pos) (position p at p % ring, pos - lo at most ring) in one or two slices at p[n]: the new
+   count, or -1 past cap (or n already -1) */
+static inline int state_part_ring(void *dev, uint64_t row, uint32_t ring, int32_t lo, int32_t pos, StatePart *p, int n,
+                                  int cap)
+{
+  const uint32_t rows = (uint32_t)(pos - lo), at = (uint32_t)lo % ring;
+  const uint32_t first = rows < ring - at ? rows : ring - at, wrapped = rows - first;
+  if (n < 0 || n + (wrapped ? 2 : 1) > cap)
+    return -1;
+  p[n++] = state_part((uint8_t *)dev + (uint64_t)at * row, (uint64_t)first * row);
+  if (wrapped)
+    p[n++] = state_part(dev, (uint64_t)wrapped * row);
+  return n;
+}
+
 /* the string's bytes: the header, the parts, the sum */
 uint64_t state_parts_bytes(uint64_t head_bytes, const StatePart *p, int n);
 /* the header, the parts (each through a STATE_CHUNK host bounce, pinned on ledger - NULL counts nothing - else

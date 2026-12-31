@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include "osmos/dflash/dflash_state.h"
 #include "osmos/gpu/calib_tap.h"
 #include "osmos/gpu/mgpu.h"
 #include "osmos/gpu/upload.h"
@@ -391,6 +392,7 @@ Q4xForward *q4x_forward_create_with(const Q4xWeights *w, const Q4xMtp *mtp, cons
   if (f->df)
     f->df_all_mm = df_all_mm_ok(f->df, NULL, df_takes_q4x, f);
   f->identity = q4x_compute_identity(f);
+  f->df_id = df_state_identity(f->df, f->df ? (uint32_t)f->df->geo.window : 0u, f->df_ring);
   return f;
 }
 

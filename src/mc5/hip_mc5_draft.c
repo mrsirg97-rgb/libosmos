@@ -67,8 +67,7 @@ static DfBatchCtx batch_ctx(Mc5Forward *f, Mc5DfAdapter *a)
                                   .head = h_head,
                                   .head_ready = h_head_ready},
                         .df_ovf = &f->df_ovf,
-                        .st_busy = &f->st_busy,
-                        .df_gen = &f->df_gen};
+                        .st_busy = &f->st_busy};
   DfBatchCtx b = {.df = f->df,
                   .d = &f->d,
                   .df_ring = f->df_ring,

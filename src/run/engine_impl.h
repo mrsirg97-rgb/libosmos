@@ -137,6 +137,8 @@ typedef struct OsmosFamily
   bool (*can_mark_back)(const void *eng);
   bool (*mark_save_back)(const void *seq, uint32_t back, void *out, uint64_t bytes, char err[OSMOS_ERR]);
   uint64_t (*mark_bytes_back)(const void *seq, uint32_t back);
+  /* oseq_draft_lost for a family whose rollback reaches past its drafter's ring slack (NULL: a rollback loses none) */
+  uint32_t (*draft_lost)(const void *seq, uint32_t n);
 } OsmosFamily;
 
 /* a sequence's family half (a family's batch reads its sequences' through it) */

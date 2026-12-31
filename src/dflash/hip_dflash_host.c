@@ -266,15 +266,10 @@ void df_std_host_init(DfStdHost *s)
                      NULL};
 }
 
-static void invalidate_cursor(const DfBatchCtx *b, DfCursor *c, int32_t pos)
-{
-  df_cursor_reset(c, pos, b->next_gen ? b->next_gen(b->host_ctx) : c->gen + 1u);
-}
-
-static void invalidate_group(const DfBatchCtx *b, const DfSeqView *lanes, uint32_t n_lanes)
+static void invalidate_group(const DfSeqView *lanes, uint32_t n_lanes)
 {
   for (uint32_t i = 0; i < n_lanes; i++)
-    invalidate_cursor(b, lanes[i].cursor, lanes[i].pos);
+    df_cursor_reset(lanes[i].cursor, lanes[i].pos);
 }
 
 static bool sweep_async_overflow(const DfBatchCtx *b, char err[OSMOS_ERR])
@@ -317,7 +312,7 @@ static bool seed_group(const DfBatchCtx *b, const DfSeqView *lanes, const int32_
   DfHost h;
   if (!b->make_host(b->host_ctx, use_mm, &h) || !df_seed_lanes(&h, b->df, b->d, r, n_lanes, taps, ef, ns))
   {
-    invalidate_group(b, lanes, n_lanes);
+    invalidate_group(lanes, n_lanes);
     return b->cleanup_err(b->host_ctx), osmos_fail(err, "a GPU call failed (the drafter's context)");
   }
   if (b->st_busy)
@@ -326,7 +321,7 @@ static bool seed_group(const DfBatchCtx *b, const DfSeqView *lanes, const int32_
   {
     if (!gpu_stream_wait(b->d->wait_ev, b->stream, false))
     {
-      invalidate_group(b, lanes, n_lanes);
+      invalidate_group(lanes, n_lanes);
       return b->cleanup_err(b->host_ctx), osmos_fail(err, "a GPU call failed (the drafter's context)");
     }
     if (b->st_busy)
@@ -335,21 +330,21 @@ static bool seed_group(const DfBatchCtx *b, const DfSeqView *lanes, const int32_
     {
       if (!b->reset_ovf(b->host_ctx, err))
       {
-        invalidate_group(b, lanes, n_lanes);
+        invalidate_group(lanes, n_lanes);
         return false;
       }
       df_ovf_record_overflow(b->ovf);
       if (!b->make_host(b->host_ctx, false, &h) || !df_seed_lanes(&h, b->df, b->d, r, n_lanes, taps, ef, ns) ||
           !gpu_stream_wait(b->d->wait_ev, b->stream, false))
       {
-        invalidate_group(b, lanes, n_lanes);
+        invalidate_group(lanes, n_lanes);
         return b->cleanup_err(b->host_ctx), osmos_fail(err, "a GPU call failed (the drafter's context)");
       }
       if (b->df_pin_overflow && *b->df_pin_overflow)
       {
         char rerr[OSMOS_ERR] = "";
         b->reset_ovf(b->host_ctx, rerr);
-        invalidate_group(b, lanes, n_lanes);
+        invalidate_group(lanes, n_lanes);
         return osmos_fail(err, "the drafter's context past f16's range");
       }
     }
@@ -357,7 +352,7 @@ static bool seed_group(const DfBatchCtx *b, const DfSeqView *lanes, const int32_
     for (uint32_t i = 0; i < n_lanes; i++)
     {
       if (df_ovf_is_poisoned(b->ovf, lanes[i].cursor->seed_gen))
-        invalidate_cursor(b, lanes[i].cursor, ef[i]);
+        df_cursor_reset(lanes[i].cursor, ef[i]);
       df_cursor_seed(lanes[i].cursor, b->df_ring, ef[i], to[i]);
       lanes[i].cursor->seed_gen = 0;
     }
@@ -366,7 +361,7 @@ static bool seed_group(const DfBatchCtx *b, const DfSeqView *lanes, const int32_
   for (uint32_t i = 0; i < n_lanes; i++)
   {
     if (df_ovf_is_poisoned(b->ovf, lanes[i].cursor->seed_gen))
-      invalidate_cursor(b, lanes[i].cursor, ef[i]);
+      df_cursor_reset(lanes[i].cursor, ef[i]);
     df_cursor_seed(lanes[i].cursor, b->df_ring, ef[i], to[i]);
     df_ovf_mark_seeded(b->ovf, &lanes[i].cursor->seed_gen);
   }
@@ -493,7 +488,7 @@ bool df_draft_all_exec(const DfBatchCtx *b, const DfSeqView *lanes, const int32_
     DfCursor *c = lanes[i].cursor;
     if (df_ovf_is_poisoned(b->ovf, c->seed_gen))
     {
-      invalidate_cursor(b, c, lanes[i].pos);
+      df_cursor_reset(c, lanes[i].pos);
       continue;
     }
     const uint32_t cap = lanes[i].use_lane_cap ? lanes[i].lane_cap : b->max_draft_cap;
@@ -542,7 +537,7 @@ bool df_draft_all_exec(const DfBatchCtx *b, const DfSeqView *lanes, const int32_
       const uint32_t i = idx[a + j];
       if (df_ovf_is_poisoned(b->ovf, lanes[i].cursor->seed_gen))
       {
-        invalidate_cursor(b, lanes[i].cursor, lanes[i].pos);
+        df_cursor_reset(lanes[i].cursor, lanes[i].pos);
         continue;
       }
       ridx[rm] = i, rrs[rm] = rs[a + j], rys[rm] = ys[a + j], rpos[rm] = pos0[a + j], rcfrom[rm] = cfrom[a + j],
@@ -617,8 +612,6 @@ static void bridge_cleanup_err(void *ctx)
   }
 }
 
-static uint64_t bridge_next_gen(void *ctx) { return ++(*((DfStdBridge *)ctx)->df_gen); }
-
 void df_std_batch_bind(DfBatchCtx *b, DfStdBridge *br)
 {
   b->host_ctx = br;
@@ -627,7 +620,6 @@ void df_std_batch_bind(DfBatchCtx *b, DfStdBridge *br)
   b->settle_ovf = bridge_settle_ovf;
   b->reset_ovf = bridge_reset_ovf;
   b->cleanup_err = bridge_cleanup_err;
-  b->next_gen = bridge_next_gen;
 }
 
 bool df_common_bufs_init(GpuBufs *bufs, OsmosLedger *l, const Q4xDflashGeometry *gw, uint32_t max_tokens,

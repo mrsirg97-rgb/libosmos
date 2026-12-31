@@ -165,11 +165,11 @@ struct MgForward
   float *taps;
   int tap_of[MG_MAX_LAYERS];
   uint32_t df_ring, df_window;
+  uint64_t df_id; /* df_state_identity: 0 without a drafter */
   uint64_t df_bytes;
   int32_t *df_overflow, *df_pin_overflow;
   OverflowFlag df_ovf;
   DfOvfTracker df_ovf_trk;
-  uint64_t df_gen;
   uint64_t steps;
   DfBuf d;
 
@@ -205,6 +205,8 @@ struct MgSeq
   float *dk[Q4X_DFLASH_MAX_LAYERS], *dv[Q4X_DFLASH_MAX_LAYERS];
   DfCursor df;
 };
+
+#define MG_STATE_VER 2u /* in the header and the identity: raise it with the state's layout */
 
 typedef struct MgRun
 {

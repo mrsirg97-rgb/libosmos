@@ -46,6 +46,8 @@
 typedef DfBuf Lfm3DfBuf;
 
 /* Optional zero-sync / per-part profiler (LFM3_PROFILE=1: total step time, =2: per-sublayer breakdown) */
+#define LFM3_STATE_VERSION 3u /* in the header and the identity: raise it with the state's layout */
+
 typedef struct Lfm3Prof
 {
   int level;
@@ -138,8 +140,8 @@ struct Lfm3Forward
   float *taps;
   int tap_of[LFM3_MAX_LAYERS];
   uint32_t df_ring;
+  uint64_t df_id; /* df_state_identity: 0 without a drafter */
   uint64_t steps;
-  uint64_t df_gen;
   bool df_all_mm;
   OverflowFlag df_ovf;
   DfOvfTracker df_ovf_trk;

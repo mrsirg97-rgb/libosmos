@@ -131,6 +131,8 @@ Ink2Forward *ink2_forward_create(const Ink2Weights *w, const Ink2Options *o, cha
   if (!f->whole && !(f->picks = calloc((size_t)g->n_layers * (size_t)g->n_experts, sizeof *f->picks)))
     return osmos_fail(err, "out of memory"), ink2_forward_destroy(f), NULL;
   f->identity = ink2_compute_identity(f);
+  f->drafter_id = f->mtp ? ink2_mtp_state_identity(f->mtp)
+                         : df_state_identity(f->df, f->df ? (uint32_t)f->df->geo.window : 0u, f->df_ring);
   return f;
 }
 

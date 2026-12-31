@@ -272,7 +272,7 @@ int main() {
     std::vector<float> z;
     decode(f, m, ids.data(), P, z, V);
     std::vector<uint8_t> mark(mc5_seq_mark_bytes(m));
-    CHECK(mark.size() == 32);
+    CHECK(mark.size() == 48);  // the head and its sum: no drafter here, so none of its rows
     CHECK(mc5_seq_mark_save(m, mark.data(), mark.size(), err));
     decode(f, m, ids.data() + 1, 8, z, V);
     std::vector<uint8_t> mark_hi(mc5_seq_mark_bytes(m));

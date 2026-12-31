@@ -222,4 +222,5 @@ const OsmosFamily osmos_mc5 = {
     NULL,
     NULL,
     NULL,
+    NULL,
 };

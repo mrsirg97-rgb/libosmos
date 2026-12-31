@@ -249,7 +249,7 @@ bool ink2_seq_rollback(Ink2Seq *s, uint32_t n)
     s->mlast_ok = false;
   }
   if (s->f->df)
-    (void)df_cursor_rewind(&s->df, s->f->df_ring, s->pos, ++s->f->df_gen_next);
+    (void)df_cursor_rewind(&s->df, s->f->df_ring, s->pos);
   return true;
 }
 
@@ -281,7 +281,7 @@ bool ink2_seq_reset(Ink2Seq *s, char err[OSMOS_ERR])
   }
   s->pos = 0, s->reach = 0, s->prompt_end = 0, s->failed = !ok;
   s->mfrom = s->mend = 0, s->mlast_ok = false, s->tap_step = 0, s->tap_n = 0;
-  df_cursor_reset(&s->df, 0, ++s->f->df_gen_next);
+  df_cursor_reset(&s->df, 0);
   return ok;
 }
 
@@ -298,6 +298,6 @@ void ink2_seq_settle(Ink2Seq *s, int32_t pos)
   }
   s->pos = pos, s->reach = 0, s->prompt_end = 0, s->failed = false;
   s->mfrom = s->mend = 0, s->mlast_ok = false;
-  df_cursor_reset(&s->df, pos, ++s->f->df_gen_next);
+  df_cursor_reset(&s->df, pos);
   s->tap_step = 0, s->tap_n = 0;
 }
