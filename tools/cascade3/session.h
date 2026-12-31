@@ -21,9 +21,10 @@ struct Snapshot
   {
     if (m.pos < 0 || size_t(m.pos) > prompt.size())
       throw std::runtime_error("invalid snapshot length");
-    prefix.assign(prompt.begin(), prompt.begin() + m.pos);
-    memory.copy(m.memory, prefix.size());
+    prefix.clear(); // a copy that fails leaves nothing to start from
+    memory.copy(m.memory, size_t(m.pos));
     ok(hipMemcpy(last.get(), m.last.get(), hidden * sizeof(float), hipMemcpyDeviceToDevice));
+    prefix.assign(prompt.begin(), prompt.begin() + m.pos);
   }
   void restore(Model &m) const
   {
