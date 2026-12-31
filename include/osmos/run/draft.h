@@ -121,7 +121,7 @@ typedef struct DraftWidths
 static inline DraftWidths draft_widths_pick(const DraftWidths *declared, bool asked, bool off, bool limited)
 {
   if (!declared || !declared->n || off || !(asked || (declared->on && !limited)))
-    return (DraftWidths){0};
+    return (DraftWidths){};
   return *declared;
 }
 
