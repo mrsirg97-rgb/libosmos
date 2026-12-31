@@ -472,7 +472,7 @@ P=~/Models/osmos/<pack>
 python3 tools/serve/decode_bench.py --config $P --json out.json          # plain, drafted on code, drafted on prose
 python3 tools/serve/throughput_bench.py --config $P                      # multi-turn streams with SSD slots
 python3 tools/serve/agent_bench.py --config $P                           # 4 agents x 8 turns
-python3 tools/serve/session_bench.py --config $P --pack <pack> --plain   # a 9-step coding session over the API
+python3 tools/serve/session_bench.py --config $P --pack <pack> --plain --swapped   # a 9-step coding session over the API
 python3 tools/docs/make_charts.py      # regenerate docs/charts/*.png
 ```
 

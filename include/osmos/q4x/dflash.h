@@ -193,33 +193,14 @@ static inline bool df_cursor_rewind(DfCursor *c, uint32_t ring, int32_t pos, uin
   return true;
 }
 
-/* Restore cursor on mark load at pos with lineage mark_gen. Preserves all unoverwritten ring positions
-   [max(lo, hi - ring), pos) when the mark matches the current lineage, then advances gen so stale marks from the
-   abandoned tail cannot match a diverged branch. Returns true if any ring context was preserved. */
-/* the lineage a mark saved at the target's pos names: none (0; generations start at 1) while the drafter lags - its
-   rows [c->pos, pos) are unseeded, and a rollback into them discards no seeded row (no new gen) */
-static inline uint64_t df_cursor_mark_gen(const DfCursor *c, int32_t pos) { return c->pos == pos ? c->gen : 0u; }
-
-static inline bool df_cursor_mark_restore(DfCursor *c, uint32_t ring, int32_t pos, uint64_t mark_gen, uint64_t next_gen)
+/* rows of [pos - window, pos) the drafter would lack after a rewind to pos: never seeded, or overwritten since */
+static inline uint32_t df_cursor_lost(const DfCursor *c, uint32_t ring, uint32_t window, int32_t pos)
 {
-  if (!ring || mark_gen != c->gen || pos < c->lo || pos > c->pos)
-  {
-    df_cursor_reset(c, pos, next_gen);
-    return false;
-  }
-  int64_t lo = (int64_t)c->lo;
-  const int64_t wrap = (int64_t)c->hi - (int64_t)ring;
-  if (wrap > lo)
-    lo = wrap;
-  if (lo > (int64_t)pos)
-    lo = (int64_t)pos;
-  c->lo = (int32_t)lo;
-  c->pos = pos;
-  c->hi = pos;
-  if (c->lo == c->pos)
-    c->seed_gen = 0;
-  c->gen = next_gen;
-  return c->lo < c->pos;
+  const int64_t want = pos > (int32_t)window ? (int64_t)pos - (int64_t)window : 0;
+  int64_t have = (int64_t)c->hi - (int64_t)ring > (int64_t)c->lo ? (int64_t)c->hi - (int64_t)ring : (int64_t)c->lo;
+  if (have > pos || c->pos < pos)
+    have = pos;
+  return have > want ? (uint32_t)(have - want) : 0u;
 }
 
 #endif

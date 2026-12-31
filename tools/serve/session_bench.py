@@ -2,11 +2,11 @@
 """tools/serve/session_bench.py - a recorded agent session replayed through a pack's osmos-api, step by step.
 
     python3 tools/serve/session_bench.py --config ~/Models/osmos/<pack> [--fixture recorded.json] \\
-        [--api bin/osmos-api] [--max-tokens 192] [--steps 0] [--fast] [--twice] [--plain] [--sampled] \\
+        [--api bin/osmos-api] [--max-tokens 192] [--steps 0] [--fast] [--twice] [--plain] [--swapped] [--sampled] \\
         [--answers OUT.json] [--against BASE.json]
 
 Each step replays the recorded prompt prefix and verifies answer parsing, prefix reuse, and full bit-exactness
-(including reasoning_content, content, and tool calls) across --twice, --plain, and --against.
+(including reasoning_content, content, and tool calls) across --twice, --plain, --swapped, and --against.
 """
 import argparse
 import json
@@ -24,6 +24,8 @@ import bench_text  # noqa: E402
 from drive import gpu_mib, install_signal_cleanup, load_pack_config, pct  # noqa: E402
 
 SEED = 180  # --sampled: step i draws under seed SEED + i
+OTHER = [{"role": "user", "content": "Count from one to forty in words."}]  # --swapped: the conversation in between
+SLOT_MIN = 1024  # osmos-serve's --slot-min default: a shorter conversation is not kept, so not swapped here
 
 
 class Api:
@@ -82,6 +84,13 @@ class Api:
                     pass
             time.sleep(0.5)
         sys.exit("session_bench: osmos-api not ready in 30 minutes")
+
+    def drafts(self):
+        """The server's drafted tokens so far: accepted, proposed."""
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/metrics", timeout=30) as r:
+            m = dict(x.rsplit(" ", 1) for x in r.read().decode().splitlines() if x and x[0] != "#")
+        return [int(sum(float(v) for k, v in m.items() if k.split("{")[0] == f"vllm:spec_decode_num_{w}_tokens_total"))
+                for w in ("accepted", "draft")]
 
     def step(self, body):
         req = urllib.request.Request(
@@ -167,12 +176,15 @@ def answers_match(cur_json, old_json):
     return False
 
 
-def replay(fx, api, max_tokens, steps, sampled):
+def replay(fx, api, max_tokens, steps, sampled, swapped=False):
     rows, held = [], 0
     for i, at in enumerate(steps):
+        if swapped and held >= SLOT_MIN:
+            api.step({"messages": OTHER, "max_tokens": 32, "temperature": 0, "stream": True})
         how = {"seed": SEED + i} if sampled else {"temperature": 0}
         body = {"messages": fx["messages"][:at], "tools": fx["tools"], "max_tokens": max_tokens, **how,
                 "stream": True, "stream_options": {"include_usage": True}, **fx.get("request", {})}
+        d0 = api.drafts()
         out, first, total, usage, t = api.step(body)
         before = last_call(fx["messages"][:at])
         repeat = any((c["name"], c["arguments"]) == before for c in out["calls"].values())
@@ -182,7 +194,7 @@ def replay(fx, api, max_tokens, steps, sampled):
             "step": i, "prompt": prompt, "cached": cached, "new": prompt - cached, "held": held,
             "continued": i == 0 or cached + 1 >= held, "first": first, "total": total, "finish": out["finish"],
             "parsed": parsed(out), "calls": [c["name"] for c in out["calls"].values()],
-            "decode_tps": t.get("predicted_per_second", 0), "repeat": repeat,
+            "decode_tps": t.get("predicted_per_second", 0), "drafts": [b - a for a, b in zip(d0, api.drafts())], "repeat": repeat,
             "answer": json.dumps([out["reasoning"], out["content"], sorted(out["calls"].items())]),
         })
         held = prompt
@@ -227,6 +239,8 @@ def main():
     ap.add_argument("--fast", action="store_true", help="fast regression preset (first 8 steps)")
     ap.add_argument("--twice", action="store_true", help="a second replay: every step's answer the same")
     ap.add_argument("--plain", action="store_true", help="a second replay drafter off: every step's answer the same")
+    ap.add_argument("--swapped", action="store_true",
+                    help="a second replay on one lane, another conversation between steps: the same answers and drafts")
     ap.add_argument("--sampled", action="store_true", help="the pack's own sampling under a fixed seed a step")
     ap.add_argument("--log", default=None, help="optional explicit osmos-api log path")
     ap.add_argument("--answers", help="each run's answers saved here (JSON: run -> step -> answer)")
@@ -253,7 +267,8 @@ def main():
     print(f"session_bench: {fx['source']} - {len(steps)} steps{' (fast)' if a.fast else ''}, {a.config}"
           + (f" with {a.pack}'s settings {settings}" if a.pack else "")
           + (f"; sampled (the pack's settings, seed {SEED} + step)" if a.sampled else "; greedy"))
-    runs = [("replay", False)] + ([("again", False)] if a.twice else []) + ([("plain", True)] if a.plain else [])
+    runs = ([("replay", False)] + ([("again", False)] if a.twice else []) + ([("plain", True)] if a.plain else [])
+            + ([("swapped", False)] if a.swapped else []))
     base = None
     if a.against:
         with open(a.against, encoding="utf-8") as f:
@@ -263,10 +278,11 @@ def main():
     for name, plain in runs:
         print(f"{name}:")
         run_log = f"{a.log}.{name}" if a.log and len(runs) > 1 else a.log
-        with Api(a.api, a.config, a.port, plain, run_log, settings) as api:
+        with Api(a.api, a.config, a.port, plain, run_log,
+                 dict(settings, parallel=1) if name == "swapped" else settings) as api:
             api.wait_ready()
             mem0, t0 = gpu_mib(), time.monotonic()
-            rows = replay(fx, api, a.max_tokens, steps, a.sampled)
+            rows = replay(fx, api, a.max_tokens, steps, a.sampled, name == "swapped")
             mem1 = gpu_mib()
         report(rows, time.monotonic() - t0, mem0, mem1)
         results[name] = rows
@@ -275,11 +291,17 @@ def main():
         if lost:
             print(f"  CONVERSATION READ AGAIN at steps {lost}: its prompt's point not kept or not taken")
             ok = False
-    for name in ("again", "plain"):
+    for name in ("again", "plain", "swapped"):
         if name in results:
             same = sum(x["answer"] == y["answer"] for x, y in zip(results["replay"], results[name]))
             print(f"  {name}: {same} of {len(steps)} steps the same answer as the replay's")
             ok &= same == len(steps)
+            if name != "plain":
+                diff = [f"{y['step']}: {'/'.join(map(str, x['drafts']))} -> {'/'.join(map(str, y['drafts']))}"
+                        for x, y in zip(results["replay"], results[name]) if x["drafts"] != y["drafts"]]
+                print(f"  {name}: {len(steps) - len(diff)} of {len(steps)} steps the same drafts, accepted of drafted"
+                      + (f" (differ: {'; '.join(diff[:8])})" if diff else ""))
+                ok &= not diff
     if base is not None:
         was = base.get("replay", [])
         diff = [r["step"] for r, w in zip(results["replay"], was) if not answers_match(r["answer"], w)]
@@ -297,7 +319,7 @@ def main():
                        "answer_version": 2,
                        **{k: [r["answer"] for r in v] for k, v in results.items()}}, f, indent=0)
         print(f"  answers saved: {a.answers}")
-    print("every step answered, parsed and continued" + (" and as asked" if a.against or a.twice or a.plain else "")
+    print("every step answered, parsed and continued" + (" and as asked" if a.against or a.twice or a.plain or a.swapped else "")
           + ("" if ok else " - NOT ALL (see above)"))
     return 0 if ok else 1
 

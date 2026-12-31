@@ -285,6 +285,13 @@ static Point *furthest_point(Conv *c, uint32_t k)
   return a >= b ? &c->prompt : &c->user;
 }
 
+/* where a rollback to k costs the drafter rows a point near under k holds: that point's tokens (0: roll back) */
+static uint32_t draft_point(const Conv *c, uint32_t k)
+{
+  const uint32_t a = c->prompt.n <= k ? c->prompt.n : 0, b = c->user.n <= k ? c->user.n : 0, at = a >= b ? a : b;
+  return at && k - at <= SERVE_DRAFT_REREAD && k - at < oseq_draft_lost(c->s, c->held.n - k) ? at : 0;
+}
+
 bool conv_drops_prompt(const Conv *c, uint32_t k)
 {
   const uint32_t cut = c->held.n > k ? c->held.n - k : 0;
@@ -301,8 +308,13 @@ uint32_t conv_reach(const Conv *c, const Server *sv, const int32_t *p, uint32_t 
   const Ids held = {c->held.v, held_n, 0};
   const uint32_t k = common(&held, p, n - 1);
   const uint32_t reach = held.n == c->held.n ? oseq_reach(c->s) : 0;
-  if (k == held.n || held.n - k <= reach)
+  if (k == held.n)
     return k;
+  if (held.n - k <= reach)
+  {
+    const uint32_t at = draft_point(c, k);
+    return at ? at : k;
+  }
   const uint32_t a = c->prompt.n <= k ? c->prompt.n : 0, b = c->user.n <= k ? c->user.n : 0;
   return a >= b ? a : b;
 }
@@ -362,6 +374,7 @@ bool conv_continue_match(Conv *c, const Server *sv, const int32_t *p, uint32_t n
   enum { LOC_NONE, LOC_HELD, LOC_ROLL, LOC_POINT } loc = LOC_NONE;
   Point *pt = NULL;
   uint32_t local = 0;
+  bool drops = false; /* a cut into the held prompt: kept in a slot first */
   if (c->no_cache)
     ;
   else if (k == held_n && k)
@@ -372,7 +385,12 @@ bool conv_continue_match(Conv *c, const Server *sv, const int32_t *p, uint32_t n
       loc = LOC_HELD, local = k;
   }
   else if (!need_back && k && held_n - k <= oseq_reach(c->s))
+  {
     loc = LOC_ROLL, local = k;
+    drops = conv_drops_prompt(c, k);
+    if (draft_point(c, k))
+      loc = LOC_POINT, pt = furthest_point(c, k), local = pt->n;
+  }
   else if ((pt = furthest_point(c, k)) != NULL)
     loc = LOC_POINT, local = pt->n;
 
@@ -390,7 +408,7 @@ bool conv_continue_match(Conv *c, const Server *sv, const int32_t *p, uint32_t n
   {
     if (loc == LOC_HELD)
       return share_from(c, sv, p, n, k_share), c->via = "held", true;
-    if (loc == LOC_ROLL && conv_drops_prompt(c, k))
+    if (drops)
       conv_set_aside(c, sv);
     if (loc == LOC_ROLL && oseq_rollback(c->s, c->held.n - k))
     {

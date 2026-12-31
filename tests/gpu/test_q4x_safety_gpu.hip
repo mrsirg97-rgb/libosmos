@@ -463,30 +463,41 @@ static void check_dflash_mark_ring() {
     for (int i = 0; i < n_hi; i++) CHECK(d_hi[i] >= 0 && d_hi[i] < Q4X_DF_VOCAB);
   }
 
-  // Loading the same mark a second time (stale df_gen after prior rewind) must fail closed (reset ring)
+  // The same mark a second time: its rows come with it, so the same drafts again
   CHECK(oseq_mark_load(s_mk, mk.data(), mk.size(), err));
-  CHECK(q_mk->df.lo == (int32_t)P && q_mk->df.pos == (int32_t)P);
+  CHECK(q_mk->df.lo == 0 && q_mk->df.pos == (int32_t)P);
+  CHECK(oseq_draft_all(&s_mk, &y0, 1, 0.0f, 0.0f, &d_mk, &c_mk, &n_mk, err));
+  CHECK(n_mk == n_ref && std::memcmp(c_ref, c_mk, (size_t)n_ref * sizeof(float)) == 0);
+  df_cursor_reset(&((Q4xSeq*)oseq_impl(s_mk))->df, (int32_t)P, ++q_mk->f->df_gen_next);
   // Mutation check: with the ring wiped (no context), drafter confidences differ from the preserved-ring run
   CHECK(oseq_draft_all(&s_mk, &y0, 1, 0.0f, 0.0f, &d_wiped, &c_wiped, &n_wiped, err));
   CHECK(n_wiped == n_ref && std::memcmp(c_ref, c_wiped, (size_t)n_ref * sizeof(float)) != 0);
 
-  // Explicit rollback past seeded tokens invalidates earlier marks taken before the rollback
+  // A mark taken before a rollback under it, another branch seeded over its rows since: the mark's own rows again
   CHECK(oseq_reset(s_mk, err));
   std::vector<OsmosSeq*> svec64(64, s_mk);
   CHECK(osmos_read(e, svec64.data(), prompt.data(), 64, err) && oseq_seed(s_mk, 0, 64, err));
-  CHECK(oseq_mark_save(s_mk, mk.data(), mk.size(), err));
+  std::vector<uint8_t> mk64(oseq_mark_bytes(s_mk));
+  CHECK(!mk64.empty() && oseq_mark_save(s_mk, mk64.data(), mk64.size(), err));
+  int32_t d_64[OSMOS_MAX_BLOCK] = {}, d_64b[OSMOS_MAX_BLOCK] = {};
+  float c_64[OSMOS_MAX_BLOCK] = {}, c_64b[OSMOS_MAX_BLOCK] = {};
+  int n_64 = 0, n_64b = 0;
+  CHECK(oseq_draft_all(&s_mk, &y0, 1, 0.0f, 0.0f, &d_64, &c_64, &n_64, err));
   CHECK(oseq_rollback(s_mk, 4));
   std::vector<int32_t> alt(8, 2048);
   std::vector<OsmosSeq*> svec8(8, s_mk);
   CHECK(osmos_batch(e, svec8.data(), alt.data(), 8, err) && oseq_seed(s_mk, 60, 68, err));
-  CHECK(oseq_mark_load(s_mk, mk.data(), mk.size(), err));
-  CHECK(q_mk->df.lo == 64 && q_mk->df.pos == 64);
+  CHECK(oseq_mark_load(s_mk, mk64.data(), mk64.size(), err));
+  CHECK(q_mk->df.lo == 0 && q_mk->df.pos == 64);
+  CHECK(oseq_draft_all(&s_mk, &y0, 1, 0.0f, 0.0f, &d_64b, &c_64b, &n_64b, err));
+  CHECK(n_64 > 0 && n_64b == n_64 && std::memcmp(c_64, c_64b, (size_t)n_64 * sizeof(float)) == 0);
 
   // 0.37.1: osmos_can_mark_back + oseq_mark_save_back(1) with DFlash2 (P=128 > MROPE_RING)
   CHECK(osmos_can_mark_back(e));
   CHECK(oseq_reset(s_mk, err));
   CHECK(osmos_read(e, svec_mk.data(), prompt.data(), P, err) && oseq_seed(s_mk, 0, (int32_t)(P - 1), err));
-  CHECK(oseq_mark_save_back(s_mk, 1u, mk.data(), mk.size(), err));
+  mk.resize(oseq_mark_bytes_back(s_mk, 1u));
+  CHECK(!mk.empty() && oseq_mark_save_back(s_mk, 1u, mk.data(), mk.size(), err));
   CHECK(oseq_seed(s_mk, (int32_t)(P - 1), (int32_t)P, err));
   CHECK(oseq_draft_all(&s_mk, &y0, 1, 0.0f, 0.0f, &d_mk, &c_mk, &n_mk, err));
   CHECK(n_mk == n_ref && std::memcmp(d_ref, d_mk, (size_t)n_ref * 4) == 0 &&

@@ -8,6 +8,7 @@
 #include <hip/hip_runtime_api.h>
 
 #include "lfm3_impl.h"
+#include "osmos/dflash/dflash_state.h"
 #include "osmos/err.h"
 #include "osmos/gpu/calib_tap.h"
 #include "osmos/gpu/mv.h"
@@ -17,7 +18,6 @@
 #include "osmos/model/qtype.h"
 #include "osmos/run/gpu.h"
 
-#define STATE_VERSION 2u
 #define LFM3_ID_NPU_TAG 0x4e50553200000000ull  /* "NPU2" identity salt */
 #define LFM3_ID_W4A4_TAG 0x5734413400000001ull /* "W4A4" identity salt */
 
@@ -284,7 +284,7 @@ static bool head_q8(Lfm3Forward *f, char *err)
 static uint64_t compute_identity(const Lfm3Forward *f)
 {
   const Lfm3Geometry *g = &f->w->geo;
-  uint64_t h = fnv_u64(STATE_VERSION, FNV_SEED);
+  uint64_t h = fnv_u64(LFM3_STATE_VERSION, FNV_SEED);
   h = fnv_u64((uint64_t)g->n_layers, h);
   h = fnv_u64((uint64_t)g->n_embd, h);
   h = fnv_u64((uint64_t)g->n_ff, h);
@@ -525,6 +525,7 @@ Lfm3Forward *lfm3_forward_create(const Lfm3Weights *w, const Lfm3Options *o, cha
   if (!ok)
     return lfm3_forward_destroy(f), (err && !*err ? osmos_fail(err, "the forward not made") : false), NULL;
   f->identity = compute_identity(f);
+  f->df_id = df_state_identity(f->df, f->df ? (uint32_t)f->df->geo.window : 0u, f->df_ring);
   return f;
 }
 

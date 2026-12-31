@@ -1,5 +1,35 @@
 # Changelog
 
+## [0.39.3]: A Conversation Keeps Its Drafter's Context Across Rewinds and Slot Swaps (Muse-Glimmer-1.5, Inkling 2 Mini, MiniCPM5, `osmos1.7b`, Qwen4 DFlash2)
+
+Found while looking into [#193](https://github.com/mrsirg97-rgb/libosmos/issues/193) (thanks to `@kamjin3086`, whose measurements of Muse-Glimmer-1.5's draft acceptance pointed us here). That report's 2–3% on a fresh long prompt did not reproduce in our runs; what did is a drafter losing its context when a conversation goes back or is swapped out. The tokens were always right, only drafting slowed down.
+
+- **The bug:** a drafter reads a ring of the conversation's recent rows. A slot did not save them, a prompt's point did not either, and a long reply wrote over them. So the same prompt asked again, a client that drops the last reply or its thinking, and a conversation loaded from a slot all drafted from little or no context until enough new tokens were read. `0.38.7` fixed the permanent form of this on Muse at `prefill_step >= 16384`.
+- **The fix (`include/osmos/dflash/dflash_state.h`, `src/dflash/hip_dflash_state.c`, `src/ink2/hip_ink2_mtp_state.c`):** slots and points carry the drafter's rows. One shared implementation for DFlash2 and DSpark in `mg`, `mc5`, `lfm3`, `ink2` and `q4x`, and the same for Inkling's MTP head. A slot saved with another drafter is refused and the prompt read again.
+- **Going back (`tools/serve/conv.c`):** where a plain rollback would cost the drafter more rows than a point at most 256 tokens under it would read again, the server goes back to the point (`oseq_draft_lost`). Muse now also keeps its point one token before the prompt's end, so the same prompt asked again after a swap no longer reads all of it: `12.5 s → 0.14 s` at 8K tokens.
+
+Drafted code on Strix Halo (`140W`), the tokens the same in every row:
+
+| Pack | Case | `0.39.2` | `0.39.3` | Read fresh, or never swapped |
+|---|---|---:|---:|---:|
+| Muse-Glimmer-1.5 | same prompt after a 2,300-token reply | `41` | **`97`** | `96` |
+| MiniCPM5 | same prompt after a reply | `119` | **`161`** | `161` |
+| MiniCPM5 | loaded from a slot | `114` | **`187`** | `187` |
+| Inkling 2 Mini (MTP) | same prompt after a 1,000-token reply | `43` | **`62`** | `61` |
+| Inkling 2 Mini (MTP) | loaded from a slot | `47` | **`72`** | `72` |
+| Qwen4 35B (DFlash2) | same prompt after a 1,000-token reply | `52` | **`61`** | `60` |
+
+DeepSeek V4.1, Hy4.1-Flash, NemoChonk Nano and Qwen4's MTP head already kept their context: the same drafts before and after.
+
+**What it costs:** `0–6 ms` more to a turn's first token and `5–18 ms` to a slot swap (8K tokens held). A slot's state and a point each grow by at most `40 MiB` (Muse, MiniCPM5, Inkling DFlash2), `20 MiB` (`osmos1.7b`) or `10 MiB` (Qwen4 DFlash2). Inkling's MTP head has a layer that reads every position, so with it a slot grows with the conversation: `43 MiB` at 8.9K tokens (`287 → 330 MiB`), its points by `8 MiB`. All of it in the RAM and folder slots and points already use; no more GPU memory.
+
+**Upgrading:** slots of these five families saved by an earlier version are not used, so each conversation is read once more.
+
+### Tests
+
+- `tests/gpu/test_engine_drafter_gpu.hip`: drafts and confidences bit for bit after a slot load and after going back, for six drafters at three lengths. `tests/gpu/test_df_state_gpu.hip`: what is refused.
+- `session_bench.py --swapped`: another conversation between steps, then the same answers **and the same accepted / drafted counts**. The earlier checks compared tokens alone, which this bug never changed.
+
 ## [0.39.2]: Strix Halo Low-Power & Multi-Stream Efficiency Pass Across All 8 Families — Zero-Spill HIP Kernels, LFM3 Drafted `+17–18%` at `S=4/8`, Conversation Reuse Fixes, Reproducible Benchmarks & Split `140W` / `70W` Tables
 
 HIP (`gfx1151`) low-power and multi-stream efficiency release targeting kernel register spills, narrow-batch SwiGLU fusion, launch overhead, stream overlap, and multi-lane drafting efficiency across all 8 `libosmos` model families. The new kernels are HIP only. Shared `hy4`, `ds4` and `m5` code that CUDA also runs did change (`hy4`'s `s2` overlap, `ds4`'s `fwd_mat_group` and VRAM reserve, `m5`'s 16-row screen cap). **100% 0-ULP bit-exact parity** holds across stream counts (`S=1/2/4/8`), `plain == drafted`, `140W == 70W`, and `v0.39.1` reference hashes (`0` token diffs, `0` leaked GPU bytes).

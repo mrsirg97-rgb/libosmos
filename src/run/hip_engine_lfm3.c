@@ -253,4 +253,5 @@ const OsmosFamily osmos_lfm3 = {
     NULL,
     NULL,
     NULL,
+    NULL,
 };

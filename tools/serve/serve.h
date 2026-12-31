@@ -17,6 +17,7 @@
 #define SERVE_MAX_EOS 16
 #define SERVE_PATH_CAP PATH_MAX
 #define SERVE_GIB ((double)(1ull << 30))
+#define SERVE_DRAFT_REREAD 256u /* tokens read again at most to go back to a point for its drafter's context */
 #define SERVE_READ_POINT 16384u /* tokens between a long read's points: what a cancel reads again, and a step at most */
 #define SERVE_IMG_BYTES_MAX (2048ull << 20) /* staged IMG rows at most, all clients: 19 of Muse's largest (4096 x 6656 F32) */
 #define SERVE_GRAM_BYTES_MAX (16ull << 20)  /* staged GRAMMAR IR bytes at most across all pending clients */

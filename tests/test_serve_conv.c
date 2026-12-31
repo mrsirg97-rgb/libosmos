@@ -121,6 +121,8 @@ uint32_t oseq_reach(const OsmosSeq *s)
   return g_reach;
 }
 
+static uint32_t g_draft_lost = 0; /* what any rollback costs the fake drafter */
+uint32_t oseq_draft_lost(const OsmosSeq *s, uint32_t n) { return (void)s, n ? g_draft_lost : 0; }
 int32_t oseq_position(const OsmosSeq *s) { return s ? s->pos : -1; }
 uint64_t oseq_state_bytes(const OsmosSeq *s) { return (void)s, sizeof(int32_t) * 3; }
 uint64_t oseq_mark_bytes(const OsmosSeq *s) { return (void)s, sizeof(int32_t) * 3; }
@@ -1045,6 +1047,30 @@ int main(void)
     assert(conv_drops_prompt(&r, 40));
     assert(conv_continue(&r, &v20, b, 80) && r.held.n == 40 && r.s->pos == 40 && !strcmp(r.via, "rollback"));
     assert(slots_find(s20, a, 80, 40, &len) >= 0 && len == 80);
+
+    /* a rollback that costs the drafter its context: back to the point under it, its rows with it; not where the
+       tokens to read again are as many as the rows lost, or past SERVE_DRAFT_REREAD, or no point is under the cut */
+    int32_t d20[600], e20[600];
+    for (int t = 0; t < 600; t++)
+      d20[t] = 70000 + t, e20[t] = d20[t];
+    g_reach = 600, g_draft_lost = 2048;
+    assert(conv_restart(&r, &v20) && conv_continue(&r, &v20, d20, 100));
+    assert(conv_read(&r, &v20, G(d20), 100, 100, 0, false, &row) && r.prompt.n == 100);
+    for (int t = 100; t < 500; t++)
+      append_decoded(&r, d20[t]);
+    e20[110] = 1;
+    assert(conv_continue(&r, &v20, e20, 600) && r.held.n == 100 && r.s->pos == 100 && !strcmp(r.via, "prompt-point"));
+    for (int t = 100; t < 500; t++)
+      append_decoded(&r, d20[t]);
+    g_draft_lost = 10;
+    assert(conv_continue(&r, &v20, e20, 600) && r.held.n == 110 && !strcmp(r.via, "rollback"));
+    for (int t = 110; t < 500; t++)
+      append_decoded(&r, d20[t]);
+    e20[110] = d20[110], e20[101 + SERVE_DRAFT_REREAD] = 1, g_draft_lost = 2048;
+    assert(conv_continue(&r, &v20, e20, 600) && r.held.n == 101 + SERVE_DRAFT_REREAD && !strcmp(r.via, "rollback"));
+    e20[60] = 1;
+    assert(conv_continue(&r, &v20, e20, 600) && r.held.n == 60 && !strcmp(r.via, "rollback"));
+    g_draft_lost = 0, g_reach = 100;
 
     /* a cut past the reach is no rollback */
     g_reach = 20;

@@ -205,6 +205,7 @@ struct Q4xForward
   const Q4xDflash *df; /* or NULL */
   void **df_dev;       /* its tensors' bytes on the device (its file's table) */
   uint32_t df_ring;    /* a sequence's drafter rings' rows: the drafter's window and Q4X_SLOTS (max_ctx at most) */
+  uint64_t df_id;      /* df_state_identity: 0 without a DFlash2 drafter */
   uint32_t df_vocab;   /* DFlash2 shortlist vocab rows scored by the head (valid_vocab when o->df_vocab == 0) */
   uint64_t df_gen_next; /* monotonic per-forward lineage counter for sequence DFlash2 ring preservation across marks */
   Q4xDfBuf d;

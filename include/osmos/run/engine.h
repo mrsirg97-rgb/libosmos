@@ -274,6 +274,7 @@ bool oseq_reset(OsmosSeq *s, char err[OSMOS_ERR]);
 bool oseq_prompt(OsmosSeq *s, uint32_t end);
 bool oseq_rollback(OsmosSeq *s, uint32_t n);
 uint32_t oseq_reach(const OsmosSeq *s);
+uint32_t oseq_draft_lost(const OsmosSeq *s, uint32_t n);
 int32_t oseq_position(const OsmosSeq *s);
 uint32_t oseq_pages(const OsmosSeq *s);
 uint64_t oseq_state_bytes(const OsmosSeq *s);
@@ -385,7 +386,8 @@ oseq_create .. oseq_load
   logit reads; false for an end that would read what it skipped, told a farther one), oseq_rollback (its last n tokens dropped: n at most oseq_reach), oseq_reach (how far back a rollback
   can go now: a cache a position indexes reaches SEQ_MAX_BACK; a recurrent state, the snapshots it holds), its saved
   state's bytes, save and load (load refuses another identity, size or a damaged state - the sequence then empty,
-  position 0, never part one conversation and part another). oseq_save_to / oseq_load_from: the same bytes in
+  position 0, never part one conversation and part another). oseq_draft_lost: the rows of its context the drafter
+  would be short of after a rollback of n - overwritten since; a mark brings them back (0: none, or no drafter). oseq_save_to / oseq_load_from: the same bytes in
   pieces of at most STATE_CHUNK (osmos/model/state_io.h) - a state of any size through that much host memory;
   oseq_save / oseq_load are them over one buffer.
 
@@ -393,7 +395,7 @@ oseq_mark_bytes .. oseq_mark_load
   a point the sequence goes back to (osmos-serve's prompt ends): the sequence as oseq_load would leave it, for
   as long as it holds the same tokens below the mark's position - no load, reset or rollback under it since; the
   caller keeps the tokens. a family's mark is its whole state (DeepSeek's), or the part a later token changes (Qwen's:
-  its recurrent layers' states and rings, one size at any position). load refuses a mark past
+  its recurrent layers' states and rings), its drafter's rows with it. load refuses a mark past
   the position or not its size.
 
 osmos_block, oseq_seed, oseq_seed_all, oseq_draft, oseq_draft_all

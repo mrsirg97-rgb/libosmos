@@ -7,6 +7,7 @@
 #include <hip/hip_runtime_api.h>
 
 #include "mg_impl.h"
+#include "osmos/dflash/dflash_state.h"
 #include "osmos/err.h"
 #include "osmos/gpu/ops.h"
 #include "osmos/gpu/q4x_ops.h"
@@ -24,7 +25,7 @@ static uint64_t compute_identity(const MgForward *f)
       (uint64_t)g->rope_dim, (uint64_t)g->window,   (uint64_t)g->n_swa,      (uint64_t)g->n_global,
       (uint64_t)f->kv_type,  (uint64_t)(f->int4 ? (f->w4a8 ? 3u : 2u) : f->w4a8 ? 1u : 0u),
   };
-  uint64_t h = fnv(fields, sizeof fields, FNV_SEED);
+  uint64_t h = fnv(fields, sizeof fields, fnv_u64(MG_STATE_VER, FNV_SEED));
   uint32_t fb[5];
   memcpy(&fb[0], &g->rms_eps, 4);
   memcpy(&fb[1], &g->post_norm_eps, 4);
@@ -355,6 +356,7 @@ MgForward *mg_forward_create(const MgWeights *w, const MgOptions *o, char err[OS
   if (ok)
   {
     f->identity = compute_identity(f);
+    f->df_id = df_state_identity(f->df, f->df_window, f->df_ring);
     f->fixed_bytes = gpu_table_bytes_dq(w->model, f->dev, f->in_fq4, f->dq_m) + f->bufs.bytes + f->d.bufs.bytes +
                      f->df_bytes + f->ad.bytes;
   }

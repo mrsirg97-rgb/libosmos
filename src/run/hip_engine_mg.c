@@ -242,6 +242,14 @@ static void e_tap(void *p, OsmosTapFn fn, void *ctx)
   mg_forward_tap(e->f, fn ? mg_tap_wrap : NULL, fn ? e : NULL);
 }
 
+static bool e_can_mark_back(const void *p) { return (void)p, true; }
+static uint64_t s_mark_bytes_back(const void *s, uint32_t back) { return mg_seq_mark_bytes_back(s, back); }
+static bool s_mark_save_back(const void *s, uint32_t back, void *out, uint64_t bytes, char err[OSMOS_ERR])
+{
+  return mg_seq_mark_save_back(s, back, out, bytes, err);
+}
+static uint32_t s_draft_lost(const void *s, uint32_t n) { return mg_seq_draft_lost(s, n); }
+
 const OsmosFamily osmos_mg = {
     "muse-glimmer",
     OSMOS_TAKES_DRAFTER | OSMOS_TAKES_KV_Q8 | OSMOS_TAKES_VISION | OSMOS_TAKES_INT4,
@@ -282,7 +290,8 @@ const OsmosFamily osmos_mg = {
     e_seed_window,
     e_calib_register,
     e_tap,
-    NULL,
-    NULL,
-    NULL,
+    e_can_mark_back,
+    s_mark_save_back,
+    s_mark_bytes_back,
+    s_draft_lost,
 };

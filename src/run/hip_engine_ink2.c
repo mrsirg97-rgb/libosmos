@@ -348,4 +348,5 @@ const OsmosFamily osmos_ink2 = {
     NULL,
     NULL,
     NULL,
+    NULL,
 };

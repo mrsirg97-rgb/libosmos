@@ -265,6 +265,7 @@ bool oseq_rollback(OsmosSeq *s, uint32_t n)
 }
 
 uint32_t oseq_reach(const OsmosSeq *s) { return s ? s->reach : 0; }
+uint32_t oseq_draft_lost(const OsmosSeq *s, uint32_t n) { return (void)s, (void)n, 0; }
 int32_t oseq_position(const OsmosSeq *s) { return s ? s->pos : -1; }
 uint32_t oseq_pages(const OsmosSeq *s) { return s ? s->pages : 0; }
 uint64_t oseq_state_bytes(const OsmosSeq *s) { return (void)s, sizeof(int32_t); }

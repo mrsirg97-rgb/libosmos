@@ -34,6 +34,8 @@
 #define MC5_ATT_X16_DECODE 64
 #define MC5_W4_SIDE_TOKENS 64u /* max tokens for overlapped W4A4 shared-expert s2 side stream (scratch cap) */
 
+#define MC5_STATE_VERSION 2u /* in the header and the identity: raise it with the state's layout */
+
 struct Mc5Forward
 {
   OsmosLedger *ledger; /* borrowed (Mc5Options'): every allocation of the forward, its sequences and its drafter */
@@ -122,6 +124,7 @@ struct Mc5Forward
   float *taps;
   int tap_of[MC5_MAX_LAYERS];
   uint32_t df_ring, df_window;
+  uint64_t df_id; /* df_state_identity: 0 without a drafter */
   uint64_t df_bytes; /* actual device bytes of the drafter's tensors (BF16 or Q8_0) */
   int32_t *df_overflow, *df_pin_overflow; /* coherent mapped */
   OverflowFlag df_ovf;

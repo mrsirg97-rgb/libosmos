@@ -324,4 +324,5 @@ const OsmosFamily osmos_ds4 = {
     NULL,
     NULL,
     NULL,
+    NULL,
 };

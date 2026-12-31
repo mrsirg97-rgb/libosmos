@@ -14,6 +14,7 @@
 #include "osmos/gpu/upload.h"
 #include "osmos/gpu/w4a4.h"
 #include "osmos/ink2/forward.h"
+#include "osmos/dflash/dflash_state.h"
 #include "osmos/ink2/mtp.h"
 #include "osmos/mem/experts.h"
 #include "osmos/mem/host_slots.h"
@@ -142,6 +143,7 @@ struct Ink2Forward
   OverflowFlag df_ovf;
   DfOvfTracker df_ovf_tr;
   uint64_t df_gen_next;
+  uint64_t drafter_id; /* the DFlash2 drafter's or the MTP head's df_state_identity (0: none) */
   uint32_t df_ring;
   bool df_all_mm;
   ink2_tap_fn tap;
@@ -330,6 +332,12 @@ uint32_t ink2_mtp_ring_rows(const Ink2Forward *f, int l);
 AttnCoreDesc ink2_mtp_desc(const Ink2Forward *f, int l, uint32_t B);
 bool ink2_mtp_up(Ink2Forward *f, char *err);
 bool ink2_mtp_seq_make(Ink2Seq *s);
+/* the MTP head's context in a saved state or mark (hip_ink2_mtp_state.c), as df_state_*'s */
+uint64_t ink2_mtp_state_identity(const Ink2Mtp *m);
+DfStateHead ink2_mtp_state_fill(const Ink2Seq *s);
+const char *ink2_mtp_state_check(const Ink2Seq *s, const DfStateHead *h, int32_t pos);
+int ink2_mtp_state_parts(const Ink2Seq *s, const DfStateHead *h, int32_t pos, bool is_mark, StatePart *p, int n, int cap);
+void ink2_mtp_state_commit(Ink2Seq *s, const DfStateHead *h, int32_t pos);
 void ink2_mtp_seq_free(Ink2Seq *s);
 bool ink2_mtp_tap(Ink2Forward *f, int slot, const float *x, uint32_t n);
 

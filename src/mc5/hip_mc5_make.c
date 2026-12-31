@@ -11,6 +11,7 @@
 #include <hip/hip_runtime_api.h>
 
 #include "mc5_impl.h"
+#include "osmos/dflash/dflash_state.h"
 #include "osmos/err.h"
 #include "osmos/gpu/calib_tap.h"
 #include "osmos/gpu/ops.h"
@@ -92,7 +93,7 @@ static uint64_t compute_identity(const Mc5Forward *f)
       (uint64_t)g->n_ff,       (uint64_t)g->n_experts, (uint64_t)g->n_used,   (uint64_t)g->ff_exp,
       (uint64_t)g->n_shexp,    (uint64_t)g->native_ctx,
   };
-  uint64_t h = fnv(fields, sizeof fields, FNV_SEED);
+  uint64_t h = fnv(fields, sizeof fields, fnv_u64(MC5_STATE_VERSION, FNV_SEED));
   uint32_t fb[3];
   memcpy(&fb[0], &g->rms_eps, 4);
   memcpy(&fb[1], &g->rope_base, 4);
@@ -297,6 +298,7 @@ Mc5Forward *mc5_forward_create(const Mc5Weights *w, const Mc5Options *o, char er
                                f->d.bufs.bytes + f->df_bytes + f->ex.w4.bytes + f->ad.bytes;
     f->fixed_bytes = (uint64_t)((int64_t)raw_fixed + f->w4_dense_delta);
     f->identity = compute_identity(f);
+    f->df_id = df_state_identity(f->df, f->df_window, f->df_ring);
   }
   if (!ok)
     return mc5_forward_destroy(f), (err && !*err ? osmos_fail(err, "the forward not made") : false), NULL;

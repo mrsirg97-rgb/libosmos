@@ -376,6 +376,7 @@ static bool e_calib_register(const void *p, struct OsmosCalibTap *tap, char err[
 
 static void e_tap(void *p, OsmosTapFn fn, void *ctx) { q4x_forward_tap(((Eng *)p)->f, fn, ctx); }
 static bool e_can_mark_back(const void *p) { return q4x_forward_can_mark_back(((const Eng *)p)->f); }
+static uint64_t s_mark_bytes_back(const void *s, uint32_t back) { return q4x_seq_mark_bytes_back(s, back); }
 static bool s_mark_save_back(const void *s, uint32_t back, void *out, uint64_t bytes, char err[OSMOS_ERR])
 {
   return q4x_seq_mark_save_back(s, back, out, bytes, err);
@@ -406,5 +407,6 @@ const OsmosFamily osmos_q4x = {
     e_tap,
     e_can_mark_back,
     s_mark_save_back,
+    s_mark_bytes_back,
     NULL,
 };
