@@ -109,6 +109,7 @@ static void test_lfm3_draft_widths() {
   ledger_destroy(uni);
 #ifdef __HIP_PLATFORM_AMD__
   CHECK(ml == 2u && by_type[0] == 4u && by_type[1] == 2u && by_type[2] == 2u);
+  CHECK(!dw.on);  // opt-in: its table is the Q4_0 pack's alone
   CHECK(dw.n >= 2u && dw.n <= DRAFT_WIDTHS_MAX && dw.step > 0u && dw.step_us > 0u && dw.base_us > 0u);
   for (uint32_t i = 0; i < dw.n; i++) {
     CHECK(dw.w[i].rows > 0u && dw.w[i].us > 0u);

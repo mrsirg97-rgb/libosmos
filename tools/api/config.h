@@ -39,6 +39,7 @@ typedef struct Config
   char calib[PATH_MAX];
   bool no_draft_depth;
   bool draft_widths;
+  bool no_draft_widths; /* "draft_widths": false */
   unsigned draft_max; /* 0: engine default. Positive limits require a drafter and exclude draft_widths. */
   double draft_cum;   /* 0: engine default, else cumulative confidence floor through 1 */
   char keep[16];

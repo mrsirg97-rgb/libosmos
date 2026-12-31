@@ -189,7 +189,8 @@ void serve_cli_print_help(FILE *out)
         "  --draft-max N              Max drafts per lane per round (0..16; 0=drafter block)\n"
         "  --draft-cum F              Cumulative draft confidence floor in [0, 1] (0=default)\n"
         "  --no-draft-depth           Disable adaptive draft depth gating\n"
-        "  --draft-widths             Size draft rounds to the model's measured verify steps (helps at 4+ streams)\n"
+        "  --draft-widths             Size draft rounds to the model's measured verify steps (Muse: the default)\n"
+        "  --no-draft-widths          Verify every ranked draft, whatever the step\n"
         "  --drafter-feature <feat>   DFlash2 tap feature when absent in GGUF (mean|hc_mixed)\n"
         "  --vision <mmproj>          Native GPU vision projector GGUF\n"
         "  --vision-tokens N          Max merged vision patches per image (default 4096 Qwen & Muse / 3025 Pixtral,\n"
@@ -249,6 +250,7 @@ bool serve_cli_parse(int argc, char **argv, ServeArgs *a, char err[OSMOS_ERR])
       {"--q5k-dense", &a->q5k_dense},
       {"--no-draft-depth", &a->no_draft_depth},
       {"--draft-widths", &a->draft_widths},
+      {"--no-draft-widths", &a->no_draft_widths},
       {"--profile", &a->profile},
       {"--stats", &a->stats},
       {"--no-slots", &a->no_slots},
@@ -356,6 +358,8 @@ bool serve_cli_parse(int argc, char **argv, ServeArgs *a, char err[OSMOS_ERR])
   if (!serve_parse_num(draft_cum_s, 0.0, 0.0, 1.0, &dc) || (dc > 0.0 && (float)dc < FLT_MIN))
     return osmos_fail(err, "--draft-cum '%s': cumulative confidence floor in [0, 1] (0: default)", draft_cum_s);
   a->draft_cum = (float)dc;
+  if (a->draft_widths && a->no_draft_widths)
+    return osmos_fail(err, "--draft-widths and --no-draft-widths cannot be combined");
   if (a->draft_widths && !a->dspark)
     return osmos_fail(err, "--draft-widths requires --dspark / --drafter");
   if (a->draft_widths && (a->draft_max || a->draft_cum > 0.0f))

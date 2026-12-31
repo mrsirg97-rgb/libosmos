@@ -155,6 +155,21 @@ def driver(sys_root="/sys", header="/opt/rocm/include/rocm-core/rocm_version.h")
     return OK, f"amdgpu loaded, kernel {os.uname().release}, ROCm {v or '(no rocm_version.h under /opt/rocm)'}"
 
 
+def compiler(rocm_dir=None, exists=os.path.exists, versions=host.hipcc_versions):
+    """the hipcc a build here would run ($ROCM's): too old a clang fails, HIP under the README's a note"""
+    hipcc = os.path.join(rocm_dir or host.ROCM, host.TOOLS["hipcc"])
+    if not exists(hipcc):
+        return NOTE, f"no {hipcc}: a build needs {host.FIX['hipcc']}"
+    hip, clang = versions(hipcc)
+    ok, why = host.clang_ok(hipcc, clang)
+    if not ok:
+        return FAIL, why
+    least = ".".join(map(str, host.HIP_MIN))
+    if hip is None or hip < host.HIP_MIN:
+        return NOTE, f"{why}, HIP {'.'.join(map(str, hip)) if hip else 'unknown'}: use HIP {least} or newer (README, Setup)"
+    return OK, f"{why}, HIP {'.'.join(map(str, hip))}"
+
+
 def is_linux_7_4(release):
     """True for Linux 7.4.* (upstream amdxdna regression df4d5352063a -> -EFAULT on imported dma-bufs until e32e83a6c5ec)."""
     return bool(release) and (release == "7.4" or release.startswith(("7.4.", "7.4-")))
@@ -175,7 +190,7 @@ def npu(release=None, devices=None, libs=None, header="/usr/include/xrt/xrt_kern
 def run(models):
     """every check in order: host.py's (ok or FAIL), then these"""
     checks = [(OK if ok else FAIL, why) for ok, why in (host.gpu(), host.gpu_memory())]
-    checks += [driver(), power(), memory(), tmp(), direct(models), ssd(models), network()]
+    checks += [driver(), compiler(), power(), memory(), tmp(), direct(models), ssd(models), network()]
     tl = host.tools(True, True)
     checks.append((OK if tl[0] else NOTE, tl[1]))
     checks.append(npu())

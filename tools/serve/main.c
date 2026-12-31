@@ -415,8 +415,8 @@ int main(int argc, char **argv)
       rc = die("--draft-widths: this model has no measured verify steps on this GPU with these settings");
       goto cleanup;
     }
-    if (a.draft_widths)
-      sv.draft_widths = kst.draft_widths;
+    sv.draft_widths = draft_widths_pick(&kst.draft_widths, a.draft_widths, a.no_draft_widths,
+                                        a.draft_max || a.draft_cum > 0.0f);
     if (sv.draft_max_lanes && !sv.draft_max && sv.draft_cum == 0.0f)
       out("NOTE draft-skip: >%u active lanes (override with --draft-max or --draft-cum)\n", sv.draft_max_lanes);
     if (kst.keep)

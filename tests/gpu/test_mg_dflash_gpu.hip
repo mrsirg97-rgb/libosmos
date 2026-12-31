@@ -172,6 +172,9 @@ static uint64_t held_with(const OsmosModel* m, const char* drafter, const std::v
   }
   OsmosStats st{};
   osmos_stats(e, &st);
+#ifdef __HIP_PLATFORM_AMD__
+  if (drafter) CHECK(st.draft_widths.n == 3u && st.draft_widths.on);  // unified, FQ4: draft widths by default
+#endif
   osmos_destroy(e);
   return st.held;
 }

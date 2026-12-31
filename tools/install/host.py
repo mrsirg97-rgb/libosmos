@@ -5,7 +5,9 @@ a line; a failure says why and what would fix it."""
 import fcntl
 import glob
 import os
+import re
 import shutil
+import subprocess
 import tempfile
 
 GFX = "gfx1151"
@@ -114,15 +116,51 @@ ROCM = os.environ.get("ROCM") or "/opt/rocm"
 TOOLS = {"git": None, "make": None, "gcc": None, "hipcc": "bin/hipcc"}
 HF = {"hf": None}
 FIX = {"git": "your distribution's git", "make": "your distribution's make", "gcc": "your distribution's gcc",
-       "hipcc": "ROCm 7.x (https://rocm.docs.amd.com) at /opt/rocm, or ROCM=<its root> in the environment", "hf": "pip install -U huggingface_hub"}
+       "hipcc": "AMD's ROCm, HIP 7.15 or newer (https://rocm.docs.amd.com), at /opt/rocm, or ROCM=<its root> in the environment", "hf": "pip install -U huggingface_hub"}
 
 
-def tools(download, build=True, which=shutil.which, exists=os.path.exists, rocm_dir=None):
+# hipcc's oldest clang that builds the kernels right, kernels/port.h's OSMOS_CLANG_MIN: clang 20 (Fedora 44's ROCm)
+# moves a cross-lane read into a branch that turns the other lanes off (#193)
+CLANG_MIN = 22
+
+
+HIP_MIN = (7, 15)  # the oldest measured: 7.2 flags f16 overflows that are not there (README)
+
+
+def compiler_versions(text):
+    """((HIP major, minor), clang major) in `hipcc --version`'s text, each None if not there"""
+    hip = re.search(r"HIP version: (\d+)\.(\d+)", text)
+    clang = re.search(r"clang version (\d+)\.", text)
+    return (int(hip.group(1)), int(hip.group(2))) if hip else None, int(clang.group(1)) if clang else None
+
+
+def hipcc_versions(path):
+    try:
+        return compiler_versions(subprocess.run([path, "--version"], capture_output=True, text=True, timeout=30).stdout)
+    except (OSError, subprocess.SubprocessError):
+        return None, None
+
+
+def clang_ok(hipcc, clang):
+    if clang is None:
+        return False, f"{hipcc} --version names no clang version: osmos needs clang {CLANG_MIN} or newer"
+    if clang < CLANG_MIN:
+        return False, (f"{hipcc} is clang {clang}: osmos needs clang {CLANG_MIN} or newer (an older one builds kernels with "
+                       f"wrong results) - install {FIX['hipcc']}")
+    return True, f"{hipcc}: clang {clang}"
+
+
+def tools(download, build=True, which=shutil.which, exists=os.path.exists, rocm_dir=None, versions=hipcc_versions):
     need = dict(TOOLS if build else {}, **(HF if download else {}))
     rocm = rocm_dir or ROCM
     missing = [n for n, at in need.items() if not (exists(os.path.join(rocm, at)) if at else which(n))]
     if missing:
         return False, "missing: " + "; ".join(f"{n} ({FIX[n]})" for n in missing)
+    if build:
+        hipcc = os.path.join(rocm, TOOLS["hipcc"])
+        ok, why = clang_ok(hipcc, versions(hipcc)[1])
+        if not ok:
+            return False, why
     return True, "the tools: " + (", ".join(need) or "none needed")
 
 
