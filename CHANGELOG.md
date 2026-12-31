@@ -1,5 +1,46 @@
 # Changelog
 
+## [0.39.4]: Refuse Compilers That Build Wrong Kernels, and Draft Widths by Default on Muse-Glimmer-1.5
+
+### Clang 22 or newer
+
+Built with Fedora 44's own ROCm packages (HIP 7.1, clang 20), osmos gave wrong results without an error. It is the likely cause of the low draft acceptance in [#193](https://github.com/mrsirg97-rgb/libosmos/issues/193) (thanks to `@kamjin3086`), and the public [strix-benchmarks](https://github.com/JohannesBertens/strix-benchmarks) runs, which compare both builds, pointed us at the compiler.
+
+Muse-Glimmer-1.5, `v0.39.3`, the same 8K code prompt on the same machine:
+
+| Compiler | Drafts accepted | Drafted | Drafted = plain |
+|---|---:|---:|---|
+| AMD ROCm 10.1 (clang 24) | `45.6%` | `88.6 tok/s` | yes |
+| Fedora 44 (clang 20) | `3.6%` | `17.9 tok/s` | **no** |
+
+- **What goes wrong:** in the merge of a long context's attention (`merge_wave_g`), clang 20 moves a read of the wave's other half into a branch where that half is switched off. With that loop rewritten the drafts came back, but plain decode still differed, so at least one more kernel is affected. We refuse the compiler instead of working around it.
+- **The build (`kernels/port.h`):** a clang older than 22 stops with the reason.
+- **The installer and `--doctor` (`tools/install/{host,doctor}.py`):** the installer checks the compiler before it downloads anything. `--doctor` shows it on its own line, fails on an old clang, and notes a HIP older than 7.15.
+- **If you built with Fedora's packages:** install AMD's ROCm, then `make clean` and build with `ROCM=<its root>`.
+
+### Draft widths, Muse's default
+
+`--draft-widths` sizes a round's drafts to the steps of the matrix kernels, from a fixed table. It was opt-in until it had been measured at low power, on prose and on longer contexts. Drafted tok/s with every stream running, off and on, the tokens the same in each pair:
+
+| Muse-Glimmer-1.5, Strix Halo | `140W` | `70W` |
+|---|---:|---:|
+| Code, 1 stream | `74.8` → `74.9` | `73.3` → `73.3` |
+| Code, 2 streams | `186` → `189` | `170` → `175` |
+| Code, 4 streams, 16K context | `217` → **`253`** | `173` → **`206`** |
+| Code, 4 streams | `248` → **`272`** | `199` → **`223`** |
+| Code, 8 streams | `263` → **`302`** | `195` → **`230`** |
+| Prose, 4 streams | `83` → **`87`** | `67` → **`76`** |
+| Prose, 8 streams | `145` → `147` | `96` → `98` |
+
+- **Unchanged:** `osmos1.7b` stays opt-in. CUDA and `--int4` have no table.
+- **Turning it off:** `--no-draft-widths`, or `"draft_widths": false` in `osmos.json` (which did nothing before). `draft_max` and `draft_cum` replace it.
+
+### Tests
+
+- **Compiler:** the refusal by version, `--doctor`'s line, each ROCm's `hipcc --version` text, and the installer's minimum against `kernels/port.h`'s. Checked against Fedora 44's compiler in a container.
+- **Draft widths:** the default, both flags and a fixed limit; `osmos.json`'s three values; Muse's table on by default and `osmos1.7b`'s not.
+- **Full GPU suite (`gfx1151`, ROCm 10.1):** 142 passed, 0 failed, 37 skipped.
+
 ## [0.39.3]: A Conversation Keeps Its Drafter's Context Across Rewinds and Slot Swaps (Muse-Glimmer-1.5, Inkling 2 Mini, MiniCPM5, `osmos1.7b`, Qwen4 DFlash2)
 
 Found while looking into [#193](https://github.com/mrsirg97-rgb/libosmos/issues/193) (thanks to `@kamjin3086`, whose measurements of Muse-Glimmer-1.5's draft acceptance pointed us here). That report's 2–3% on a fresh long prompt did not reproduce in our runs; what did is a drafter losing its context when a conversation goes back or is swapped out. The tokens were always right, only drafting slowed down.

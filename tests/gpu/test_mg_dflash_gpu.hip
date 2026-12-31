@@ -153,6 +153,18 @@ static bool drafter_with_nonuniform(const char* src, const char* name, const std
   return ok;
 }
 
+static void check_draft_widths(const Osmos* e, const OsmosStats& st, bool drafted) {
+#ifdef __HIP_PLATFORM_AMD__
+  if (drafted && !osmos_discrete(e))
+    CHECK(st.draft_widths.n == 3u && st.draft_widths.on);  // unified, FQ4: draft widths by default
+  else
+    CHECK(st.draft_widths.n == 0u && !st.draft_widths.on);
+#else
+  (void) e, (void) drafted;
+  CHECK(st.draft_widths.n == 0u && !st.draft_widths.on);
+#endif
+}
+
 static uint64_t held_with(const OsmosModel* m, const char* drafter, const std::vector<int32_t>* prompt,
                           const std::vector<int32_t>* ref) {
   char err[OSMOS_ERR] = "";
@@ -172,6 +184,7 @@ static uint64_t held_with(const OsmosModel* m, const char* drafter, const std::v
   }
   OsmosStats st{};
   osmos_stats(e, &st);
+  check_draft_widths(e, st, drafter != nullptr);
   osmos_destroy(e);
   return st.held;
 }
@@ -227,6 +240,9 @@ int main() {
   constexpr int N_GEN = 128;
   const std::vector<int32_t> ref = run_plain(e_plain, prompt, N_GEN, &plain_tps);
   std::printf("  plain   (W4A8 + Q4_1 KV): %.2f tok/s (%d tokens)\n", plain_tps, N_GEN);
+  OsmosStats st_plain{};
+  osmos_stats(e_plain, &st_plain);
+  check_draft_widths(e_plain, st_plain, false);
   osmos_destroy(e_plain);
 
   // 2. DFlash-2 (B=16) drafted — MUST BE 100% BIT-EXACT WITH PLAIN!
@@ -327,6 +343,7 @@ int main() {
 
   OsmosStats st_df{};
   osmos_stats(e_df, &st_df);
+  check_draft_widths(e_df, st_df, true);
   osmos_destroy(e_df);
 
   // 4. The drafter's FQ4 repack is all or nothing: one non-uniform tensor keeps every tensor Q4_K, whichever it is

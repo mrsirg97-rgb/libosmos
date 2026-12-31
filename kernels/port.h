@@ -9,6 +9,12 @@
 #include <cstdint>
 
 #if defined(__HIP__)
+// clang 20 (Fedora 44's ROCm) sinks a permlanex16 into a branch its source lanes do not take: wrong attention, no
+// error (#193). host.py's CLANG_MIN is this number
+#define OSMOS_CLANG_MIN 22
+#if __clang_major__ < OSMOS_CLANG_MIN
+#error "osmos needs clang 22 or newer: this one builds kernels with wrong results. Install AMD's ROCm (HIP 7.15 or newer) and build with ROCM=<its root>"
+#endif
 #include <hip/hip_fp16.h>
 
 #define osmos_waves_per_eu(...) __attribute__((amdgpu_waves_per_eu(__VA_ARGS__)))

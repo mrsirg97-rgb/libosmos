@@ -21,7 +21,11 @@ class DrafterOverride(unittest.TestCase):
         self.assertIn("--draft-widths", pack_serve_args(cfg, include_drafter=True))
         self.assertNotIn("--draft-widths", pack_serve_args(cfg, include_drafter=False))
         self.assertNotIn("--draft-widths", pack_serve_args({"model": "/m.gguf", "draft_widths": True}))
-        self.assertNotIn("--draft-widths", pack_serve_args({"model": "/m.gguf", "draft_widths": False}))
+        off = dict(cfg, draft_widths=False)
+        self.assertIn("--no-draft-widths", pack_serve_args(off, include_drafter=True))
+        self.assertNotIn("--no-draft-widths", pack_serve_args(off, include_drafter=False))
+        unset = pack_serve_args({"model": "/m.gguf", "drafter": "/df2.gguf"}, include_drafter=True)
+        self.assertFalse([a for a in unset if "draft-widths" in a])
 
     def test_int4_forwarded(self):
         self.assertIn("--int4", pack_serve_args({"model": "/m.gguf", "int4": True}))

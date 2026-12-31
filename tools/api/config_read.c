@@ -228,7 +228,7 @@ static bool field(Config *c, const char *cfg_dir, const char *k, const Json *v, 
                ? true
                : config_fail(err, "0 (automatic) or a positive normal float up to 1", k);
   if (!strcmp(k, "draft_widths"))
-    return bool_field(v, &c->draft_widths, false, k, err);
+    return bool_field(v, &c->draft_widths, false, k, err) && bool_field(v, &c->no_draft_widths, true, k, err);
   if (!strcmp(k, "stats"))
     return bool_field(v, &c->stats, false, k, err);
   if (!strcmp(k, "profile"))

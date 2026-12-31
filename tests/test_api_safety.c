@@ -3066,7 +3066,7 @@ static void test_0387_prefill_step_and_draft_metrics(void)
     CHECK(!config_read(path, &c, err) && strstr(err, "draft_") != NULL);
   }
 
-  /* draft_widths: off unless true (with a drafter), then osmos-serve's --draft-widths; a bool or refused */
+  /* draft_widths: unset, the family's default; true (with a drafter) or false, osmos-serve's flag; a bool or refused */
   for (int on = -1; on <= 1; on++)
   {
     f = fopen(path, "w");
@@ -3075,10 +3075,10 @@ static void test_0387_prefill_step_and_draft_metrics(void)
             on < 0 ? "" : on ? ",\"draft_widths\":true" : ",\"draft_widths\":false");
     fclose(f);
     CHECK(config_read(path, &c, err) && config_argv(&c, "/bin/true", 1, -1, NULL, argv, err));
-    bool saw = false;
+    bool saw = false, saw_no = false;
     for (int i = 0; argv[i]; i++)
-      saw = saw || !strcmp(argv[i], "--draft-widths");
-    CHECK(saw == (on == 1));
+      saw = saw || !strcmp(argv[i], "--draft-widths"), saw_no = saw_no || !strcmp(argv[i], "--no-draft-widths");
+    CHECK(saw == (on == 1) && saw_no == (on == 0));
   }
   const char *bad_dw[] = {
       "{\"pack\":\"p\",\"model\":\"/m.gguf\",\"max_context\":4096,\"draft_widths\":1}",

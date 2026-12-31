@@ -113,7 +113,17 @@ typedef struct DraftWidths
   } w[DRAFT_WIDTHS_MAX]; /* ascending */
   uint32_t step, step_us;    /* past the last: each step rows more, step_us more */
   uint32_t base_us, lane_us; /* the round's drafting: its pass, and each lane's share */
+  bool on;                   /* the family's default: used unless turned off or a fixed limit is set */
 } DraftWidths;
+
+/* the table a server drafts by: the declared one if asked for, or on by default with no fixed limit (--draft-max,
+   --draft-cum) in its place */
+static inline DraftWidths draft_widths_pick(const DraftWidths *declared, bool asked, bool off, bool limited)
+{
+  if (!declared || !declared->n || off || !(asked || (declared->on && !limited)))
+    return (DraftWidths){0};
+  return *declared;
+}
 
 static inline uint64_t draft_width_us(const DraftWidths *w, uint64_t rows)
 {

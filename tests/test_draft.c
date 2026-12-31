@@ -128,6 +128,16 @@ int main(void)
     conf[0] = conf[B] = NAN;
     check(draft_width_budget(&w, 2, 2, avail, cap, conf, B, 7) == 0, "NaN: none");
     const DraftWidths none = {.step = 4};
+    /* the table a server runs with: the family's default, a flag either way, a fixed limit over the default */
+    DraftWidths dflt = w;
+    dflt.on = true;
+    check(draft_widths_pick(&dflt, false, false, false).n == w.n, "on by default: its table");
+    check(draft_widths_pick(&dflt, false, true, false).n == 0, "turned off: none");
+    check(draft_widths_pick(&dflt, false, false, true).n == 0, "--draft-max or --draft-cum: in the default's place");
+    check(draft_widths_pick(&w, false, false, false).n == 0, "opt-in: none unasked");
+    check(draft_widths_pick(&w, true, false, false).n == w.n, "opt-in: its table when asked");
+    check(draft_widths_pick(&none, true, false, false).n == 0, "none declared: none");
+    check(draft_widths_pick(NULL, true, false, false).n == 0, "NULL: none");
     check(draft_width_budget(&none, 2, 2, avail, cap, conf, B, 7) == 7, "a family without steps: as given");
     check(draft_width_budget(NULL, 2, 2, avail, cap, conf, B, 7) == 7, "NULL table: as given");
     const DraftWidths over = {.n = DRAFT_WIDTHS_MAX + 1u, .step = 4};

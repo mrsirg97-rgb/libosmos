@@ -24,9 +24,9 @@ Linux only lets the GPU allocate part of system memory by default. Raise the TTM
 echo 'options ttm pages_limit=29637704' | sudo tee /etc/modprobe.d/ttm.conf
 ```
 
-> Avoid ROCm 7.2 / HIP 7.2 (triggers false `f16` range overflows). On Linux 7.4, upstream `amdxdna` fails NPU dma-buf launches with `-EFAULT` before kernel commit `e32e83a6c5ec` ([#188](https://github.com/mrsirg97-rgb/libosmos/issues/188)); upgrade your kernel or leave `"npu"` out of `osmos.json`. Also give the box room to breathe — a flat desk during long runs can thermally throttle the GPU down to ~925 MHz instead of ~2.6 GHz.
+> Use AMD's ROCm with clang 22 or newer: Fedora 44's own packages (clang 20) build kernels that give wrong results, so the build refuses them ([#193](https://github.com/mrsirg97-rgb/libosmos/issues/193)). Install AMD's and build with `ROCM=<its root>`. Avoid ROCm 7.2 / HIP 7.2 (triggers false `f16` range overflows). On Linux 7.4, upstream `amdxdna` fails NPU dma-buf launches with `-EFAULT` before kernel commit `e32e83a6c5ec` ([#188](https://github.com/mrsirg97-rgb/libosmos/issues/188)); upgrade your kernel or leave `"npu"` out of `osmos.json`. Also give the box room to breathe — a flat desk during long runs can thermally throttle the GPU down to ~925 MHz instead of ~2.6 GHz.
 
-Clone the repo and run `--doctor`. It checks ROCm, the memory limit, `O_DIRECT`, power profile, and disk before you download anything huge:
+Clone the repo and run `--doctor`. It checks ROCm and its compiler, the memory limit, `O_DIRECT`, power profile, and disk before you download anything huge:
 
 ```sh
 git clone --recursive https://github.com/mrsirg97-rgb/libosmos.git
@@ -160,7 +160,7 @@ Key `osmos.json` fields (relative paths resolve beside `osmos.json`):
 - **Memory & KV:** `budget_gib`, `drafted_budget_gib`, `fill_gib`, `kv_tokens`, `kv_gb`, `kv_q8`, `kv_q4`, `devices` (`"0,1"` / `"auto"`), `cpu_threads`, `cache_prompt`, `slots` (`keep`, `shared`, `dir`, `cap`, `gb`, `ram_gb`, `min`, `days`)
 - **Draft limits:** With a `drafter`, set `draft_max` (integer 0–16) to cap proposals per lane per round or
   `draft_cum` (0–1) to stop at a cumulative confidence floor. Both can be set together. Zero or omission
-  keeps the engine default for that setting. Positive values are incompatible with `draft_widths: true`. Any of the
+  keeps the engine default for that setting. Positive values are incompatible with `draft_widths: true`, and replace it where it is the default (Muse on Strix Halo; `draft_widths: false` turns it off). Any of the
   three also keeps `osmos1.7b` drafting above its stream cap (2 on `q4`, 4 on `q8`, Strix Halo only).
 - **Add-ons:** `drafter` (`"inline"` or path), `drafter_feature` (`"mean"` \| `"hc_mixed"`), `draft_depth`, `draft_widths`, `engram`, `overlay`, `adapter` (`adapter_strength`, `adapter_rank`, `adapter_layers`), `picks`, `keep`, `lsa`, `rope_stages`, `int8`, `int4` (`true` or `"dense"`), `dense_quant` (`"q8"` \| `"q5k"`), `calib`, `no_guess`, `stream_ngram`, `npu`, `npu_share`, `recur` (`path`, `passes`, `cd`, `cd_ref`, `prompt_split`), `vision` (`mmproj` or `rows`, `tokens`, `max_images`, `max_bytes`, `max_pixels`, `fetch_urls`)
 

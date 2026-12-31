@@ -658,7 +658,9 @@ static void test_cli(void)
   assert(serve_cli_parse((int)(sizeof ok7 / sizeof *ok7), ok7, &a, err) && a.max_tokens == 16384);
   assert(!a.draft_widths);
   char *ok8[] = {"osmos-serve", "--model", "/tmp/m.gguf", "--drafter", "/tmp/df.gguf", "--draft-widths"};
-  assert(serve_cli_parse((int)(sizeof ok8 / sizeof *ok8), ok8, &a, err) && a.draft_widths);
+  assert(serve_cli_parse((int)(sizeof ok8 / sizeof *ok8), ok8, &a, err) && a.draft_widths && !a.no_draft_widths);
+  char *ok9[] = {"osmos-serve", "--model", "/tmp/m.gguf", "--no-draft-widths", "--drafter", "/tmp/df.gguf", "--draft-max", "8"};
+  assert(serve_cli_parse((int)(sizeof ok9 / sizeof *ok9), ok9, &a, err) && !a.draft_widths && a.no_draft_widths);
   assert(w4a4_mat_bytes(16, 32) == W4A4_SUBTILE_BYTES && w4a4_mat_bytes(6656, 19968) == (6656ull / 16) * (19968ull / 32) * 288ull);
   assert(w4a4_mat_bytes(15, 32) == 0 && w4a4_mat_bytes(16, 48) == 0 && w4a4_mat_bytes(0, 32) == 0);
   assert(w4a4_act_q_bytes(4, 96) == 4 * 48 && w4a4_act_sx_bytes(4, 96) == 4 * 3 * sizeof(float));
@@ -690,6 +692,7 @@ static void test_cli(void)
       {"osmos-serve", "--model", "/tmp/m.gguf", "--draft-widths", NULL},
       {"osmos-serve", "--model", "/tmp/m.gguf", "--drafter", "/tmp/df.gguf", "--draft-widths", "--draft-max", "8"},
       {"osmos-serve", "--model", "/tmp/m.gguf", "--drafter", "/tmp/df.gguf", "--draft-widths", "--draft-cum", "0.3"},
+      {"osmos-serve", "--model", "/tmp/m.gguf", "--drafter", "/tmp/df.gguf", "--draft-widths", "--no-draft-widths", NULL},
   };
   for (size_t i = 0; i < sizeof bad_cases / sizeof *bad_cases; i++)
   {
@@ -707,7 +710,7 @@ static void test_cli(void)
     serve_cli_print_help(hf);
     fclose(hf);
     assert(strstr(hbuf, "--draft-max") && strstr(hbuf, "(0..16;") && !strstr(hbuf, "(0..8;"));
-    assert(strstr(hbuf, "--slot-shared") && strstr(hbuf, "--draft-widths"));
+    assert(strstr(hbuf, "--slot-shared") && strstr(hbuf, "  --draft-widths") && strstr(hbuf, "--no-draft-widths"));
   }
   printf("  cli: --flag=value, k/m suffixes, narrowing, empty values, cross-flag rules ok\n");
 }

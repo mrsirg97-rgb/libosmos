@@ -2431,19 +2431,66 @@ class Host(unittest.TestCase):
         have = {"git", "make", "gcc", "hipcc", "hf"}
         which = lambda n: f"/usr/bin/{n}" if n in have else None          # noqa: E731
         rocm = lambda p: p == "/opt/rocm/bin/hipcc"                       # noqa: E731
-        self.assertTrue(host.tools(True, True, which, rocm)[0])
+        new = lambda p: ((7, 15), host.CLANG_MIN)                                  # noqa: E731
+        self.assertTrue(host.tools(True, True, which, rocm, versions=new)[0])
         have.discard("hf")
-        ok, why = host.tools(True, True, which, rocm)
+        ok, why = host.tools(True, True, which, rocm, versions=new)
         self.assertFalse(ok)
         self.assertIn("hf", why)                                         # a download needs it: named first
-        self.assertTrue(host.tools(False, True, which, rocm)[0])         # every file the user's: not needed
+        self.assertTrue(host.tools(False, True, which, rocm, versions=new)[0])  # every file the user's: not needed
         # hipcc where the Makefile runs it ($ROCM/bin/hipcc, ROCM /opt/rocm by default) - not anywhere on PATH
         # (0.7.1: PATH's passed the check, then make ran /opt/rocm's and failed)
         ok, why = host.tools(False, True, which, lambda p: False)
         self.assertFalse(ok)
         self.assertIn("hipcc", why)
-        self.assertTrue(host.tools(False, True, which, lambda p: p == "/x/rocm/bin/hipcc", rocm_dir="/x/rocm")[0])
+        self.assertTrue(host.tools(False, True, which, lambda p: p == "/x/rocm/bin/hipcc", rocm_dir="/x/rocm", versions=new)[0])
         self.assertTrue(host.tools(False, False, which, lambda p: False)[0])  # --no-build: no build tools
+
+    def test_old_clang_refused_before_a_build(self):
+        # #193: Fedora 44's clang 20 builds attention kernels with wrong results
+        which, rocm = lambda n: f"/usr/bin/{n}", lambda p: p == "/usr/bin/hipcc"
+        run = lambda v: host.tools(False, True, which, rocm, rocm_dir="/usr", versions=lambda p: ((7, 15), v))  # noqa: E731
+        for old in (20, host.CLANG_MIN - 1):
+            ok, why = run(old)
+            self.assertFalse(ok)
+            for word in ("/usr/bin/hipcc", f"clang {old}", f"clang {host.CLANG_MIN}", "ROCM="):
+                self.assertIn(word, why)
+        ok, why = run(None)                                              # no version read: refused, not guessed
+        self.assertFalse(ok)
+        self.assertIn("/usr/bin/hipcc", why)
+        for new in (host.CLANG_MIN, 24, 31):
+            self.assertTrue(run(new)[0], new)
+        self.assertTrue(host.tools(True, False, which, rocm, rocm_dir="/usr", versions=lambda p: ((7, 1), 20))[0])  # --no-build
+        # --doctor checks compiler() on its own line: check_compiler=False skips re-probing / double-reporting
+        self.assertTrue(host.tools(True, True, which, rocm, rocm_dir="/usr",
+                                   versions=lambda p: self.fail("ran compiler check twice"), check_compiler=False)[0])
+
+    def test_compiler_version_as_each_rocm_prints_it(self):
+        for text, want in (("HIP version: 7.1.52802-9999\nclang version 20.0.0.rocm\n", ((7, 1), 20)),
+                           ("HIP version: 7.2.26015\nAMD clang version 22.0.0git (https://github.com/x 7b8)\n", ((7, 2), 22)),
+                           ("HIP version: 7.16.26385\nAMD clang version 24.0.0git (https://github.com/x d6f)\n", ((7, 16), 24)),
+                           ("HIP version: 7.16.26385\n", ((7, 16), None)), ("", (None, None))):
+            self.assertEqual(host.compiler_versions(text), want)
+
+    def test_doctor_names_the_compiler(self):
+        run = lambda *v: doctor.compiler("/usr", exists=lambda p: True, versions=lambda p: v)  # noqa: E731
+        level, why = run((7, 1), 20)
+        self.assertEqual(level, doctor.FAIL)
+        self.assertIn("clang 20", why)
+        self.assertEqual(run((7, 15), None)[0], doctor.FAIL)
+        level, why = run((7, 2), 22)                                     # builds, but the README's 7.2 warning
+        self.assertEqual(level, doctor.NOTE)
+        self.assertIn("7.15", why)
+        self.assertEqual(run(None, 22)[0], doctor.NOTE)
+        for hip, clang in (((7, 15), 22), ((7, 16), 24), ((8, 0), 25)):
+            self.assertEqual(run(hip, clang)[0], doctor.OK)
+        level, why = doctor.compiler("/usr", exists=lambda p: False, versions=lambda p: self.fail("ran a missing hipcc"))
+        self.assertEqual(level, doctor.NOTE)
+        self.assertIn("/usr/bin/hipcc", why)
+
+    def test_clang_minimum_is_the_kernels(self):
+        with open(os.path.join(os.path.dirname(__file__), "..", "..", "kernels", "port.h")) as f:
+            self.assertIn(f"#define OSMOS_CLANG_MIN {host.CLANG_MIN}\n", f.read())
 
 
 def npu_tar(path, members=None):
@@ -2742,6 +2789,33 @@ class Doctor(unittest.TestCase):
         level, why = doctor.npu(release="7.4.0", devices=[], libs=[], header=hdr)
         self.assertEqual(level, doctor.NOTE)
         self.assertIn("no NPU", why)
+
+    def test_run_reports_old_clang_once(self):
+        calls = []
+        def fake_ver(p):
+            calls.append(p)
+            return (7, 1), 20
+        ok_host = lambda *a, **kw: (True, "ok")  # noqa: E731
+        ok_doc = lambda *a, **kw: (doctor.OK, "ok")  # noqa: E731
+        with mock.patch.object(host, "gpu", ok_host), \
+                mock.patch.object(host, "gpu_memory", ok_host), \
+                mock.patch.object(host, "hipcc_versions", fake_ver), \
+                mock.patch.object(host.shutil, "which", lambda n: f"/usr/bin/{n}"), \
+                mock.patch.object(host.os.path, "exists", lambda p: p.endswith("/bin/hipcc")), \
+                mock.patch.object(doctor, "driver", ok_doc), \
+                mock.patch.object(doctor, "power", ok_doc), \
+                mock.patch.object(doctor, "memory", ok_doc), \
+                mock.patch.object(doctor, "tmp", ok_doc), \
+                mock.patch.object(doctor, "direct", ok_doc), \
+                mock.patch.object(doctor, "ssd", ok_doc), \
+                mock.patch.object(doctor, "network", ok_doc), \
+                mock.patch.object(doctor, "npu", ok_doc):
+            checks = doctor.run("/models")
+        clang_lines = [(lvl, why) for lvl, why in checks if "clang 20" in why]
+        self.assertEqual(len(clang_lines), 1, checks)
+        self.assertEqual(clang_lines[0][0], doctor.FAIL)
+        self.assertIn((doctor.OK, "the tools: git, make, gcc, hipcc, hf"), checks)
+        self.assertEqual(len(calls), 1)
 
 
 class Rig(unittest.TestCase):

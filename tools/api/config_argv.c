@@ -104,6 +104,8 @@ bool config_argv(Config *c, const char *engine, int eos, int eos2, const char *a
     ok = push_fmt(c, argv, &n, "--draft-cum", "%.17g", c->draft_cum);
   if (ok && c->draft_widths)
     ok = push(argv, &n, "--draft-widths");
+  if (ok && c->no_draft_widths)
+    ok = push(argv, &n, "--no-draft-widths");
   if (ok && c->drafter_feature[0])
     ok = push2(argv, &n, "--drafter-feature", c->drafter_feature);
   if (ok && c->keep[0])
