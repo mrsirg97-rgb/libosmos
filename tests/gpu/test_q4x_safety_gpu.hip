@@ -515,6 +515,20 @@ static void check_dflash_mark_ring() {
   CHECK(n_mk == n_ref && std::memcmp(d_ref, d_mk, (size_t)n_ref * 4) == 0 &&
         std::memcmp(c_ref, c_mk, (size_t)n_ref * 4) == 0);
 
+  // 0.39.3: save/load after rollback past MROPE_RING (EOS mid-draft-block) must not leave >pos entries in mring
+  {
+    std::vector<int32_t> tail(4, y0);
+    std::vector<OsmosSeq*> svec4(4, s_mk);
+    CHECK(osmos_batch(e, svec4.data(), tail.data(), 4, err) && oseq_rollback(s_mk, 3));
+    CHECK(oseq_position(s_mk) == (int32_t)(P + 1));
+    std::vector<uint8_t> st(oseq_state_bytes(s_mk));
+    CHECK(!st.empty() && oseq_save(s_mk, st.data(), st.size(), err));
+    CHECK(oseq_load(s_mk, st.data(), st.size(), err) && oseq_position(s_mk) == (int32_t)(P + 1));
+    CHECK(oseq_mark_bytes_back(s_mk, 1u) == 0);  // reach == 0 right after load
+    CHECK(oseq_mark_load(s_mk, mk.data(), mk.size(), err) && oseq_position(s_mk) == (int32_t)(P - 1));
+    CHECK(osmos_read(e, &s_mk, &prompt[P - 1], 1, err) && oseq_seed(s_mk, (int32_t)(P - 1), (int32_t)P, err));
+  }
+
   // Commit 4: DFlash2 upfront validation (lanes==0, dup seq, bad y keep counts untouched) + async overflow isolation
   {
     Q4xForward* qf = q_mk->f;

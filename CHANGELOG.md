@@ -7,6 +7,7 @@ Found while looking into [#193](https://github.com/mrsirg97-rgb/libosmos/issues/
 - **The bug:** a drafter reads a ring of the conversation's recent rows. A slot did not save them, a prompt's point did not either, and a long reply wrote over them. So the same prompt asked again, a client that drops the last reply or its thinking, and a conversation loaded from a slot all drafted from little or no context until enough new tokens were read. `0.38.7` fixed the permanent form of this on Muse at `prefill_step >= 16384`.
 - **The fix (`include/osmos/dflash/dflash_state.h`, `src/dflash/hip_dflash_state.c`, `src/ink2/hip_ink2_mtp_state.c`):** slots and points carry the drafter's rows. One shared implementation for DFlash2 and DSpark in `mg`, `mc5`, `lfm3`, `ink2` and `q4x`, and the same for Inkling's MTP head. A slot saved with another drafter is refused and the prompt read again.
 - **Going back (`tools/serve/conv.c`):** where a plain rollback would cost the drafter more rows than a point at most 256 tokens under it would read again, the server goes back to the point (`oseq_draft_lost`). Muse now also keeps its point one token before the prompt's end, so the same prompt asked again after a swap no longer reads all of it: `12.5 s → 0.14 s` at 8K tokens.
+- **`q4x` slot load after rollback (`src/q4x/hip_q4x_seq.c`):** `q4x_seq_rollback` now zeroes the `n` discarded `MropeRing` slots `[pos, pos + n)`, so a Qwen4 turn ending mid-draft-block on EOS no longer leaves `> pos` entries in the ring's tail that caused `ring_ok()` (`fields out of range`) to refuse the slot on reload.
 
 Drafted code on Strix Halo (`140W`), the tokens the same in every row:
 
@@ -27,8 +28,9 @@ DeepSeek V4.1, Hy4.1-Flash, NemoChonk Nano and Qwen4's MTP head already kept the
 
 ### Tests
 
-- `tests/gpu/test_engine_drafter_gpu.hip`: drafts and confidences bit for bit after a slot load and after going back, for six drafters at three lengths. `tests/gpu/test_df_state_gpu.hip`: what is refused.
+- `tests/gpu/test_engine_drafter_gpu.hip`: drafts and confidences bit for bit after a slot load and after going back, for six drafters at three lengths. `tests/gpu/test_df_state_gpu.hip`: what is refused. Both wired into `cuda.mk` (`CUDA_TESTS`).
 - `session_bench.py --swapped`: another conversation between steps, then the same answers **and the same accepted / drafted counts**. The earlier checks compared tokens alone, which this bug never changed.
+- **CUDA (`1× & 2× RTX 5090`, `sm_120`, CUDA 13.0 + Clang 20):** full `make cuda-tests`, `test_q4x_safety_gpu` (real Qwen4 + DFlash2 + rollback-then-save/load check), `test_engine_drafter_gpu` (`muse-glimmer-1.5` & `qwen4-35b` DFlash2), and `session_bench.py --swapped --plain` (`9/9` in-place, answers, and accepted/drafted counts on `muse-glimmer-1.5`, `osmos35b + DFlash2`, `qwen4-35b-a3b-fp8 + DFlash2` 2×, and `qwen4-35b-a3b-fp8` inline MTP 2×).
 
 ## [0.39.2]: Strix Halo Low-Power & Multi-Stream Efficiency Pass Across All 8 Families — Zero-Spill HIP Kernels, LFM3 Drafted `+17–18%` at `S=4/8`, Conversation Reuse Fixes, Reproducible Benchmarks & Split `140W` / `70W` Tables
 

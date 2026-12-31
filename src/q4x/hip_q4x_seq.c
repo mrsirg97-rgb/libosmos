@@ -48,7 +48,7 @@ typedef struct MarkHeader
 
 typedef StatePart Part;
 
-#define MAX_PARTS (1 + 4 * Q4X_MAX_STATES + 5)
+#define MAX_PARTS (1 + 4 * Q4X_MAX_STATES + 5 + 4 * Q4X_DFLASH_MAX_LAYERS)
 
 _Static_assert(sizeof(Header) <= STATE_SEQ_MAX_HEAD, "Q4X Header fits STATE_SEQ_MAX_HEAD");
 _Static_assert(sizeof(MarkHeader) <= STATE_SEQ_MAX_HEAD, "Q4X MarkHeader fits STATE_SEQ_MAX_HEAD");
@@ -487,6 +487,10 @@ bool q4x_seq_rollback(Q4xSeq *s, uint32_t n)
   memmove(s->last, s->last + n, (size_t)(keep - (int)n) * sizeof *s->last);
   s->n_last = s->n_last > (int)n ? s->n_last - (int)n : 0;
   s->pos -= (int32_t)n, s->back -= n;
+  /* Clear rolled-back M-RoPE slots [pos, pos + n) so a subsequent state/mark save never carries >pos tail entries
+     into ring_ok() (MROPE_RING - Q4X_MAX_BACK >= ix_ratio recent cells remain intact per mrope_fits). */
+  for (uint32_t i = 0; i < n; i++)
+    memset(s->mring.at[(uint32_t)(s->pos + (int32_t)i) % MROPE_RING], 0, sizeof s->mring.at[0]);
   kv_pool_trim(s->f->kv_pool, &s->kv, (uint64_t)s->pos);
   if (s->f->df && s->df.pos > s->pos)
     (void)df_cursor_rewind(&s->df, s->f->df_ring, s->pos);
@@ -513,7 +517,8 @@ uint64_t q4x_seq_mark_bytes_back(const Q4xSeq *s, uint32_t back)
 {
   if (!back)
     return q4x_seq_mark_bytes(s);
-  if (!s || back >= (uint32_t)s->pos || !df_settle(s, NULL))
+  if (!s || s->broken || s->f->vision || s->pos <= 0 || back > s->back || back >= (uint32_t)s->pos ||
+      !df_settle(s, NULL))
     return 0;
   const int32_t pos = s->pos - (int32_t)back;
   const DfStateView v = df_view(s);

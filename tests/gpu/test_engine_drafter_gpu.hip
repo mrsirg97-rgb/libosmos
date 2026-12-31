@@ -74,7 +74,7 @@ static int one(const DraftPack& p, int* bad) {
   OsmosModel* m = osmos_open(&files, err);
   CHECK(m);
   OsmosOptions o = small_pack_options(m, kCtx);
-  o.drafter = dp.c_str(), o.max_tokens = kStep, o.kv_tokens = 2 * kCtx;
+  o.drafter = dp.c_str(), o.max_tokens = kStep, o.kv_tokens = 2 * kCtx, o.stream_ngram = p.table != nullptr;
   Osmos* e = osmos_create(m, &o, err);
   CHECK(e);
   OsmosSeq *a = oseq_create(e, err), *b = oseq_create(e, err);
