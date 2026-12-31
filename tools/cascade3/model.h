@@ -213,7 +213,7 @@ private:
     dense("ssm_in.weight", y.get(), a.get(), hidden, projection, n);
     conv<<<channels / 128, 128>>>(a.get(), memory.history.get() + size_t(m) * channels * (taps - 1),
                                   floats("ssm_conv1d.weight"), floats("ssm_conv1d.bias"), b.get(), n);
-    scan<<<inner / 4, 128>>>(a.get(), b.get(), memory.states.get() + size_t(m) * inner * state, floats("ssm_a"),
+    scan<<<inner / (4 * kChannels), 128>>>(a.get(), b.get(), memory.states.get() + size_t(m) * inner * state, floats("ssm_a"),
                              floats("ssm_d"), floats("ssm_dt.bias"), mixed.get(), n);
     rms<<<n * groups, 256>>>(mixed.get(), floats("ssm_norm.weight"), b.get(), inner / groups, groups);
     residual("ssm_out.weight", b.get(), inner, n);

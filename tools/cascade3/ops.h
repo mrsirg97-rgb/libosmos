@@ -117,30 +117,48 @@ __global__ void conv(const float *in, float *hist, const float *w, const float *
   hist[channels + i] = b;
   hist[2 * channels + i] = c;
 }
-// A wave owns one channel. Keep its 128 state elements in registers across the chunk.
+// A wave owns kChannels neighbours, which share the head's step and the group's B and C: those are read once for them.
+// Their states stay in registers across the chunk. Four measured fastest at 1, 8, 512 and 2,048 rows.
+constexpr int kChannels = 4, kStateRegs = state / 32;
 __global__ void scan(const float *in, const float *u, float *s, const float *A, const float *D,
                      const float *bias, float *out, int count)
 {
-  int i = blockIdx.x * 4 + threadIdx.x / 32, j = threadIdx.x % 32, h = i / (inner / heads);
+  const int i = (blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32) * kChannels, j = threadIdx.x % 32, h = i / (inner / heads);
   s += i * state + j;
-  float z[4];
-  for (int k = 0; k < 4; k++)
-    z[k] = s[k * 32];
-  for (int t = 0; t < count; t++, in += projection, u += channels)
+  float z[kChannels][kStateRegs];
+#pragma unroll
+  for (int c = 0; c < kChannels; ++c)
+#pragma unroll
+    for (int k = 0; k < kStateRegs; ++k)
+      z[c][k] = s[c * state + k * 32];
+  const float shift = bias[h], rate = A[h], skip = D[h];
+  for (int t = 0; t < count; ++t, in += projection, u += channels)
   {
-    float d = in[inner + channels + h] + bias[h];
-    float dt = d > 20 ? d : log1pf(expf(d)), decay = expf(dt * A[h]);
-    auto B = u + inner + (i / (inner / groups)) * state + j;
-    float a = 0;
-    for (int k = 0; k < 4; k++)
+    const float d = in[inner + channels + h] + shift, dt = d > 20 ? d : log1pf(expf(d)), decay = expf(dt * rate);
+    const float *from = u + inner + (i / (inner / groups)) * state + j;
+    float B[kStateRegs], C[kStateRegs];
+#pragma unroll
+    for (int k = 0; k < kStateRegs; ++k)
+      B[k] = from[k * 32], C[k] = from[groups * state + k * 32];
+#pragma unroll
+    for (int c = 0; c < kChannels; ++c)
     {
-      z[k] = decay * z[k] + dt * u[i] * B[k * 32];
-      a += z[k] * B[groups * state + k * 32];
+      const float v = u[i + c], step = dt * v;
+      float a = 0;
+#pragma unroll
+      for (int k = 0; k < kStateRegs; ++k)
+      {
+        z[c][k] = decay * z[c][k] + step * B[k];
+        a += z[c][k] * C[k];
+      }
+      a = sum32(a);
+      if (!j)
+        out[t * inner + i + c] = (a + skip * v) * silu(in[i + c]);
     }
-    a = sum32(a);
-    if (!j)
-      out[t * inner + i] = (a + D[h] * u[i]) * silu(in[i]);
   }
-  for (int k = 0; k < 4; k++)
-    s[k * 32] = z[k];
+#pragma unroll
+  for (int c = 0; c < kChannels; ++c)
+#pragma unroll
+    for (int k = 0; k < kStateRegs; ++k)
+      s[c * state + k * 32] = z[c][k];
 }
