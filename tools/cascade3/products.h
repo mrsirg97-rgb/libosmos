@@ -1,7 +1,7 @@
 #pragma once
 #include "ops.h"
 
-// Matrix products over quantized rows. A wave holds kRows output rows by T prompt rows: each input is loaded once for
+// The experts' products over quantized rows. A wave holds kRows output rows by T prompt rows: each input is loaded once for
 // kRows of them, each weight once for T. Lane i sums elements i, i + 32, ... in order whatever T is, so a row's bits do
 // not depend on the rows read beside it.
 constexpr int kRows = 4, kTile = 8, kWaves = 8;
@@ -45,27 +45,16 @@ __device__ void products(const byte_t *w, const float *const (&x)[T], int n, flo
 }
 __device__ float relu2(float a) { return a <= 0.0f ? 0.0f : a * a; }
 
-template <int T>
-__global__ __launch_bounds__(kBlock) void dense_rows(const byte_t *w, const float *x, float *y, int n, int m, int count,
-                                                   bool add, bool relu)
+// Beside osmos's matrix kernels (mm.h), which only write: the shared expert's activation and the residual's sum.
+__global__ void relu2_rows(float *x, int n)
 {
-  const int row = blockIdx.x * kBlockRows + threadIdx.x / 32 * kRows, start = blockIdx.y * T;
-  const float *in[T];
-#pragma unroll
-  for (int t = 0; t < T; ++t)
-    in[t] = x + size_t(min(start + t, count - 1)) * n;
-  float sum[kRows][T];
-  products<8, T>(w + size_t(row) * (n / 32) * 34, in, n, sum);
-  if (threadIdx.x % 32)
-    return;
-  for (int t = 0; t < T && start + t < count; ++t)
-#pragma unroll
-    for (int r = 0; r < kRows; ++r)
-    {
-      const float a = relu ? relu2(sum[r][t]) : sum[r][t];
-      float &to = y[size_t(start + t) * m + row + r];
-      to = add ? to + a : a;
-    }
+  float &to = x[size_t(blockIdx.y) * n + blockIdx.x * blockDim.x + threadIdx.x];
+  to = relu2(to);
+}
+__global__ void add_rows(float *x, const float *from, int n)
+{
+  const size_t i = size_t(blockIdx.y) * n + blockIdx.x * blockDim.x + threadIdx.x;
+  x[i] += from[i];
 }
 
 // The prompt rows each expert was chosen for: slot = row * active + rank, so outputs keep their rank's place in mix.

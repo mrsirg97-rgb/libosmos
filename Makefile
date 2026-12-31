@@ -180,15 +180,15 @@ api: $(API)
 
 # Cascade 3 (tools/cascade3): its own engine process beside osmos-serve, speaking the same protocol to osmos-api
 CASCADE := $(BIN_DIR)/osmos-serve-cascade3
-CASCADE_OBJS := $(OBJ_DIR)/tools/cascade3/main.o $(OBJ_DIR)/tools/cascade3/validate.o $(OBJ_DIR)/kernels/ops_sample.o
+CASCADE_OBJS := $(OBJ_DIR)/tools/cascade3/main.o $(OBJ_DIR)/tools/cascade3/validate.o
 $(OBJ_DIR)/tools/cascade3/main.o: tools/cascade3/main.hip
 	@mkdir -p $(dir $@)
 	$(HIPCC) -O3 -ffp-contract=off -std=c++17 -Wall -Wextra -Werror $(DEPFLAGS) -Iinclude --offload-arch=$(HIP_ARCH) -c $< -o $@
 $(OBJ_DIR)/tools/cascade3/validate.o: tools/cascade3/validate.cc
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) $(DEPFLAGS) -c $< -o $@
-$(CASCADE): $(CASCADE_OBJS) $(LIB) | $(BIN_DIR)
-	$(HIPCC) $(CASCADE_OBJS) -L$(LIB_DIR) -losmos $(LDLIBS) $(HIP_RUNPATH) -o $@
+$(CASCADE): $(CASCADE_OBJS) $(LIB) $(HIP_LIB) | $(BIN_DIR)
+	$(HIPCC) $(CASCADE_OBJS) -L$(LIB_DIR) -losmos_hip -losmos -lhsa-runtime64 $(NPU_LIBS) $(LDLIBS) $(HIP_RUNPATH) -o $@
 $(BIN_DIR)/test_cascade3_file: tools/cascade3/file_test.cc $(OBJ_DIR)/tools/cascade3/validate.o $(LIB) | $(BIN_DIR)
 	@mkdir -p $(OBJ_DIR)/tools/cascade3
 	$(CXX) $(CXXFLAGS) $(DEPFLAGS) -MF $(OBJ_DIR)/tools/cascade3/file_test.d $(filter %.cc %.o,$^) -L$(LIB_DIR) -losmos $(LDLIBS) -o $@

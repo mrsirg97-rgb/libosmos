@@ -11,7 +11,9 @@
 #include <vector>
 extern "C"
 {
+#include "osmos/gpu/mm.h"
 #include "osmos/gpu/ops.h"
+#include "osmos/model/qtype.h"
 #include "osmos/run/engine.h"
 }
 
@@ -143,11 +145,11 @@ public:
   HipBuf<float> last; // the last row read, before the output norm: what pick reads
 
   Model(const char *path, const Gguf *g, int cap)
-      : cap(cap), memory(cap), last(hidden), ids(max_chunk), index(max_chunk * active), picked(1),
-        x(max_chunk * hidden), y(max_chunk * hidden), a(max_chunk * active * width),
+      : cap(cap), memory(cap), last(hidden), ids(max_chunk), index(max_chunk * active), picked(2),
+        x(max_chunk * hidden), y(max_chunk * hidden), sum(max_chunk * hidden), a(max_chunk * active * width),
         b(max_chunk * active * hidden), mixed(max_chunk * inner), shared(max_chunk * shared_width),
         scores(max_chunk * experts), coef(max_chunk * active), rows(max_chunk * kv), logits(vocab),
-        shares(share_size(cap)), routes(1),
+        shares(share_size(cap)), routes(1), x16(max_chunk * inner * sizeof(_Float16)),
         scratch(std::max(ops_argmax_scratch(1), ops_sample_scratch(1)))
   {
     load(path, g);
@@ -202,11 +204,22 @@ public:
                            : ops_argmax(logits.get(), vocab, 1, vocab, picked.get(), scratch.get(), nullptr);
     if (!drawn)
       throw std::runtime_error("no token to pick: sampling kernel failed");
-    int id = -1;
-    ok(hipMemcpy(&id, picked.get(), sizeof id, hipMemcpyDeviceToHost));
+    const int id = settle();
     if (id < 0 || id >= vocab)
       throw std::runtime_error("no token to pick: logits not finite");
     return id;
+  }
+  // Waits for the steps so far; refuses them when an input went past F16's range. Returns what picked holds.
+  int settle()
+  {
+    int got[2] = {-1, 0};
+    ok(hipMemcpy(got, picked.get(), sizeof got, hipMemcpyDeviceToHost));
+    if (got[1])
+    {
+      ok(hipMemset(overflow(), 0, sizeof(int)));
+      throw std::runtime_error("an activation went past F16's range");
+    }
+    return got[0];
   }
   std::vector<float> read_logits() const
   {
@@ -219,12 +232,13 @@ private:
   static size_t share_size(int cap) { return whole_spans(size_t(cap)) / kSpan * heads_q * kShare; }
   std::unordered_map<std::string, HipBuf<byte_t>> weights;
   std::string prefix;
-  HipBuf<int> ids, index, picked;
-  HipBuf<float> x, y, a, b, mixed, shared, scores, coef, rows, logits, shares;
+  HipBuf<int> ids, index, picked; // picked: the token, then the flag an input past F16's range sets
+  HipBuf<float> x, y, sum, a, b, mixed, shared, scores, coef, rows, logits, shares;
   HipBuf<Routes> routes;
-  HipBuf<byte_t> scratch;
+  HipBuf<byte_t> x16, scratch;
 
   byte_t *at(const char *key) const { return weights.at(prefix + key).get(); }
+  int *overflow() const { return picked.get() + 1; }
   float *floats(const char *key) const { return reinterpret_cast<float *>(at(key)); }
 
   void load(const char *path, const Gguf *g)
@@ -250,12 +264,18 @@ private:
     }
   }
 
-  void dense(const char *key, const float *from, float *to, int cols, int out, int n, bool add = false, bool relu = false)
+  // osmos's products (mm.h), a prompt's rows and decode's one alike: a row's bits do not depend on n. ready: x16
+  // already holds from.
+  void dense(const char *key, const float *from, float *to, int cols, int out, int n, bool ready = false)
   {
-    if (n > 1)
-      dense_rows<kTile><<<dim3(out / kBlockRows, (n + kTile - 1) / kTile), kBlock>>>(at(key), from, to, cols, out, n, add, relu);
-    else
-      dense_rows<1><<<out / kBlockRows, kBlock>>>(at(key), from, to, cols, out, n, add, relu);
+    if (!mm_tokens(QTYPE_Q8_0, at(key), out, to, out, nullptr, 0, nullptr, 0, cols, from, cols, n, x16.get(), overflow(),
+                   ready, nullptr))
+      throw std::runtime_error(prefix + key + ": the product was not launched");
+  }
+  void residual(const char *key, const float *from, int cols, int n)
+  {
+    dense(key, from, sum.get(), cols, hidden, n);
+    add_rows<<<dim3(hidden / 128, n), 128>>>(x.get(), sum.get(), hidden);
   }
   void mamba(int m, int n)
   {
@@ -265,7 +285,7 @@ private:
     scan<<<inner / 4, 128>>>(a.get(), b.get(), memory.states.get() + size_t(m) * inner * state, floats("ssm_a"),
                              floats("ssm_d"), floats("ssm_dt.bias"), mixed.get(), n);
     rms<<<n * groups, 256>>>(mixed.get(), floats("ssm_norm.weight"), b.get(), inner / groups, groups);
-    dense("ssm_out.weight", b.get(), x.get(), inner, hidden, n, true);
+    residual("ssm_out.weight", b.get(), inner, n);
   }
   void moe(int n)
   {
@@ -274,16 +294,17 @@ private:
     group_routes<<<1, experts>>>(index.get(), routes.get(), n);
     expert_rows<false><<<dim3(width / kBlockRows, experts), kBlock>>>(at("ffn_up_exps.weight"), y.get(), a.get(), routes.get());
     expert_rows<true><<<dim3(hidden / kBlockRows, experts), kBlock>>>(at("ffn_down_exps.weight"), a.get(), b.get(), routes.get());
-    dense("ffn_up_shexp.weight", y.get(), shared.get(), hidden, shared_width, n, false, true);
-    dense("ffn_down_shexp.weight", shared.get(), x.get(), shared_width, hidden, n, true);
+    dense("ffn_up_shexp.weight", y.get(), shared.get(), hidden, shared_width, n);
+    relu2_rows<<<dim3(shared_width / 128, n), 128>>>(shared.get(), shared_width);
+    residual("ffn_down_shexp.weight", shared.get(), shared_width, n);
     mix<<<dim3(hidden / 128, n), 128>>>(x.get(), b.get(), coef.get());
   }
   void attend(int i, int n)
   {
     float *k = memory.keys.get() + size_t(i) * memory.stride, *v = memory.values.get() + size_t(i) * memory.stride;
     dense("attn_q.weight", y.get(), a.get(), hidden, inner, n);
-    dense("attn_k.weight", y.get(), rows.get(), hidden, kv, n);
-    dense("attn_v.weight", y.get(), v + size_t(pos) * kv, hidden, kv, n);
+    dense("attn_k.weight", y.get(), rows.get(), hidden, kv, n, true);
+    dense("attn_v.weight", y.get(), v + size_t(pos) * kv, hidden, kv, n, true);
     store_keys<<<dim3(kv / 128, n), 128>>>(rows.get(), k, pos);
     if (n > 1)
       prompt_attention<<<dim3(heads_q, (n + kQueryRows - 1) / kQueryRows), 32 * kQueryRows / kQueries>>>(
@@ -293,6 +314,6 @@ private:
       one_shares<<<dim3(kv / head_dim, pos / kSpan + 1), 512>>>(a.get(), k, v, shares.get(), pos);
       one_join<<<heads_q, 32>>>(shares.get(), b.get(), pos);
     }
-    dense("attn_output.weight", b.get(), x.get(), inner, hidden, n, true);
+    residual("attn_output.weight", b.get(), inner, n);
   }
 };

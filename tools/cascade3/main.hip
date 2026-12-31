@@ -199,7 +199,7 @@ private:
       while (mp->pos < length && heard == Heard::nothing)
       {
         mp->forward(r.prompt.data() + mp->pos, std::min(chunk, length - mp->pos));
-        ok(hipDeviceSynchronize());
+        mp->settle();
         heard = cmdq.poll_active(r.rid);
         if (mp->pos < length && heard == Heard::nothing)
         {
