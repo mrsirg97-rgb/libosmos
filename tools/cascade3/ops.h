@@ -2,6 +2,7 @@
 #include "cascade.h"
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
+#include "x16.h"
 
 using byte_t = unsigned char;
 __device__ float sum32(float a)
@@ -16,16 +17,29 @@ __global__ void embed(const byte_t *w, const int *ids, float *x)
   const byte_t *b = w + (size_t(ids[blockIdx.y]) * (hidden / 32) + i / 32) * 34;
   x[blockIdx.y * hidden + i] = __half2float(*(const __half *)b) * int(((const signed char *)b)[2 + i % 32]);
 }
-__global__ void rms(const float *x, const float *w, float *y, int n, int ng = 1)
+// Row blockIdx.y's group blockIdx.x of n values over their RMS, times w, as the next product's x16 (a chunk's rows, then
+// zeros to a whole tile) and, where y is set, as F32. add, where set, is summed into x first: the residual before it.
+__global__ void norm(float *x, const float *add, const float *w, float *y, _Float16 *x16, int *overflow, int n, int count)
 {
-  int j = threadIdx.x;
-  x += blockIdx.x * n;
-  y += blockIdx.x * n;
-  w += blockIdx.x % ng * n;
+  const int j = threadIdx.x, t = blockIdx.y, first = blockIdx.x * n, cols = gridDim.x * n;
+  if (t >= count)
+  {
+    for (int i = j; i < n; i += 256)
+      x16[mm::x16_at(t, first + i, cols)] = 0;
+    return;
+  }
+  const size_t row = size_t(t) * cols + first;
+  x += row;
+  w += first;
   __shared__ float s[256];
   float a = 0;
   for (int i = j; i < n; i += 256)
-    a += x[i] * x[i];
+  {
+    float v = x[i];
+    if (add)
+      x[i] = v += add[row + i];
+    a += v * v;
+  }
   s[j] = a;
   __syncthreads();
   for (int d = 128; d; d /= 2)
@@ -34,9 +48,14 @@ __global__ void rms(const float *x, const float *w, float *y, int n, int ng = 1)
       s[j] += s[j + d];
     __syncthreads();
   }
-  float f = rsqrtf(s[0] / n + 1e-5f);
+  const float f = rsqrtf(s[0] / n + 1e-5f);
   for (int i = j; i < n; i += 256)
-    y[i] = (x[i] * f) * w[i];
+  {
+    const float v = (x[i] * f) * w[i];
+    if (y)
+      y[row + i] = v;
+    mm::x16_put(x16, t, first + i, cols, v, overflow);
+  }
 }
 // Lower index wins on ties, as in the scalar traversal. Exhausted lanes (id < 0) always lose.
 __device__ void best32(float &value, int &id)

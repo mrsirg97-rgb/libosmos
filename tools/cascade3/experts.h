@@ -8,26 +8,41 @@ extern "C"
 #include "osmos/model/qtype.h"
 }
 
-// The kernels beside osmos's matrix products, which only write: squared ReLU, the residual's sum, the experts' sum.
-__global__ void relu2_rows(float *x, int n)
+// The kernels beside osmos's matrix products, which only write F32.
+__device__ float relu2(float a) { return a <= 0.0f ? 0.0f : a * a; }
+// Rows of x (idx's where set, -1 none; else count of them) through squared ReLU, as the next product's x16. A thread
+// writes eight neighbours of a tile's row.
+__global__ void relu2_x16(const float *x, const int *idx, _Float16 *x16, int *overflow, int cols, int count)
 {
-  float &to = x[size_t(blockIdx.y) * n + blockIdx.x * blockDim.x + threadIdx.x];
-  to = to <= 0.0f ? 0.0f : to * to;
+  constexpr int run = 8;
+  const int t = blockIdx.y, c = (blockIdx.x * blockDim.x + threadIdx.x) * run, r = t >= count ? -1 : idx ? idx[t] : t;
+  if (c >= cols)
+    return;
+  _Float16 h[run] = {};
+  bool over = false;
+  if (r >= 0)
+#pragma unroll
+    for (int i = 0; i < run; ++i)
+    {
+      const float v = relu2(x[size_t(r) * cols + c + i]);
+      over |= !(fabsf(v) <= mm::kF16Max);
+      h[i] = _Float16(v);
+    }
+  if (over)
+    atomicOr(overflow, 1);
+  __builtin_memcpy(x16 + mm::x16_at(t, c, cols), h, sizeof h);
 }
-__global__ void add_rows(float *x, const float *from, int n)
-{
-  const size_t i = size_t(blockIdx.y) * n + blockIdx.x * blockDim.x + threadIdx.x;
-  x[i] += from[i];
-}
-// where: a pick's row in out. Summed in rank order.
-__global__ void mix(float *x, const float *out, const int *where, const float *coeff)
+// The residuals of the shared expert and of the routed ones, summed in rank order. where: a pick's row in out.
+__global__ void mix(float *x, const float *shared, const float *out, const int *where, const float *coeff)
 {
   const int t = blockIdx.y, i = blockIdx.x * blockDim.x + threadIdx.x;
+  const size_t at = size_t(t) * hidden + i;
   float a = 0;
   for (int k = t * active; k < (t + 1) * active; ++k)
     a += out[size_t(where[k]) * hidden + i] * coeff[k];
-  x[size_t(t) * hidden + i] += a;
+  x[at] = (x[at] + shared[at]) + a;
 }
+constexpr int whole_tiles(int rows) { return (rows + MM_TILE - 1) / MM_TILE * MM_TILE; }
 
 // The routed experts on osmos's grouped products: the picks sorted by expert into 16-row tiles, each expert's rows read
 // together. A row's bits do not depend on the rows beside it.
@@ -64,9 +79,8 @@ public:
         !mm_x16_rows(x, hidden, t.gidx, b.slots, hidden, x16.get(), overflow, nullptr) ||
         !product(0, width, hidden, t.xg, h, t.yg))
       return false;
-    relu2_rows<<<dim3(width / 64, rows), 64>>>(h, width);
-    return mm_x16_rows(h, width, t.hidx, b.slots, width, x16.get(), overflow, nullptr) &&
-           product(2, hidden, width, t.xd, out, t.yd);
+    relu2_x16<<<dim3((width / 8 + 63) / 64, whole_tiles(b.slots)), 64>>>(h, t.hidx, f16(x16), overflow, width, b.slots);
+    return product(2, hidden, width, t.xd, out, t.yd);
   }
 
 private:

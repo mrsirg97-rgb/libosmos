@@ -183,7 +183,7 @@ CASCADE := $(BIN_DIR)/osmos-serve-cascade3
 CASCADE_OBJS := $(OBJ_DIR)/tools/cascade3/main.o $(OBJ_DIR)/tools/cascade3/validate.o
 $(OBJ_DIR)/tools/cascade3/main.o: tools/cascade3/main.hip
 	@mkdir -p $(dir $@)
-	$(HIPCC) -O3 -ffp-contract=off -std=c++17 -Wall -Wextra -Werror $(DEPFLAGS) -Iinclude --offload-arch=$(HIP_ARCH) -c $< -o $@
+	$(HIPCC) -O3 -ffp-contract=off -std=c++17 -Wall -Wextra -Werror $(DEPFLAGS) -Iinclude -I$(KERNEL_DIR) --offload-arch=$(HIP_ARCH) -c $< -o $@
 $(OBJ_DIR)/tools/cascade3/validate.o: tools/cascade3/validate.cc
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) $(DEPFLAGS) -c $< -o $@

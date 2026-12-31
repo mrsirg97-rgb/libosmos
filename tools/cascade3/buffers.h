@@ -60,6 +60,8 @@ private:
   }
 };
 
+inline _Float16 *f16(const HipBuf<unsigned char> &b) { return reinterpret_cast<_Float16 *>(b.get()); }
+
 struct FileGuard
 {
   FILE *f = nullptr;
