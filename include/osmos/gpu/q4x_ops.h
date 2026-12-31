@@ -94,6 +94,7 @@ bool q4x_delta_fused_runs(const Q4xDeltaNormRun *runs, uint32_t n_runs, uint32_t
                           const Q4xX16 *side, void *stream);
 
 /* Device-control-table Qwen4 DeltaNet & PLE conv dispatches for CUDA Graph capture/replay (0-ULP identical to *_runs). */
+#define Q4X_CTRL_MAX_LEN 9u /* max per-run token length supported by Q4x *_ctrl graph kernels (1 root + 8 drafts) */
 typedef struct Q4xConvCtrl
 {
   const float *x;
@@ -112,7 +113,7 @@ typedef struct Q4xSsmPrepCtrl
   float *y, *qk, *g, *b;
   float *const *rings;             /* device [n_runs]: per-run conv ring pointers */
   const uint32_t *off, *len, *cur; /* device [n_runs] */
-  uint32_t n_runs;
+  uint32_t n_runs, max_len;
   bool all_one;
 } Q4xSsmPrepCtrl;
 

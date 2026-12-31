@@ -120,9 +120,12 @@ static void test_deltanet_ctrl(uint32_t n_runs, const uint32_t* lens, bool prep_
   const Q4xX16 sd_c = {d_x16_c, d_ovf_c, kIn, 0u};
   const Q4xSsmPrepCtrl pc = {d_qkv, prep_gates ? d_al : nullptr, prep_gates ? d_be : nullptr, d_cv_c, d_qk_c,
                              prep_gates ? d_g_c : nullptr, prep_gates ? d_b_c : nullptr, d_conv, d_off, d_len, d_cur,
-                             n_runs, max_len == 1u};
+                             n_runs, max_len, max_len == 1u};
   const Q4xDeltaFusedCtrl dc = {d_cv_c, d_g_c, d_b_c, d_z, d_qk_c, d_fo_c, d_ssm, d_off, d_len, d_cur,
                                 n_runs, n_tok, max_len};
+  // Pre-poison ctrl scratch buffers so any skipped token (e.g. t=8 at max_len=9) fails instead of matching zero-init.
+  CHECK(hipMemset(d_cv_c, 0x3f, (size_t) n_tok * kCh * sizeof(float)) == hipSuccess);
+  CHECK(hipMemset(d_qk_c, 0x3f, (size_t) n_tok * kQkr * sizeof(float)) == hipSuccess);
 
   const int steps = graph_replay ? 3 : 1;
 #ifdef OSMOS_HAS_CUDA_GRAPHS
@@ -154,6 +157,9 @@ static void test_deltanet_ctrl(uint32_t n_runs, const uint32_t* lens, bool prep_
                             prep_gates ? d_a : nullptr, kEps, kSlots, st));
     CHECK(q4x_delta_fused_runs(dr.data(), n_runs, kKh, kVh, kDim, kEps, kSlots, true, d_nw, &sd_r, st));
 
+    // Re-poison ctrl scratch before each replay iteration so skipped rows cannot silently reuse prior step values.
+    CHECK(hipMemsetAsync(d_cv_c, 0x3f, (size_t) n_tok * kCh * sizeof(float), st) == hipSuccess);
+    CHECK(hipMemsetAsync(d_qk_c, 0x3f, (size_t) n_tok * kQkr * sizeof(float), st) == hipSuccess);
     CHECK(hipMemcpyAsync(d_cur, cur.data(), n_runs * 4u, hipMemcpyHostToDevice, st) == hipSuccess);
 #ifdef OSMOS_HAS_CUDA_GRAPHS
     if (graph_replay) {
@@ -342,7 +348,7 @@ static void test_attn_qsa_ctrl(uint32_t n_runs, const int32_t* pos0_in, const ui
   const int32_t** d_pgs = dev_from(d_pages);
   float** d_ixrs = dev_from(ixr_c);
 
-  const uint32_t len_bucket = max_len == 1u ? 1u : (max_len <= 4u ? 4u : 8u);
+  const uint32_t len_bucket = max_len == 1u ? 1u : (max_len <= 4u ? 4u : Q4X_CTRL_MAX_LEN);
   const uint32_t nv_cap = ((max_nv + 255u) & ~255u);
   const uint32_t max_ch = (uint32_t) ((dense_lim - 1u) / 128u + 1u);
   const Q4xQkKvCtrl qkc = {d_qf, d_kr, d_vr, d_q_c, d_gt_c, d_kc_c, d_vc_c, d_pos0, d_off, d_len, d_pgs,
@@ -420,33 +426,54 @@ int main() {
     std::printf("no GPU, skipped\n");
     return 77;
   }
-  // 1. DeltaNet ctrl parity: S=1 decode, S=4 decode, S=1 verify (SPLIT=8), S=2 verify (SPLIT=8), S=4 verify (SPLIT=1)
+  // 1. DeltaNet ctrl parity: S=1 decode, S=4 decode, S=1 verify (5 & 9 tok), S=2 verify (6 & 9 tok), S=4 verify
   const uint32_t l1[] = {1};
   const uint32_t l4_1[] = {1, 1, 1, 1};
   const uint32_t l1_5[] = {5};
+  const uint32_t l1_9[] = {9};
   const uint32_t l2_v[] = {3, 6};
+  const uint32_t l2_9[] = {4, 9};
   const uint32_t l4_v[] = {1, 3, 5, 2};
+  const uint32_t l4_9[] = {1, 4, 9, 5};
   test_deltanet_ctrl(1, l1, true, true);
   test_deltanet_ctrl(4, l4_1, false, true);
   test_deltanet_ctrl(1, l1_5, true, true);
+  test_deltanet_ctrl(1, l1_9, false, true);
+  test_deltanet_ctrl(1, l1_9, true, true);
   test_deltanet_ctrl(2, l2_v, false, true);
+  test_deltanet_ctrl(2, l2_9, false, true);
   test_deltanet_ctrl(4, l4_v, true, true);
-  std::printf("  deltanet ctrl + graph replay: 0-ULP EXACT\n");
+  std::printf("  deltanet ctrl + graph replay (1..9 tok): 0-ULP EXACT\n");
 
-  // 2. QK-KV + QSA + Attention ctrl parity: dense S=1, sparse S=1 decode, sparse S=4 verify, mixed dense+sparse S=4
+  // Fail-closed bounds checks on max_len > Q4X_CTRL_MAX_LEN
+  {
+    Q4xSsmPrepCtrl bad_p{};
+    bad_p.n_runs = 1, bad_p.max_len = Q4X_CTRL_MAX_LEN + 1u;
+    CHECK(!q4x_ssm_prep_ctrl(&bad_p, 16, 32, Q4X_SSM_STATE, 4, (const float*) 1, nullptr, nullptr, 1e-6f, 9, nullptr));
+    bad_p.max_len = 0u;
+    CHECK(!q4x_ssm_prep_ctrl(&bad_p, 16, 32, Q4X_SSM_STATE, 4, (const float*) 1, nullptr, nullptr, 1e-6f, 9, nullptr));
+    Q4xIxPickCtrl bad_i{};
+    bad_i.n_runs = 1, bad_i.n_tok = 10, bad_i.max_len = Q4X_CTRL_MAX_LEN + 1u, bad_i.nv_cap = 256, bad_i.page_size = 128;
+    CHECK(!q4x_ix_pick_ctrl(&bad_i, 4, 4, 64, (float*) 1, 1024, nullptr));
+  }
+
+  // 2. QK-KV + QSA + Attention ctrl parity: dense S=1, sparse S=1 decode/9-tok, sparse S=4 verify (5 & 9 tok), mixed
   const int32_t p_dense[] = {120, 200};
   const uint32_t ld2[] = {1, 3};
   test_attn_qsa_ctrl(2, p_dense, ld2, false);
 
   const int32_t p_sp1[] = {1023};  // completes pooled block 255
   test_attn_qsa_ctrl(1, p_sp1, l1, true);
+  test_attn_qsa_ctrl(1, p_sp1, l1_9, true);
 
   const int32_t p_sp4[] = {511, 767, 1020, 1535};
   test_attn_qsa_ctrl(4, p_sp4, l4_v, true);
+  test_attn_qsa_ctrl(4, p_sp4, l4_9, true);
 
   const int32_t p_mix4[] = {100, 255, 600, 1200};  // mixed dense (pos<259) + sparse (pos>=259)
   test_attn_qsa_ctrl(4, p_mix4, l4_v, true);
-  std::printf("  qk_kv + qsa + attn ctrl + graph capture: 0-ULP EXACT\n");
+  test_attn_qsa_ctrl(4, p_mix4, l4_9, true);
+  std::printf("  qk_kv + qsa + attn ctrl + graph capture (1..9 tok): 0-ULP EXACT\n");
 
   std::printf("[test_q4x_ctrl_gpu] ok\n");
   return 0;
