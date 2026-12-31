@@ -216,7 +216,7 @@ A few quick numbers to set realistic expectations:
 
 - **Strix Halo (`140W`), one coding session:** 95B `nemochonk-nano --q8-dense` writes ~75 tok/s, lossless 180B `hy4.1-flash` ~44 tok/s, and 768B `osmos-evo-1214-s --q5k-dense` ~39 tok/s while streaming off NVMe.
 - **Strix Halo (`70W` low power):** actual package draw drops to **44.5–59.5 W** (cutting energy per token by **33–39%**), while the 8 model families keep **91–99% of their 1-stream speed** and **82–99% at 8 streams** — including `71.3 tok/s` (`0.71 J/tok`) on the 768B DeepSeek pack at `50.7 W`.
-- **RTX 5090, eight streams at once:** `osmos35b` and `qwen4-35b-a3b-fp8 --int4` reach **1,260–1,277 tok/s** on 1× 5090, and lossless 180B `hy4.1-flash` hits **333 tok/s** on 2× 5090.
+- **RTX 5090 (`1× & 2×`):** on 1× 5090, `osmos35b` reaches **1,096 tok/s** across 8 streams (shipped code) and dense 30B `muse-glimmer-1.5` hits **522 tok/s** single-stream (**433 tok/s** coding session, **938 tok/s** at 4 streams); on 2× 5090, lossless 180B `hy4.1-flash` writes **101 tok/s** and 768B `osmos-evo-1214-s --q5k-dense` writes **61 tok/s** in a coding session.
 
 Drafted speed always depends on what you're generating — code and structured JSON draft much better than open-ended prose. All runs below are hash-verified with **0 token diffs** across stream counts (`S=1..16`), plain vs drafted, `140W` vs `70W`, and multi-GPU splits. Per-release logs live in [CHANGELOG.md](CHANGELOG.md).
 
@@ -363,25 +363,27 @@ Measured on **1× & 2× RTX 5090** (`sm_120`, 32 GB GDDR7 each, CUDA 13.0 + Clan
 </picture>
 
 <details>
-<summary>Blackwell multi-stream decode table (<code>v0.38.6</code>, <code>osmos-api</code> 128-tok C11 code &amp; <code>decode_bench.py</code>)</summary>
+<summary>Blackwell multi-stream decode table (<code>decode_bench.py</code>, 2K prompt / 128 decode)</summary>
 
-| Pack · Config | GPUs | 4K Prefill | Plain: `1 / 4 / 8` streams | Drafted: `1 / 4 / 8` streams |
+Tok/s of all streams together at `1 / 2 / 4 / 8` streams: every token, from the last prompt read to the last stream's end. `v0.39.2`, CUDA 13.0 (Clang 20). The text ships in `tools/serve/workload/`, so `python3 tools/serve/decode_bench.py --exe bin/cuda/osmos-serve --config <pack dir>` reproduces a row.
+
+| Pack · Config | GPUs | Plain | Drafted, code | Drafted, prose |
 | --- | --- | ---: | ---: | ---: |
-| `osmos35b` *(v0.38.6)* | 1×5090 | **9,954 tok/s** | 163.8 / 563.2 / **988.3 tok/s** | 299.4 / 792.3 / **1,276.8 tok/s** |
-| `qwen4-35b-a3b-fp8 --int4` *(v0.38.6)* | 1×5090 | **11,805 tok/s** | 177.3 / 600.4 / **1,114.9 tok/s** | 326.6 / 810.6 / **1,260.4 tok/s** *(DFlash2: 280.6)* |
-| `qwen4-35b-a3b-fp8` *(lossless, v0.38.6)* | 2×5090 | **11,444 tok/s** | 145.7 / 486.2 / **897.0 tok/s** | 266.5 / 685.9 / **1,111.1 tok/s** *(DFlash2: 217.0)* |
-| `nemochonk-nano-liberated --q8-dense` *(v0.38.6)* | 2×5090 | **8,245 tok/s** | 206.6 / 570.9 / **864.1 tok/s** | **329.5** / 631.1 / 817.8 tok/s |
-| `nemochonk-nano-liberated-q1 --kv-q4 --q8-dense` *(v0.38.6)* | 1×5090 | **6,693 tok/s** | 207.4 / 557.4 / **831.5 tok/s** | **272.0** / 517.4 / 732.6 tok/s |
-| `nemochonk-nano-liberated` *(lossless BF16, v0.38.6)* | 2×5090 | — | 160.4 / 509.6 / **791.8 tok/s** | 249.7 / 536.0 / **795.9 tok/s** |
-| `muse-glimmer-1.5` *(30B dense, v0.37.1)* | 1×5090 | **6,487 tok/s** | 87.5 / 330.4 / **649.1 tok/s** | 208.4 / 505.1 / **685.2 tok/s** *(984.7 S=16)* |
-| `hy4.1-flash` *(180B lossless INT4†, v0.38.6)* | 2×5090 | **2,294 tok/s** | 76.6 / 203.6 / **332.7 tok/s** | **106.5** / 201.1 / **324.9 tok/s** *(auto-skip >5 lanes)* |
-| `nemochonk-nano-liberated` *(lossless, 24T)* | 1×5090 | — | 98.3 / 172.0 / **188.7 tok/s** | **114.0** / 166.3 / 181.6 tok/s |
-| `osmos-evo-1214-s --q5k-dense` *(768B, auto-CPU, v0.38.6)* | 2×5090 | **1,449 tok/s** | 46.1 / **127.4 tok/s** *(S=1/4)* | 71.7 / **143.8 tok/s** *(S=1/4)* |
-| `hy4.1-flash` *(180B lossless INT4†, v0.38.6)* | 1×5090 | — | 57.8 / **133.7 tok/s** *(S=1/4)* | **61.9** / 109.2 tok/s *(S=1/4)* |
-| `osmos-evo-1214-s --q5k-dense` *(768B, auto-CPU, v0.38.6)* | 1×5090 | — | 33.2 / **95.8 tok/s** *(S=1/4)* | 46.3 / **102.7 tok/s** *(S=1/4)* |
-| `ud-q2_k_xl-1214 --q5k-dense` *(768B, auto-CPU, v0.38.6)* | 2×5090 | **695 tok/s** | 24.5 / **83.0 tok/s** *(S=1/4)* | 31.6 / **94.9 tok/s** *(S=1/4)* |
+| `osmos35b` | 1×5090 | 133.2 / 247.6 / 404.9 / **762.9** | 319.5 / 423.3 / 658.8 / **1,095.9** | 221.4 / 341.6 / 561.0 / **860.8** |
+| `qwen4-35b-a3b-fp8` *(lossless)* | 2×5090 | 134.4 / 243.3 / 420.0 / **670.6** | 375.8 / 421.7 / 660.5 / **990.2** | 209.2 / 301.0 / 481.4 / **739.1** |
+| `muse-glimmer-1.5` *(30B dense, INT4)* | 1×5090 | 87.0 / 166.5 / 326.4 / **634.3** | 521.8 / 720.9 / **938.2** / 880.8 | 136.1 / 225.5 / 402.4 / **541.0** |
+| `qwen4-35b-a3b-fp8 --int4`\* | 1×5090 | 158.4 / 283.1 / 428.9 / **591.1** | 383.6 / 500.8 / 678.6 / **825.5** | 223.2 / 325.3 / 497.5 / **655.1** |
+| `nemochonk-nano-liberated --q8-dense` | 2×5090 | 180.8 / 309.0 / 470.6 / **661.8** | 215.9 / 326.4 / 511.4 / **563.8** | 249.3 / 344.9 / 470.9 / **495.7** |
+| `nemochonk-nano-liberated` *(lossless BF16)* | 2×5090 | 156.4 / 253.1 / 426.6 / **604.1** | 185.4 / 284.1 / 434.5 / **482.4** | 187.6 / 261.8 / 370.8 / **423.9** |
+| `nemochonk-nano-liberated-q1 --kv-q4 --q8-dense` | 1×5090 | 163.1 / 284.3 / **498.9** / 491.8 | 220.9 / 305.4 / **410.8** / 405.0 | 315.5 / 320.8 / **407.6** / 370.8 |
+| `nemochonk-nano-liberated` *(lossless, 24T)* | 1×5090 | 91.2 / 123.0 / 154.7 / **176.5** | 102.0 / 133.0 / 166.7 / **180.3** | 103.4 / 123.4 / 149.4 / **164.6** |
+| `hy4.1-flash` *(180B lossless INT4)* | 2×5090 | 66.0 / 104.7 / 143.5 / **178.0** | 77.3 / 120.6 / 163.2 / **172.2** | 76.6 / 112.2 / **134.0** / 128.1 |
+| `osmos-evo-1214-s --q5k-dense` *(768B)*\* | 2×5090 | 44.3 / 68.3 / 84.3 / **108.1** | 73.0 / 103.4 / 103.7 / **124.3** | 56.1 / 72.7 / 98.5 / **119.4** |
+| `hy4.1-flash` *(180B lossless INT4, S=1/2/4)* | 1×5090 | 46.7 / 61.9 / **80.5** | 47.0 / 71.0 / **90.1** | 50.3 / 71.4 / **84.2** |
+| `osmos-evo-1214-s --q5k-dense` *(768B, S=1/2/4)*\* | 1×5090 | 35.1 / 47.7 / **56.9** | 50.5 / 69.5 / **72.5** | 34.7 / 45.6 / **58.8** |
+| `ud-q2_k_xl-1214 --q5k-dense` *(768B, S=1/2/4)*\* | 2×5090 | 23.9 / 35.2 / **42.9** | 33.0 / 48.7 / **50.1** | 20.0 / 27.1 / **36.6** |
 
-*†`hy4.1-flash` Blackwell multi-stream measured via warm `osmos-api` C11 code decode with `--picks` (0-ULP bit-exact across 1×/2× GPU and plain/DFly2.1; automatic DFly2.1 skip past 5 active lanes on RAM-spilled CUDA).*
+*\*Flags used to fit 32 GiB VRAM / 96 GiB RAM at `S=4–8`: `qwen4-35b-a3b-fp8 --int4` with `--kv-tokens=20480`; `osmos-evo-1214-s` with `--kv-tokens=24576` (`2×5090`) / `--kv-tokens=16384` (`1×5090`); `ud-q2_k_xl-1214` with `--budget 132 --kv-tokens=16384`. All 13 packs passed with 0 hash diffs across stream counts, plain vs drafted, and `1×` vs `2×` GPU. Earlier `v0.38.6` rows measured other prompts and stopped at the first stream's end: their numbers do not compare with these.*
 
 </details>
 
@@ -418,20 +420,24 @@ Measured on **1× & 2× RTX 5090** (`sm_120`, 32 GB GDDR7 each, CUDA 13.0 + Clan
 </picture>
 
 <details>
-<summary>Blackwell coding session (<code>session_bench.py --fast</code>) &amp; 4×8 concurrent agents (<code>agent_bench.py</code>) table</summary>
+<summary>Blackwell coding session (<code>v0.39.2</code>, shipped 9-step <code>session_bench.py</code>) &amp; 4×8 concurrent agents (<code>v0.37.1</code>, <code>agent_bench.py</code>)</summary>
 
-| Pack · Config | GPUs | Session median (drafted / plain) | 4×8 Agents wall | 4×8 TTFT `p50 / p95` |
-| --- | --- | ---: | ---: | ---: |
-| `nemochonk-nano-liberated-q1 --kv-q4` | 1×5090 | **284.5** / 219.6 tok/s | **46.6 s** | 0.32 / 3.69 s |
-| `nemochonk-nano-liberated --q8-dense` *(v0.37.1)* | 2×5090 | **272.9 tok/s** | **46.4 s** | 0.23 / 3.08 s |
-| `osmos35b` | 1×5090 | **251.3** / 155.7 tok/s | **41.1 s** | 0.28 / 3.84 s |
-| `qwen4-35b-a3b-fp8 --int4` *(v0.37.1)* | 1×5090 | **249.2** / 159.0 tok/s | **39.8 s** | 0.19 / 2.82 s |
-| `qwen4-35b-a3b-fp8` *(lossless, v0.37.1)* | 2×5090 | **221.6 tok/s** | **41.5 s** | 0.24 / 2.92 s |
-| `nemochonk-nano-liberated` *(lossless, 24T)* | 2×5090 | **210.1 tok/s** | **52.1 s** | 0.35 / 3.89 s |
-| `muse-glimmer-1.5` *(30B dense, v0.37.1)* | 1×5090 | **193.4** / 89.6 tok/s *(7.8 s wall)* | **50.2 s** | 0.27 / 4.20 s |
-| `nemochonk-nano-liberated` *(lossless, 24T)* | 1×5090 | **118.5 tok/s** | **129.4 s** | 1.36 / 12.99 s |
-| `osmos-evo-1214-s --q5k-dense` *(768B, 24T)* | 2×5090 | **51.8 tok/s** | **276.4 s** | 3.31 / 25.55 s |
-| `ud-q2_k_xl-1214 --q5k-dense` *(768B, 24T)* | 2×5090 | **30.4 tok/s** | **504.8 s** | 7.99 / 50.52 s |
+| Pack · Config | GPUs | Session median (drafted / plain) | Session wall · TTFT `p50` | 4×8 Agents wall *(v0.37.1)* | 4×8 TTFT `p50 / p95` |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `muse-glimmer-1.5` *(30B dense)* | 1×5090 | **432.7** / 81.5 tok/s | 6.4 s · 0.07 s | **50.2 s** | 0.27 / 4.20 s |
+| `qwen4-35b-a3b-fp8 --int4` | 1×5090 | **361.9** / 171.6 tok/s | 4.8 s · 0.22 s | **39.8 s** | 0.19 / 2.82 s |
+| `osmos35b` | 1×5090 | **352.2** / 157.7 tok/s | 5.2 s · 0.06 s | **41.1 s** | 0.28 / 3.84 s |
+| `qwen4-35b-a3b-fp8` *(lossless)* | 2×5090 | **308.3** / 140.7 tok/s | 5.7 s · 0.18 s | **41.5 s** | 0.24 / 2.92 s |
+| `nemochonk-nano-liberated --q8-dense` | 2×5090 | **293.2** / 194.3 tok/s | 6.4 s · 0.07 s | **46.4 s** | 0.23 / 3.08 s |
+| `nemochonk-nano-liberated-q1 --kv-q4 --q8-dense` | 1×5090 | **291.5** / 202.9 tok/s | 6.6 s · 0.09 s | **46.6 s** | 0.32 / 3.69 s |
+| `nemochonk-nano-liberated` *(lossless BF16)* | 2×5090 | **225.7 tok/s** | 8.3 s · 0.10 s | **52.1 s** | 0.35 / 3.89 s |
+| `nemochonk-nano-liberated` *(lossless, 24T)* | 1×5090 | **112.2 tok/s** | 21.8 s · 0.59 s | **129.4 s** | 1.36 / 12.99 s |
+| `hy4.1-flash` *(180B lossless INT4)* | 2×5090 | **101.0** / 69.4 tok/s | 18.8 s · 0.78 s | — | — |
+| `osmos-evo-1214-s --q5k-dense` *(768B)* | 2×5090 | **60.9** / 38.5 tok/s | 48.4 s · 1.08 s | **276.4 s** | 3.31 / 25.55 s |
+| `osmos-evo-1214-s --q5k-dense` *(768B)* | 1×5090 | **44.7 tok/s** | 57.4 s · 1.15 s | — | — |
+| `ud-q2_k_xl-1214 --q5k-dense` *(768B)*\* | 2×5090 | **35.2 tok/s** | 85.4 s · 2.63 s | **504.8 s** | 7.99 / 50.52 s |
+
+*\*`v0.39.2` session columns replay the shipped 9-step `tools/serve/workload/session-code` fixture via `session_bench.py` (`9/9` parsed, `9/9` continued in place, `9/9` drafted == plain and `1×` == `2×` GPU bit-exact; `ud-q2_k_xl-1214` with `"budget_gib": 132`). Earlier `v0.37.1` session rows used an 8-step external recording; the `4×8` agent columns are from `v0.37.1`.*
 
 </details>
 

@@ -11,9 +11,9 @@ Outputs light and dark 200-DPI PNGs into docs/charts/ for GitHub <picture> embed
     - session_speed-{light,dark}.png          (single-stream real coding session replay + DFlash2 markers)
     - quality_eval-{light,dark}.png           (HumanEval-164, GSM8K-100, Agent-Tool-20)
     - dflash2_scaling-{light,dark}.png        (Qwen4 DFlash2 vs inline MTP S=1..16 + draft latency L=1..16)
-    - blackwell_scaling-{light,dark}.png      (NVIDIA Blackwell 1x/2x RTX 5090 multi-stream + v0.38.6 speedups)
+    - blackwell_scaling-{light,dark}.png      (NVIDIA Blackwell 1x/2x RTX 5090 multi-stream code scaling & S=1 plain/prose/code)
     - blackwell_depth-{light,dark}.png        (NVIDIA Blackwell 4K -> 1M prompt processing & plain decode vs depth)
-    - blackwell_session-{light,dark}.png      (NVIDIA Blackwell coding session replay)
+    - blackwell_session-{light,dark}.png      (NVIDIA Blackwell 9-step coding session replay)
 """
 import math
 import os
@@ -1080,7 +1080,7 @@ def make_dflash2_scaling(mode):
 
 
 # ---------------------------------------------------------------------------
-# Chart 6: NVIDIA Blackwell (1x & 2x RTX 5090) Multi-Stream Decode & v0.38.6 Speedups
+# Chart 6: NVIDIA Blackwell (1x & 2x RTX 5090) Multi-Stream Decode & S=1 Plain/Prose/Code
 # ---------------------------------------------------------------------------
 def make_blackwell_scaling(mode):
     t = THEMES[mode]
@@ -1091,27 +1091,27 @@ def make_blackwell_scaling(mode):
     ax1 = fig.add_subplot(gs[0])
     ax2 = fig.add_subplot(gs[1])
 
-    # Left panel: Best-of-mode aggregate decode scaling (1 vs 4 vs 8 streams, 0-ULP bit-exact, v0.38.6)
+    # Left panel: Drafted shipped-code aggregate decode scaling (1 vs 4 vs 8 streams, 0-ULP bit-exact, v0.39.2)
     labels = [
         "osmos35b\n35B QAT\n1×5090",
-        "Qwen4-FP8\n--int4\n1×5090",
         "Qwen4-FP8\nLossless\n2×5090",
-        "NemoChonk Q8\n95B MXFP4\n2×5090",
-        "NemoChonk Q1\n95B IQ1_M\n1×5090",
-        "NemoChonk BF16\n95B Lossless\n2×5090",
         "Muse-Glimmer\n30B Dense\n1×5090",
-        "Hy4.1-flash\n180B INT4†\n2×5090",
+        "Qwen4-FP8\n--int4\n1×5090",
+        "NemoChonk Q8\n95B MXFP4\n2×5090",
+        "NemoChonk BF16\n95B Lossless\n2×5090",
+        "NemoChonk Q1\n95B IQ1_M\n1×5090",
         "NemoChonk BF16\n95B Offload*\n1×5090+CPU",
+        "Hy4.1-flash\n180B INT4\n2×5090",
         "DS-1214-s Q5\n768B Stream*\n2×5090+CPU",
-        "Hy4.1-flash\n180B INT4†\n1×5090+CPU",
+        "Hy4.1-flash\n180B INT4\n1×5090+CPU",
         "DS-1214-s Q5\n768B Stream*\n1×5090+CPU",
         "DS-1214 Q2XL\n768B Stream*\n2×5090+CPU",
     ]
     is_int4 = ["--int4" in lb for lb in labels]
-    # Best of drafted/plain per stream count (S=8=0 for S=4-only configs)
-    s1 = [299.4,  326.6,  266.5, 329.5, 272.0, 249.7, 208.4, 106.5, 114.0,  71.7,  61.9,  46.3, 31.6]
-    s4 = [792.3,  810.6,  685.9, 631.1, 557.4, 536.0, 505.1, 203.6, 172.0, 143.8, 133.7, 102.7, 94.9]
-    s8 = [1276.8, 1260.4, 1111.1, 864.1, 831.5, 795.9, 685.2, 332.7, 188.7,   0.0,   0.0,   0.0,  0.0]
+    # Clean post-prefill decode tok/s to last stream's end (S=8=0 for S=4-only configs)
+    s1 = [319.5, 375.8, 521.8, 383.6, 215.9, 185.4, 220.9, 102.0,  77.3,  73.0, 47.0, 50.5, 33.0]
+    s4 = [658.8, 660.5, 938.2, 678.6, 511.4, 434.5, 410.8, 166.7, 163.2, 103.7, 90.1, 72.5, 50.1]
+    s8 = [1095.9, 990.2, 880.8, 825.5, 563.8, 482.4, 405.0, 180.3, 172.2, 124.3,  0.0,  0.0,  0.0]
 
     x = np.arange(len(labels))
     w = 0.265
@@ -1129,8 +1129,8 @@ def make_blackwell_scaling(mode):
     ax1.set_xticks(x)
     ax1.set_xticklabels(labels, fontsize=7.5, fontweight="medium")
     ax1.set_ylabel("Aggregate Decode Throughput (tok/s)", fontsize=9.8, fontweight="semibold", labelpad=7)
-    ax1.set_ylim(0, 1430)
-    ax1.set_title("Multi-Stream Decode Scaling on 1× & 2× RTX 5090 (0-ULP Bit-Exact)", fontsize=10.5, fontweight="semibold", pad=10)
+    ax1.set_ylim(0, 1240)
+    ax1.set_title("Multi-Stream Decode Scaling (Drafted, Shipped Code · 0-ULP Bit-Exact)", fontsize=10.5, fontweight="semibold", pad=10)
 
     for bars in (b1, b4, b8):
         for bar in bars:
@@ -1138,55 +1138,48 @@ def make_blackwell_scaling(mode):
             if h <= 0:
                 continue
             ax1.text(
-                bar.get_x() + bar.get_width() / 2, h + 13.0,
+                bar.get_x() + bar.get_width() / 2, h + 11.0,
                 f"{h:.0f}" if h >= 100 else f"{h:.1f}",
                 ha="center", va="bottom", fontsize=6.5, fontweight="semibold", color=t["fg"],
             )
 
-    # Right panel: v0.38.5 -> v0.38.6 Blackwell speedup across all 4 optimized families (higher is better)
-    metrics = [
-        "Hy4.1 180B (2×5090)\nDFly2.1 S=1",
-        "DS-1214 Q2XL (2×5090)\nDSpark S=4",
-        "DS-1214-s Q5 (2×5090)\nDSpark S=1",
-        "DS-1214-s Q5 (2×5090)\nDSpark S=4",
-        "Hy4.1 180B (2×5090)\nAuto-Skip S=8",
-        "osmos35b (1×5090)\n4K Prefill",
-        "Qwen4-FP8 (2×5090)\nDFlash2 S=1",
-        "Nemo Q8 (2×5090)\n4K Prefill",
+    # Right panel: S=1 Plain vs Drafted Prose vs Drafted Code across flagship packs (v0.39.2 shipped workloads)
+    s1_rows = [
+        ("Muse-Glimmer 30B (1×)",  "Muse-Glimmer",    87.0, 136.1, 521.8),
+        ("Qwen4-FP8 --int4 (1×)",  "Qwen4-FP8-int4", 158.4, 223.2, 383.6),
+        ("Qwen4-FP8 35B (2×)",     "Qwen4-FP8",      134.4, 209.2, 375.8),
+        ("osmos35b 35B (1×)",      "osmos35b",       133.2, 221.4, 319.5),
+        ("NemoChonk Q1 95B (1×)",  "NemoChonk-Q1",   163.1, 315.5, 220.9),
+        ("NemoChonk Q8 95B (2×)",  "NemoChonk-Q8",   180.8, 249.3, 215.9),
+        ("Hy4.1-flash 180B (2×)",  "Hy4.1-flash",     66.0,  76.6,  77.3),
+        ("DS-1214-s Q5 768B (2×)", "DS-1214-s",       44.3,  56.1,  73.0),
     ]
-    v_before = [56.5,  51.4,  44.0,  97.7, 223.2, 7168.0, 182.2, 7470.2]
-    v_after  = [106.5, 94.9,  71.7, 143.8, 324.9, 9953.9, 217.0, 8245.3]
-    colors_r = [
-        t["models"]["Hy4.1-flash"], t["models"]["DS-1214-Q2XL"], t["models"]["DS-1214-s"], t["models"]["DS-1214-s"],
-        t["models"]["Hy4.1-flash"], t["models"]["osmos35b"], t["models"]["Qwen4-FP8"], t["models"]["NemoChonk-Q8"],
-    ]
-    speedups = [b / a for a, b in zip(v_before, v_after)]
-    y2 = np.arange(len(metrics))[::-1]
-    h2 = 0.35
-
+    y2 = np.arange(len(s1_rows))[::-1]
+    h2 = 0.255
     style_ax(ax2, t, "x")
-    ax2.set_xscale("log")
-    ax2.barh(y2 + h2 / 2, v_before, height=h2, color=t["muted"], alpha=0.52, label="v0.38.5 (before)", zorder=3)
-    ax2.barh(y2 - h2 / 2, v_after,  height=h2, color=colors_r, zorder=3)
-    # Proxy legend entry for v0.38.6
-    h_r, l_r = ax2.get_legend_handles_labels()
-    h_r.append(Patch(facecolor=t["models"]["Hy4.1-flash"], edgecolor="none", label="v0.38.6 (after)"))
-    l_r.append("v0.38.6 (after)")
+    ax2.barh(y2 + h2, [r[2] for r in s1_rows], height=h2, color=t["muted"], alpha=0.58, label="Plain", zorder=3)
+    ax2.barh(y2,      [r[3] for r in s1_rows], height=h2, color=t["s4"],    alpha=0.90, label="Drafted, prose", zorder=3)
+    ax2.barh(y2 - h2, [r[4] for r in s1_rows], height=h2, color=[t["models"][r[1]] for r in s1_rows], label="Drafted, code", zorder=3)
 
     ax2.set_yticks(y2)
-    ax2.set_yticklabels(metrics, fontsize=7.8, fontweight="semibold")
-    ax2.set_xlim(25, 115000)
-    ax2.set_xlabel("Throughput (tok/s, log scale — higher is better)", fontsize=9.3, fontweight="semibold", labelpad=6)
-    ax2.set_title("v0.38.5 → v0.38.6 Blackwell Speedups (0-ULP)", fontsize=10.3, fontweight="semibold", pad=10)
-    ax2.legend(handles=h_r, labels=l_r, loc="upper right", frameon=True, facecolor=t["bg"], edgecolor=t["spine"], fontsize=7.6)
+    ax2.set_yticklabels([r[0] for r in s1_rows], fontsize=7.9, fontweight="semibold")
+    ax2.set_xlim(0, 665)
+    ax2.set_xlabel("Single-Stream Decode Throughput (tok/s)", fontsize=9.3, fontweight="semibold", labelpad=6)
+    ax2.set_title("Single-Stream (S=1): Plain vs Prose vs Code", fontsize=10.3, fontweight="semibold", pad=10)
+    ax2.legend(
+        handles=[
+            Patch(facecolor=t["muted"], alpha=0.58, label="Plain (no drafter)"),
+            Patch(facecolor=t["s4"],    alpha=0.90, label="Drafted, prose"),
+            Patch(facecolor=t["models"]["Muse-Glimmer"], edgecolor="none", label="Drafted, code (model color)"),
+        ],
+        loc="lower right", frameon=True, facecolor=t["bg"], edgecolor=t["spine"], fontsize=7.5,
+    )
 
-    for yi, a, b, sp, col in zip(y2, v_before, v_after, speedups, colors_r):
-        sa = f"{a/1000:.2f}K" if a >= 1000 else f"{a:.1f}"
-        sb = f"{b/1000:.2f}K" if b >= 1000 else f"{b:.1f}"
-        pct = (sp - 1.0) * 100.0
-        tag = f"{sb}  ({sp:.2f}×)" if sp >= 1.25 else f"{sb}  (+{pct:.1f}%)"
-        ax2.text(a * 1.10, yi + h2 / 2, sa, va="center", ha="left", fontsize=7.0, color=t["muted"], fontweight="medium")
-        ax2.text(b * 1.10, yi - h2 / 2, tag, va="center", ha="left", fontsize=7.4, color=col, fontweight="bold")
+    for yi, (_, ckey, vp, vpr, vc) in zip(y2, s1_rows):
+        sp = vc / vp
+        ax2.text(vp + 6,  yi + h2, f"{vp:.0f}", va="center", ha="left", fontsize=6.7, color=t["muted"], fontweight="medium")
+        ax2.text(vpr + 6, yi,      f"{vpr:.0f}", va="center", ha="left", fontsize=6.8, color=t["fg"], fontweight="medium")
+        ax2.text(vc + 6,  yi - h2, f"{vc:.0f} ({sp:.2f}×)", va="center", ha="left", fontsize=7.2, color=t["models"][ckey], fontweight="bold")
 
     ax1.legend(
         handles=[
@@ -1198,14 +1191,13 @@ def make_blackwell_scaling(mode):
         loc="upper right", frameon=True, facecolor=t["bg"], edgecolor=t["spine"], fontsize=8.4,
     )
     fig.suptitle(
-        "NVIDIA Blackwell (1× & 2× RTX 5090): Multi-Stream Scaling & v0.38.6 Speedups",
+        "NVIDIA Blackwell (1× & 2× RTX 5090): Multi-Stream Decode Scaling & Single-Stream Drafting",
         fontsize=13.2, fontweight="bold", y=0.968, color=t["fg"],
     )
     fig.text(
         0.5, 0.012,
-        "2× RTX 5090 (sm_120, 32 GB each) · Threadripper 7960X · 96 GB DDR5-6400 · Samsung 990 PRO · osmos v0.38.6 · 0-ULP bit-exact (drafted == plain == 1×GPU == 2×GPU)\n"
-        "†Hy4.1-flash (180B INT4 + --picks): 106.5 S=1 DFly2.1, 324.9 S=8 auto-skip / 332.7 plain, 2,294 tok/s 4K PP  ·  "
-        "*Auto-hybrid AVX-512 CPU + GPU offload on RAM-spilled 768B/180B packs  ·  -250 kernel spills (443 → 193)",
+        "2× RTX 5090 (sm_120, 32 GB each) · Threadripper 7960X · 96 GB DDR5-6400 · Samsung 990 PRO · osmos v0.39.2 (CUDA 13.0, Clang 20)\n"
+        "decode_bench.py on shipped tools/serve/workload/ (2K/128), every token to the last stream's end · 0 hash diffs across stream counts, plain vs drafted, and 1× vs 2× GPU · *with CPU expert offload",
         ha="center", va="bottom", fontsize=7.2, color=t["muted"], linespacing=1.35,
     )
 
@@ -1401,21 +1393,21 @@ def make_blackwell_session(mode):
 
     # (label, color_key, drafted_tps, plain_tps_or_None, is_int4, note)
     rows = [
-        ("NemoChonk Q1 (95B · 1×5090)",     "NemoChonk-Q1",   284.5, 219.6, False, "284.5 tok/s  ·  4.9 s wall · 0.16 s TTFT p50 · 8/8 in-place · plain 219.6 (8/8 exact)"),
-        ("NemoChonk Q8 (95B · 2×5090)",     "NemoChonk-Q8",   272.9, None,  False, "272.9 tok/s  ·  5.7 s wall · 0.13 s TTFT p50 · 8/8 in-place · inline MTP"),
-        ("osmos35b (35B · 1×5090)",         "osmos35b",       251.3, 155.7, False, "251.3 tok/s  ·  5.5 s wall · 0.13 s TTFT p50 · 8/8 in-place · plain 155.7 (8/8 exact)"),
-        ("Qwen4-FP8 --int4 (35B · 1×5090)", "Qwen4-FP8-int4", 249.2, 159.0, True,  "249.2 tok/s  ·  7.5 s wall · 0.26 s TTFT p50 · W4A4 + MTP · plain 159.0 (8/8 exact)"),
-        ("Qwen4-FP8 (35B · 2×5090)",        "Qwen4-FP8",      221.6, None,  False, "221.6 tok/s  ·  8.5 s wall · 0.27 s TTFT p50 · lossless FP8 · inline MTP"),
-        ("NemoChonk BF16 (95B · 2×5090*)",  "NemoChonk",      210.1, None,  False, "210.1 tok/s  ·  7.2 s wall · 0.16 s TTFT p50 · lossless BF16 + 24T CPU · 8/8 in-place"),
-        ("Muse-Glimmer (30B · 1×5090)",     "Muse-Glimmer",   193.4, 89.6,  False, "193.4 tok/s  ·  7.8 s wall · 0.13 s TTFT p50 · 8/8 in-place · plain 89.6 (2.16×, 8/8 exact)"),
-        ("NemoChonk BF16 (95B · 1×5090*)",  "NemoChonk-Q5",   118.5, None,  False, "118.5 tok/s  · 17.8 s wall · 0.76 s TTFT p50 · 29+29 GiB offload · 8/8 == 2×5090"),
-        ("DS-1214-s Q5 (768B · 2×5090*)",   "DS-1214-s",       51.8, None,  False, "51.8 tok/s   · 51.8 s wall · 1.75 s TTFT p50 · 58.5+37.9 GiB + NVMe · 8/8 in-place"),
-        ("DS-1214-s Q5 (768B · 1×5090*)",   "DS-1214-UD",      33.4, None,  False, "33.4 tok/s   · 66.8 s wall · 1.94 s TTFT p50 · single 5090 + 24T CPU · 8/8 == 2×5090"),
-        ("DS-1214 Q2XL (768B · 2×5090*)",   "DS-1214",         30.4, None,  False, "30.4 tok/s   · 94.6 s wall · 3.51 s TTFT p50 · 58.5+79.3 GiB + NVMe · 8/8 in-place"),
-        ("DS-1214 Q2XL (768B · 1×5090*)",   "DS-1214-Q2XL",    22.6, None,  False, "22.6 tok/s   · 125.4 s wall · 5.56 s TTFT p50 · single 5090 + 24T CPU · 8/8 == 2×5090"),
+        ("Muse-Glimmer (30B · 1×5090)",     "Muse-Glimmer",   432.7,  81.5, False, "432.7 tok/s  ·  6.4 s wall · 0.07 s TTFT p50 · plain 81.5 (5.31×, 9/9 exact)"),
+        ("Qwen4-FP8 --int4 (35B · 1×5090)", "Qwen4-FP8-int4", 361.9, 171.6, True,  "361.9 tok/s  ·  4.8 s wall · 0.22 s TTFT p50 · W4A4 + MTP · plain 171.6 (9/9 exact)"),
+        ("osmos35b (35B · 1×5090)",         "osmos35b",       352.2, 157.7, False, "352.2 tok/s  ·  5.2 s wall · 0.06 s TTFT p50 · inline MTP · plain 157.7 (9/9 exact)"),
+        ("Qwen4-FP8 (35B · 2×5090)",        "Qwen4-FP8",      308.3, 140.7, False, "308.3 tok/s  ·  5.7 s wall · 0.18 s TTFT p50 · lossless FP8 · plain 140.7 (9/9 exact)"),
+        ("NemoChonk Q8 (95B · 2×5090)",     "NemoChonk-Q8",   293.2, 194.3, False, "293.2 tok/s  ·  6.4 s wall · 0.07 s TTFT p50 · inline MTP · plain 194.3 (9/9 exact)"),
+        ("NemoChonk Q1 (95B · 1×5090)",     "NemoChonk-Q1",   291.5, 202.9, False, "291.5 tok/s  ·  6.6 s wall · 0.09 s TTFT p50 · Q4 KV + MTP · plain 202.9 (9/9 exact)"),
+        ("NemoChonk BF16 (95B · 2×5090)",   "NemoChonk",      225.7,  None, False, "225.7 tok/s  ·  8.3 s wall · 0.10 s TTFT p50 · lossless BF16 · 9/9 in-place"),
+        ("NemoChonk BF16 (95B · 1×5090*)",  "NemoChonk-Q5",   112.2,  None, False, "112.2 tok/s  · 21.8 s wall · 0.59 s TTFT p50 · 1×5090 + 24T CPU · 9/9 == 2×5090"),
+        ("Hy4.1-flash (180B · 2×5090*)",    "Hy4.1-flash",    101.0,  69.4, False, "101.0 tok/s  · 18.8 s wall · 0.78 s TTFT p50 · lossless INT4 · plain 69.4 (9/9 exact)"),
+        ("DS-1214-s Q5 (768B · 2×5090*)",   "DS-1214-s",       60.9,  38.5, False, "60.9 tok/s   · 48.4 s wall · 1.08 s TTFT p50 · NVMe + CPU · plain 38.5 (9/9 exact)"),
+        ("DS-1214-s Q5 (768B · 1×5090*)",   "DS-1214-UD",      44.7,  None, False, "44.7 tok/s   · 57.4 s wall · 1.15 s TTFT p50 · single 5090 + CPU · 9/9 == 2×5090"),
+        ("DS-1214 Q2XL (768B · 2×5090*)",   "DS-1214-Q2XL",    35.2,  None, False, "35.2 tok/s   · 85.4 s wall · 2.63 s TTFT p50 · NVMe + CPU · 9/9 in-place"),
     ]
 
-    fig, ax = plt.subplots(figsize=(15.8, 7.0), dpi=200)
+    fig, ax = plt.subplots(figsize=(16.2, 7.0), dpi=200)
     style_ax(ax, t, "x")
     y = np.arange(len(rows))[::-1]
     bars = ax.barh(
@@ -1433,7 +1425,7 @@ def make_blackwell_session(mode):
     ax.scatter(
         px, py, marker="D", s=46,
         facecolor=t["bg"], edgecolor=t["fg"], linewidth=1.6, zorder=5,
-        label="Plain decode (drafter off, 8/8 bit-exact vs drafted)",
+        label="Plain decode (drafter off, 9/9 bit-exact vs drafted)",
     )
     int4_patch = Patch(facecolor=t["models"]["Qwen4-FP8-int4"], edgecolor=t["bg"], hatch="///",
                        label="Opt-in --int4 W4A4 (0-ULP bit-exact)")
@@ -1443,14 +1435,14 @@ def make_blackwell_session(mode):
 
     ax.set_yticks(y)
     ax.set_yticklabels([r[0] for r in rows], fontsize=8.8, fontweight="semibold")
-    ax.set_xlim(0, 645)
+    ax.set_xlim(0, 880)
     ax.set_xlabel("Median Coding-Session Decode Speed (tok/s)", fontsize=9.6, fontweight="semibold", labelpad=6)
     ax.legend(handles=h_leg, labels=l_leg, loc="lower right", frameon=True,
               facecolor=t["bg"], edgecolor=t["spine"], fontsize=8.0)
 
     for bar, r in zip(bars, rows):
         ax.text(
-            bar.get_width() + 6.5, bar.get_y() + bar.get_height() / 2,
+            bar.get_width() + 9.0, bar.get_y() + bar.get_height() / 2,
             r[5], va="center", ha="left", fontsize=7.8, fontweight="medium", color=t["fg"],
         )
 
@@ -1460,11 +1452,11 @@ def make_blackwell_session(mode):
     )
     fig.text(
         0.5, 0.014,
-        "osmos v0.37.1 · tools/serve/session_bench.py --fast (8-step real multi-turn rig coding session, greedy, 0 loops, 8/8 parsed) · *with 24T CPU offload · 100% 0-ULP (drafted == plain == 1×GPU == 2×GPU)",
+        "osmos v0.39.2 · tools/serve/session_bench.py (shipped 9-step session-code, greedy, 0 loops, 9/9 parsed, 9/9 continued in place) · *with CPU offload · 100% 0-ULP (drafted == plain == 1×GPU == 2×GPU)",
         ha="center", va="bottom", fontsize=7.5, color=t["muted"],
     )
 
-    fig.subplots_adjust(left=0.21, right=0.985, top=0.905, bottom=0.105)
+    fig.subplots_adjust(left=0.205, right=0.985, top=0.905, bottom=0.105)
     fig.savefig(OUT_DIR / f"blackwell_session-{mode}.png", dpi=200, facecolor=t["bg"])
     plt.close(fig)
 
