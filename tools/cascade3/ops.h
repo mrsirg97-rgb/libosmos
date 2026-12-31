@@ -3,6 +3,12 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 #include "x16.h"
+#if !defined(__HIP_PLATFORM_AMD__)
+#error "Cascade 3's kernels have run on AMD alone"
+#endif
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE != 32
+#error "Cascade 3's kernels require Wave32 (gfx1151 / RDNA)"
+#endif
 
 using byte_t = unsigned char;
 __device__ float sum32(float a)

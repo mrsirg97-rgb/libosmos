@@ -16,15 +16,15 @@ extern "C"
 #include "osmos/run/engine.h"
 }
 
-// What a conversation leaves behind besides its tokens. Keys and values are held in whole spans (attention.h).
+// What a conversation leaves behind besides its tokens.
 constexpr size_t state_size = size_t(mamba_blocks) * inner * state, history_size = size_t(mamba_blocks) * channels * (taps - 1);
-constexpr size_t whole_spans(size_t positions) { return positions ? (positions + kSpan - 1) / kSpan * kSpan : 0; }
 struct Memory
 {
-  size_t stride; // floats a block's keys (or values) take
-  HipBuf<float> states, history, keys, values;
+  size_t stride; // values a block's keys (or values) take
+  HipBuf<float> states, history;
+  HipBuf<_Float16> keys, values;
   explicit Memory(int cap)
-      : stride(cap >= 1 && cap <= limit ? whole_spans(size_t(cap)) * kv
+      : stride(cap >= 1 && cap <= limit ? size_t(cap) * kv
                                         : throw std::runtime_error("invalid context capacity")),
         states(state_size), history(history_size), keys(attention_blocks * stride),
         values(attention_blocks * stride)
@@ -36,22 +36,22 @@ struct Memory
   Memory &operator=(Memory &&) noexcept = default;
   static size_t bytes(int cap)
   {
-    return sizeof(float) * (state_size + history_size + 2 * attention_blocks * whole_spans(size_t(cap)) * kv);
+    return sizeof(float) * (state_size + history_size) + sizeof(_Float16) * 2 * attention_blocks * size_t(cap) * kv;
   }
   void copy(const Memory &from, size_t positions)
   {
-    const size_t kv_floats = whole_spans(positions) * kv;
-    if (kv_floats > stride || kv_floats > from.stride)
+    const size_t rows = positions * kv;
+    if (rows > stride || rows > from.stride)
       throw std::runtime_error("snapshot copy exceeds context capacity");
-    auto move = [](float *to, const float *source, size_t n)
-    { ok(hipMemcpy(to, source, n * sizeof(float), hipMemcpyDeviceToDevice)); };
+    auto move = [](auto *to, const auto *source, size_t n)
+    { ok(hipMemcpy(to, source, n * sizeof *to, hipMemcpyDeviceToDevice)); };
     move(states.get(), from.states.get(), state_size);
     move(history.get(), from.history.get(), history_size);
-    if (kv_floats)
+    if (rows)
       for (int i = 0; i < attention_blocks; ++i)
       {
-        move(keys.get() + size_t(i) * stride, from.keys.get() + size_t(i) * from.stride, kv_floats);
-        move(values.get() + size_t(i) * stride, from.values.get() + size_t(i) * from.stride, kv_floats);
+        move(keys.get() + size_t(i) * stride, from.keys.get() + size_t(i) * from.stride, rows);
+        move(values.get() + size_t(i) * stride, from.values.get() + size_t(i) * from.stride, rows);
       }
   }
   void clear()
@@ -62,8 +62,8 @@ struct Memory
   void clear_all()
   {
     clear();
-    ok(hipMemset(keys.get(), 0, attention_blocks * stride * sizeof(float)));
-    ok(hipMemset(values.get(), 0, attention_blocks * stride * sizeof(float)));
+    ok(hipMemset(keys.get(), 0, attention_blocks * stride * sizeof(_Float16)));
+    ok(hipMemset(values.get(), 0, attention_blocks * stride * sizeof(_Float16)));
   }
 };
 
@@ -79,9 +79,9 @@ public:
       : cap(cap), memory(cap), last(hidden), ids(max_chunk), index(max_chunk * active), picked(2),
         x(max_chunk * hidden), y(max_chunk * hidden), sum(max_chunk * hidden), a(max_chunk * active * width),
         b(max_chunk * active * hidden), mixed(max_chunk * inner), shared(max_chunk * shared_width),
-        scores(max_chunk * experts), coef(max_chunk * active), rows(max_chunk * kv), logits(vocab),
-        shares(share_size(cap)), x16(max_chunk * inner * sizeof(_Float16)),
-        scratch(std::max(ops_argmax_scratch(1), ops_sample_scratch(1)))
+        scores(max_chunk * experts), coef(max_chunk * active), key(max_chunk * kv), value(max_chunk * kv), logits(vocab),
+        x16(max_chunk * inner * sizeof(_Float16)),
+        scratch(std::max(ops_argmax_scratch(1), ops_sample_scratch(1))), attention(cap)
   {
     load(path, g);
   }
@@ -92,7 +92,7 @@ public:
   // Device bytes past the weights for copies conversations: refused before anything is allocated.
   static size_t bytes(int cap, int copies)
   {
-    return size_t(copies) * (Memory::bytes(cap) + hidden * sizeof(float)) + share_size(cap) * sizeof(float);
+    return size_t(copies) * (Memory::bytes(cap) + hidden * sizeof(float)) + Attention::bytes(cap);
   }
 
   void forward(const int *tokens, int n)
@@ -164,13 +164,13 @@ public:
   }
 
 private:
-  static size_t share_size(int cap) { return whole_spans(size_t(cap)) / kSpan * heads_q * kShare; }
   std::unordered_map<std::string, HipBuf<byte_t>> weights;
   std::string prefix;
   HipBuf<int> ids, index, picked; // picked: the token, then the flag an input past F16's range sets
-  HipBuf<float> x, y, sum, a, b, mixed, shared, scores, coef, rows, logits, shares;
+  HipBuf<float> x, y, sum, a, b, mixed, shared, scores, coef, key, value, logits;
   HipBuf<byte_t> x16, scratch;
   Experts routed;
+  Attention attention;
 
   byte_t *at(const char *key) const { return weights.at(prefix + key).get(); }
   int *overflow() const { return picked.get() + 1; }
@@ -230,21 +230,13 @@ private:
   }
   void attend(int i, int n)
   {
-    float *k = memory.keys.get() + size_t(i) * memory.stride, *v = memory.values.get() + size_t(i) * memory.stride;
+    _Float16 *k = memory.keys.get() + size_t(i) * memory.stride, *v = memory.values.get() + size_t(i) * memory.stride;
     dense("attn_q.weight", a.get(), hidden, inner, n);
-    dense("attn_k.weight", rows.get(), hidden, kv, n);
-    dense("attn_v.weight", v + size_t(pos) * kv, hidden, kv, n);
-    store_keys<<<dim3(kv / 128, n), 128>>>(rows.get(), k, pos);
-    if (n > 1)
-      prompt_attention<<<dim3(heads_q, (n + kQueryRows - 1) / kQueryRows), 32 * kQueryRows / kQueries>>>(
-          a.get(), k, v, b.get(), pos, n);
-    else
-    {
-      one_shares<<<dim3(kv / head_dim, pos / kSpan + 1), 512>>>(a.get(), k, v, shares.get(), pos);
-      one_join<<<heads_q, 32>>>(shares.get(), b.get(), pos);
-    }
-    if (!mm_x16(b.get(), inner, n, inner, x16.get(), overflow(), nullptr))
-      throw std::runtime_error(prefix + "attn_output: its input was not converted");
+    dense("attn_k.weight", key.get(), hidden, kv, n);
+    dense("attn_v.weight", value.get(), hidden, kv, n);
+    store_kv<<<dim3(kv / 128, n), 128>>>(key.get(), value.get(), k + size_t(pos) * kv, v + size_t(pos) * kv, overflow());
+    if (!attention.run(a.get(), k, v, pos, n, b.get(), f16(x16), overflow()))
+      throw std::runtime_error(prefix + "attn: attention was not launched");
     dense("attn_output.weight", sum.get(), inner, hidden, n);
   }
 };
