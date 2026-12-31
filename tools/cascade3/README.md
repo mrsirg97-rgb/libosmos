@@ -7,7 +7,7 @@ its own residual. No family in `src/` has that schedule, so it runs in its own e
 
 ## Run it
 
-On ROCm 7.2, from the repo's root:
+On ROCm 7.15 or newer (measured on 10.1), from the repo's root:
 
 ```sh
 git submodule update --init third_party/libevt
@@ -27,8 +27,10 @@ top_p, top_k, min_p and seed work as they do for the other families.
 - One conversation at a time (`parallel` 1), no drafter, no images, no structured outputs (`response_format` / `strict` / forced `tool_choice`), and no thinking budgets.
 - Only this file: Q4_0 experts, Q8_0 for the other matrices. Any other shape or type is refused at load.
 - Two prompts are kept in memory, none on disk. A prompt goes on from a kept one only when it starts with all of it:
-  Mamba's state cannot be rolled back.
-- The context is limited by memory: 36 KiB a token for the working copy and the two kept prompts, 4.5 GiB at 131,072.
+  Mamba's state cannot be rolled back. Two chats that share only a system prompt share nothing, a third chat pushes one
+  out, and a client that drops earlier reasoning at a new user message has that prompt read from the start.
+- Strix Halo alone: its own kernels have not run on CUDA, and the build refuses it.
+- The context is limited by memory: 18 KiB a token for the working copy and the two kept prompts, 2.25 GiB at 131,072.
 
 ## Test it
 
@@ -45,5 +47,5 @@ python3 tools/cascade3/engine_test.py bin/osmos-serve-cascade3 $model tokenizer 
 python3 tools/cascade3/http_test.py bin/osmos-api $model 4000 32000                   # through osmos-api, timed
 ```
 
-`engine_test.py` compares the first step's logits with `reference.py`, a NumPy forward written from NVIDIA's
+`engine_test.py` compares every row's logits of two prompts with `reference.py`, a NumPy forward written from NVIDIA's
 [modeling_nemotron_h.py](https://huggingface.co/nvidia/Nemotron-Labs-Cascade-3-30B-A3B/blob/69f8b672dd1512d2c3025183798d2276ef400c52/modeling_nemotron_h.py).

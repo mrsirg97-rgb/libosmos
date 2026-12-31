@@ -10694,21 +10694,31 @@ NVIDIA's [configuration](https://huggingface.co/nvidia/Nemotron-Labs-Cascade-3-3
   weigh them. A shared expert is added. Both use squared ReLU, 1,856 and 3,712 wide.
 - `*` (6): 32 query heads over 2 key/value heads of 128, no rotary embedding (`rope_theta` in the file is not used).
 
-**Decision: its own process.** Every family in `src/` runs mixer and feed-forward in one layer, over the lane's shared
-matrices (int8 inputs, their own packs). This model has neither the layer nor the pack, and its published file is Q4_0
-experts with Q8_0 for the rest. `osmos-serve-cascade3` holds the forward and speaks `osmos-serve`'s protocol, so
-`osmos-api`, the templates, the tokenizer, `gen_parse` and the sampler are the ones every family uses. `osmos-serve`
-does not change. The cost: one conversation, no drafter, no kept state on disk. Should it earn a place in `src/`, the
+**Decision: its own process.** Every family in `src/` runs mixer and feed-forward in one layer; this model has blocks of
+one or the other. `osmos-serve-cascade3` holds the forward and speaks `osmos-serve`'s protocol, so `osmos-api`, the
+templates, the tokenizer, `gen_parse`, the sampler and, since the port below, the matrix and attention kernels are
+the ones other families use. `osmos-serve` does not change. The cost: one conversation, no drafter, no kept state on disk. Should it earn a place in `src/`, the
 kernels and tests move with it.
 
-**Arithmetic.** FP32 inputs and state, the file's weights as they are. A lane sums the same elements in the same order
-however many rows are read together, and attention's spans start at the same positions, so a prompt's logits have the
-same bits read 1, 7 or 512 tokens at a time, and decode's are a prompt's.
+**Arithmetic.** The matrices are osmos's (`mm_tokens_x16`, `mm_group`): F16 inputs, the file's weights unpacked to F16,
+sums in FP32. The router (`mv_strided`), the norms, Mamba's scan and its state are FP32. Attention is Muse-Glimmer's
+(`attn_core`, 16 query heads a key head), its keys and values F16; the gate it multiplies by is held at 1, this model
+having none. A lane sums the same elements in the same order however many rows are read together, and attention's chunks
+of keys start at fixed positions, so a prompt's logits have the same bits read 1, 7, 512 or 2,048 tokens at a time, and decode's are a prompt's. An input past
+F16's range refuses the request: an FP32 rerun of its chunk would give the rows beside it other bits.
 
-**Where a prompt's time went.** The first version read 73 tok/s. Timed kernel by kernel on three real blocks (`M`, `E`,
+**What F16 costs.** Against the NumPy forward, 279 rows of a tool prompt: mean KL 0.011, median 0.0004, 271 top tokens the
+same. The FP32 kernels before the port: 5e-11. Nearly all of it is at a few rows with several
+likely next tokens. The FP32 kernels with their matrices' inputs cut to 11 bits and no limit on range drift as far (0.011),
+so it is F16's precision; scaling the inputs would not help. On 512 rows of code after 1,536: KL 0.0004, perplexity
+2.2510 -> 2.2474. Attention's F16 keys and values alone, over 32,000 tokens of code, a row every 128: median KL 0.0002 in
+the first 8K and 0.00006 after, 248 of 250 top tokens the same, perplexity up 0.4 % (to 8K), 0.9 % (to 16K) and 1.2 % (to
+32K). Longer prompts were not compared.
+
+**Before the port: where a prompt's time went.** The first version read 73 tok/s. Timed kernel by kernel on three real blocks (`M`, `E`,
 `*`), scaled to the model, ms a token:
 
-| | first version, 128-token chunks | now, 512-token chunks |
+| | first version, 128-token chunks | FP32 kernels, 512-token chunks |
 |---|---:|---:|
 | experts | 6.68 | 0.81 |
 | Mamba in and out | 3.96 | 0.51 |
@@ -10728,17 +10738,39 @@ same bits read 1, 7 or 512 tokens at a time, and decode's are a prompt's.
 - *Decode's attention* was one wave a head walking the whole conversation, waiting on each load: 94 ms a token at 32,768
   tokens. Its spans now run side by side and are joined after: 2.8 ms, the same bits as a prompt's.
 
-This changed the logits' last bits (attention's order of sums). The reference below holds both.
+This changed the logits' last bits (attention's order of sums).
+
+**The port onto osmos's kernels** (0.40.0, ROCm 10.1, 140 W, tok/s; a commit a row):
+
+| | 2K prompt | 8K prompt | decode |
+|---|---:|---:|---:|
+| FP32 kernels | 610 | 579 | 52.5 |
+| the matrices outside the experts | 987 | 928 | 58.4 |
+| the experts, sorted into 16-row tiles | 1,752 | 1,562 | 58.6 |
+| the router | 1,825 | 1,649 | 60.1 |
+| 2,048-token chunks, the scan four channels a wave | 2,564 | 2,254 | 60.2 |
+| norms that add the residual and write F16 | 2,714 | 2,360 | 61.3 |
+| attention | 2,800 | 2,802 | 62.5 |
+
+- *Chunks.* 1,024 gained nothing on the FP32 kernels; on these, 8K reads at 1,650 / 1,870 / 1,980 tok/s with 512 / 1,024 /
+  2,048. 2,048 is `MM_MAX_TOKENS`. A STOP is seen between chunks.
+- *Scan.* Each channel read its group's B and C again. Four neighbours a wave read them once: 2.2x on 2,048 rows, the same
+  bits. Two and eight were slower at every size from 8 rows.
+- *Attention.* A 2,048-row chunk, ms, before and after: 5.5 / 2.3 with 2,048 keys, 41 / 13 with 8,192, 334 / 41 with
+  32,768, 1,261 / 146 with 131,072. A cold prompt of 131,084 tokens: 301.5 -> 69.6 s. It is still dense: a token's cost
+  grows with the tokens before it.
+- *Decode* is 90 % matrices, read near the memory's speed; 470 launches a token, 400 before the port and 650 at its most.
 
 **What is kept.** The prompt's state (Mamba's, the convolution's, keys and values, the last row) is copied apart after
 the read; the reply never touches it. Two such copies are kept. A read a client cancels keeps what it had read, and the
 same prompt goes on from there. Mamba's state cannot be rolled back, so a prompt that leaves a kept one is read from the
-start. Memory is checked before the weights are loaded: 12 KiB a token for each copy, the working one included.
+start. A client that drops earlier reasoning at the next user message leaves the kept prompt too.
+Memory is checked before the weights are loaded: 6 KiB a token for each copy, the working one included.
 
 **Template.** NVIDIA's `chat_template.jinja`, byte for byte (`cchat_render`), against its own rendering of 32 chats. It
 writes a scalar as Python's `str` (`True`, `None`) and a schema's extra keys one by one, unlike Qwen's; completions are
 Qwen's format. Digits are split one by one (pre `tekken`).
 
-**Checked** by `tools/cascade3/engine_test.py`: the logits of a 28-token prompt against a NumPy forward written from
-NVIDIA's `modeling_nemotron_h.py`; chunk sizes; kept prompts extended, replayed, evicted and left; a cancelled read;
+**Checked** by `tools/cascade3/engine_test.py`: every row's logits of a 28- and a 279-token prompt against a NumPy
+forward written from NVIDIA's `modeling_nemotron_h.py`; chunk sizes; kept prompts extended, replayed, evicted and left; a cancelled read;
 sampling; refusals. No other engine's logits were compared, and no quality evaluation was run.

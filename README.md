@@ -114,7 +114,7 @@ Aliases: `osmos1.7b` / `vibes1.7b` → `osmos1.7b-q8`, `qwen4-35b-a3b` → `qwen
 
 </details>
 
-Nemotron-Labs-Cascade-3-30B-A3B (Mamba-2, attention and MoE; 18.9 GB) runs on Strix Halo from its own engine process, experimental and not an installer pack: [tools/cascade3](tools/cascade3/README.md).
+Nemotron-Labs-Cascade-3-30B-A3B (Mamba-2, attention and MoE; 18.9 GB) runs on Strix Halo from its own engine process, experimental and not an installer pack: [tools/cascade3](tools/cascade3/README.md). It decodes at 62 tok/s without a drafter (140W and 70W) and reads a cold prompt of 4K / 32K / 131K tokens at 2,855 / 2,619 / 1,882 tok/s at 140W and 2,294 / 2,029 / 1,334 at 70W (v0.40.0, ROCm 10.1), one conversation at a time. For coding and several agents, `qwen4-35b-a3b-q4` is the better pick.
 
 ### 3. Connect your client
 
