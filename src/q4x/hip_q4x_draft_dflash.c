@@ -126,8 +126,6 @@ static void q4x_cleanup_err(void *host_ctx)
   overflow_reset(&f->df_ovf, rerr);
 }
 
-static uint64_t q4x_next_gen(void *host_ctx) { return ++((Q4xDfCtx *)host_ctx)->f->df_gen_next; }
-
 static DfBatchCtx make_batch(Q4xForward *f, Q4xDfCtx *ctx)
 {
   const uint64_t ga_floats = (uint64_t)f->max_tokens * (uint64_t)f->w->geo.n_used * (uint64_t)f->w->geo.ff_exp;
@@ -153,8 +151,7 @@ static DfBatchCtx make_batch(Q4xForward *f, Q4xDfCtx *ctx)
                       .ovf_hit = q4x_ovf_hit,
                       .settle_ovf = q4x_settle_ovf,
                       .reset_ovf = q4x_reset_ovf,
-                      .cleanup_err = q4x_cleanup_err,
-                      .next_gen = q4x_next_gen};
+                      .cleanup_err = q4x_cleanup_err};
 }
 
 static bool fill_views(Q4xForward *f, Q4xSeq *const *s, uint32_t lanes, DfSeqView *views, char err[OSMOS_ERR])

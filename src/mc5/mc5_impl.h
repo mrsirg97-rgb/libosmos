@@ -129,7 +129,6 @@ struct Mc5Forward
   int32_t *df_overflow, *df_pin_overflow; /* coherent mapped */
   OverflowFlag df_ovf;
   DfOvfTracker df_ovf_trk;
-  uint64_t df_gen;
   uint64_t steps; /* the steps run: a sequence's taps its last step's (Mc5Seq.step_id) */
   DfBuf d;
   OsmosProbe probe;

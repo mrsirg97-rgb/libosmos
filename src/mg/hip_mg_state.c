@@ -143,7 +143,7 @@ static void mg_s_commit(void *seq, const void *head, bool is_mark)
   s->f->st_busy = false;
   s->pos = h->pos, s->back = 0, s->prompt_end = 0, s->broken = false, s->step_n = 0;
   if (s->f->df)
-    df_state_commit(&h->df, &s->df, s->pos, ++s->f->df_gen);
+    df_state_commit(&h->df, &s->df, s->pos);
 }
 
 static StateSeqOps mg_s_ops(const MgSeq *s)

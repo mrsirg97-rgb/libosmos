@@ -260,7 +260,7 @@ bool q4x_seq_reset(Q4xSeq *s)
   memset(s->last, 0, sizeof s->last);
   memset(&s->mring, 0, sizeof s->mring), s->step_mpos = NULL;
   s->pend_pos = -1, s->step_n = 0, s->mtp_own = 0, s->mtp_seed_from = -1, s->mtp_seed_gen = 0; /* the head: nothing pending, no step */
-  df_cursor_reset(&s->df, 0, ++s->f->df_gen_next);                        /* the drafter: no context */
+  df_cursor_reset(&s->df, 0); /* the drafter: no context */
   s->broken = !ok;                                                        /* a reset that failed leaves it refused */
   return ok;
 }
@@ -400,7 +400,7 @@ static void q4x_s_commit(void *seq, const void *head, bool is_mark)
     s->mring = h->mring, s->step_mpos = NULL;
     s->pend_pos = h->pend_pos < h->pos ? h->pend_pos : -1, s->step_n = 0;
     s->mtp_own = s->mtp_own < h->pos ? s->mtp_own : h->pos, s->mtp_seed_from = -1, s->mtp_seed_gen = 0;
-    df_state_commit(&h->df, &s->df, s->pos, ++s->f->df_gen_next);
+    df_state_commit(&h->df, &s->df, s->pos);
   }
   else
   {
@@ -412,7 +412,7 @@ static void q4x_s_commit(void *seq, const void *head, bool is_mark)
         s->stage_seq[d]->kv_synced = 0;
     s->pend_pos = h->pend_pos, s->step_n = 0;
     s->mtp_own = s->f->mtp ? h->pos : 0, s->mtp_seed_from = -1, s->mtp_seed_gen = 0;
-    df_state_commit(&h->df, &s->df, s->pos, ++s->f->df_gen_next);
+    df_state_commit(&h->df, &s->df, s->pos);
     memcpy(s->last, h->last, sizeof h->last);
     s->mring = h->mring, s->step_mpos = NULL;
     s->broken = false;
@@ -489,7 +489,7 @@ bool q4x_seq_rollback(Q4xSeq *s, uint32_t n)
   s->pos -= (int32_t)n, s->back -= n;
   kv_pool_trim(s->f->kv_pool, &s->kv, (uint64_t)s->pos);
   if (s->f->df && s->df.pos > s->pos)
-    (void)df_cursor_rewind(&s->df, s->f->df_ring, s->pos, ++s->f->df_gen_next);
+    (void)df_cursor_rewind(&s->df, s->f->df_ring, s->pos);
   if (s->pend_pos >= s->pos)
     s->pend_pos = -1;
   if (s->mtp_own > s->pos)

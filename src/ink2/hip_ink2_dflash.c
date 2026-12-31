@@ -86,8 +86,7 @@ static DfBatchCtx make_batch_ctx(Ink2Forward *f, DfStdBridge *br)
                                 .head = h_head,
                                 .head_ready = h_head_ready},
                       .df_ovf = &f->df_ovf,
-                      .st_busy = &f->st_busy,
-                      .df_gen = &f->df_gen_next};
+                      .st_busy = &f->st_busy};
   DfBatchCtx b = {.df = f->df,
                   .d = &f->df_buf,
                   .df_ring = f->df_ring,
@@ -166,7 +165,7 @@ bool ink2_df_seq_make(Ink2Seq *s)
   Ink2Forward *f = s->f;
   if (!df_rings_alloc(NULL, f->ledger, &f->df->geo, f->df_ring, s->dk, s->dv))
     return false;
-  df_cursor_reset(&s->df, 0, ++f->df_gen_next);
+  df_cursor_reset(&s->df, 0);
   return true;
 }
 

@@ -171,7 +171,7 @@ static void ink2_s_commit(void *seq, const void *head, bool is_mark)
   if (s->f->mtp)
     ink2_mtp_state_commit(s, &h->dr, h->pos);
   else
-    df_state_commit(&h->dr, &s->df, h->pos, ++s->f->df_gen_next);
+    df_state_commit(&h->dr, &s->df, h->pos);
 }
 
 static StateSeqOps ink2_s_ops(const Ink2Seq *s)

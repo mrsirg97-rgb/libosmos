@@ -94,7 +94,6 @@ static DfBatchCtx make_batch(Lfm3Forward *f, DfLfm3Ctx *hc)
                          .df_ovf = &f->df_ovf,
                          .st_busy = &f->st_busy,
                          .tok_busy = &f->tok_busy,
-                         .df_gen = &f->df_gen,
                          .mm_gate_all = true};
   DfBatchCtx b = {.df = f->df,
                   .d = &f->d,

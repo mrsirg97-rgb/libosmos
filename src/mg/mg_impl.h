@@ -170,7 +170,6 @@ struct MgForward
   int32_t *df_overflow, *df_pin_overflow;
   OverflowFlag df_ovf;
   DfOvfTracker df_ovf_trk;
-  uint64_t df_gen;
   uint64_t steps;
   DfBuf d;
 

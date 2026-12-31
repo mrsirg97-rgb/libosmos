@@ -142,7 +142,6 @@ struct Ink2Forward
   int32_t *df_overflow, *df_pin_overflow;
   OverflowFlag df_ovf;
   DfOvfTracker df_ovf_tr;
-  uint64_t df_gen_next;
   uint64_t drafter_id; /* the DFlash2 drafter's or the MTP head's df_state_identity (0: none) */
   uint32_t df_ring;
   bool df_all_mm;

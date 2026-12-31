@@ -85,7 +85,7 @@ bool mc5_seq_rollback(Mc5Seq *s, uint32_t n)
     return s->broken = true, false;
   s->pos -= (int32_t)n, s->back -= n;
   kv_pool_trim(s->f->kv_pool, &s->kv, (uint64_t)s->pos);
-  df_cursor_rewind(&s->df, s->f->df_ring, s->pos, ++s->f->df_gen);
+  df_cursor_rewind(&s->df, s->f->df_ring, s->pos);
   return true;
 }
 
@@ -105,7 +105,7 @@ bool mc5_seq_reset(Mc5Seq *s, char err[OSMOS_ERR])
   kv_pool_release(s->f->kv_pool, &s->kv);
   s->pos = 0, s->back = 0, s->prompt_end = 0, s->broken = false;
   s->step_n = 0;
-  df_cursor_reset(&s->df, 0, ++s->f->df_gen); /* no step to seed from, no context */
+  df_cursor_reset(&s->df, 0); /* no step to seed from, no context */
   return true;
 }
 
@@ -201,7 +201,7 @@ static void mc5_s_commit(void *seq, const void *head, bool is_mark)
   const Header *h = head;
   s->f->st_busy = false;
   s->pos = h->pos, s->back = 0, s->prompt_end = 0, s->broken = false, s->step_n = 0;
-  df_state_commit(&h->df, &s->df, s->pos, ++s->f->df_gen);
+  df_state_commit(&h->df, &s->df, s->pos);
 }
 
 static StateSeqOps mc5_s_ops(const Mc5Seq *s)

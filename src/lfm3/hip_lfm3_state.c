@@ -188,7 +188,7 @@ static void lfm3_s_commit(void *seq, const void *head, bool is_mark)
   s->pos = h->pos, s->back = 0, s->prompt_end = 0;
   s->cur = (uint32_t)s->f->w->geo.conv_taps - 1u;
   s->closed = h->closed, s->stage = h->stage, s->step_n = 0, s->broken = false;
-  df_state_commit(&h->df, &s->df, s->pos, ++s->f->df_gen);
+  df_state_commit(&h->df, &s->df, s->pos);
 }
 
 static StateSeqOps lfm3_s_ops(const Lfm3Seq *s)

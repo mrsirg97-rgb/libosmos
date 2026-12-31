@@ -142,7 +142,6 @@ struct Lfm3Forward
   uint32_t df_ring;
   uint64_t df_id; /* df_state_identity: 0 without a drafter */
   uint64_t steps;
-  uint64_t df_gen;
   bool df_all_mm;
   OverflowFlag df_ovf;
   DfOvfTracker df_ovf_trk;

@@ -33,7 +33,7 @@ static void heads() {
   DfOvfTracker ovf = {};
   const DfStateView w = {&df, 7u, kRing, kWindow, k, v, &ovf}, none = {nullptr, 0u, 0u, 0u, k, v, &ovf};
   DfCursor c = {};
-  df_cursor_reset(&c, 0, 1);
+  df_cursor_reset(&c, 0);
   CHECK(!df_state_fill(&w, &c, 0).drafter);
   df_cursor_seed(&c, kRing, 0, 100);
   const DfStateHead h = df_state_fill(&w, &c, 100);
@@ -61,9 +61,9 @@ static void heads() {
   CHECK(df_state_parts(&w, &h, 100, p, 0, 7) == -1 && df_state_parts(&w, &e, 100, p, 3, 16) == 3);
   const DfStateHead flat = {7u, 10, 0u};
   CHECK(df_state_parts(&w, &flat, 40, p, 0, 16) == 4);
-  df_state_commit(&h, &c, 100, 9);
+  df_state_commit(&h, &c, 100);
   CHECK(c.lo == h.lo && c.pos == 100 && c.hi == 100 && !c.seed_gen);
-  df_state_commit(&e, &c, 100, 10);
+  df_state_commit(&e, &c, 100);
   CHECK(c.lo == 100 && c.pos == 100);
   std::printf("  a drafter's head: empty where nothing can be kept, eight bad ones refused: ok\n");
 }

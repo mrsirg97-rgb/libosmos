@@ -77,12 +77,11 @@ Q4xDflash *q4x_dflash_create_for(const Gguf *g, const Q4xDflashTarget *target, c
 void q4x_dflash_destroy(Q4xDflash *d);
 
 /* DFlash2 KV-ring cursor state (ring rows, position p at p % ring): [lo, pos) are contiguous valid seeded positions;
-   hi is the highest position (exclusive) written into the ring under lineage gen, so any position < hi - ring was
-   overwritten by wrap-around. */
+   hi is the highest position (exclusive) written into the ring since the last reset or rewind, so any position
+   < hi - ring was overwritten by wrap-around. */
 typedef struct DfCursor
 {
   int32_t lo, pos, hi;
-  uint64_t gen;
   uint64_t seed_gen; /* generation of this sequence's latest async seed (0 when verified or reset) */
 } DfCursor;
 
@@ -151,10 +150,9 @@ static inline void df_ovf_record_overflow(DfOvfTracker *t)
   t->clean_gen = t->next_gen;
 }
 
-static inline void df_cursor_reset(DfCursor *c, int32_t pos, uint64_t next_gen)
+static inline void df_cursor_reset(DfCursor *c, int32_t pos)
 {
   c->lo = c->pos = c->hi = pos;
-  c->gen = next_gen;
   c->seed_gen = 0;
 }
 
@@ -172,8 +170,8 @@ static inline void df_cursor_seed(DfCursor *c, uint32_t ring, int32_t from, int3
   }
 }
 
-/* Rewind cursor after rolling back sequence to pos. Returns true iff seeded positions were discarded (gen bumped). */
-static inline bool df_cursor_rewind(DfCursor *c, uint32_t ring, int32_t pos, uint64_t next_gen)
+/* Rewind cursor after rolling back sequence to pos. Returns true iff seeded positions were discarded. */
+static inline bool df_cursor_rewind(DfCursor *c, uint32_t ring, int32_t pos)
 {
   if (c->pos <= pos)
     return false;
@@ -189,7 +187,6 @@ static inline bool df_cursor_rewind(DfCursor *c, uint32_t ring, int32_t pos, uin
   c->hi = pos;
   if (c->lo == c->pos)
     c->seed_gen = 0;
-  c->gen = next_gen;
   return true;
 }
 

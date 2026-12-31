@@ -207,7 +207,6 @@ struct Q4xForward
   uint32_t df_ring;    /* a sequence's drafter rings' rows: the drafter's window and Q4X_SLOTS (max_ctx at most) */
   uint64_t df_id;      /* df_state_identity: 0 without a DFlash2 drafter */
   uint32_t df_vocab;   /* DFlash2 shortlist vocab rows scored by the head (valid_vocab when o->df_vocab == 0) */
-  uint64_t df_gen_next; /* monotonic per-forward lineage counter for sequence DFlash2 ring preservation across marks */
   Q4xDfBuf d;
   void **dev, **tab_dev, **mtp_dev, **ov_dev; /* a tensor's bytes on the device, by its index in its file's table (the
                                                  model's - none where the overlay or external table stands in for it -,
@@ -387,7 +386,7 @@ struct Q4xSeq
   uint32_t step_row0, step_n, step_t0; /* step_t0: its first token's place in the step (its taps' row) */
   uint64_t step_id;                     /* the forward's step it was in (Q4xForward.steps): DFlash's taps its own */
   /* with a drafter: each layer's key and value rings (df_ring rows of kv floats, position p at p % df_ring), the
-     context positions they hold (df.lo .. df.pos - 1, high-water df.hi, lineage df.gen) */
+     context positions they hold (df.lo .. df.pos - 1, high-water df.hi) */
   float *dk[Q4X_DFLASH_MAX_LAYERS], *dv[Q4X_DFLASH_MAX_LAYERS];
   DfCursor df;
   int32_t *step_tok; /* [max_tokens], host */

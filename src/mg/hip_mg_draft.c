@@ -281,7 +281,6 @@ static DfBatchCtx batch_ctx(MgForward *f, MgDfAdapter *a)
                                   .head_ready = h_head_ready},
                         .df_ovf = &f->df_ovf,
                         .st_busy = &f->st_busy,
-                        .df_gen = &f->df_gen,
                         .customize_host = a_customize_host};
   DfBatchCtx b = {.df = f->df,
                   .d = &f->d,

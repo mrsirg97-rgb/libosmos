@@ -104,7 +104,7 @@ bool mg_seq_rollback(MgSeq *s, uint32_t n)
   if (s->f->kv_pool)
     kv_pool_trim(s->f->kv_pool, &s->kv, (uint64_t)s->pos);
   if (s->f->df)
-    df_cursor_rewind(&s->df, s->f->df_ring, s->pos, ++s->f->df_gen);
+    df_cursor_rewind(&s->df, s->f->df_ring, s->pos);
   return true;
 }
 
@@ -126,6 +126,6 @@ bool mg_seq_reset(MgSeq *s, char err[OSMOS_ERR])
   s->pos = 0, s->back = 0, s->prompt_end = 0, s->broken = false;
   s->step_n = 0;
   if (s->f->df)
-    df_cursor_reset(&s->df, 0, ++s->f->df_gen);
+    df_cursor_reset(&s->df, 0);
   return true;
 }

@@ -18,9 +18,9 @@ int main(void)
   DfOvfTracker tr;
   memset(&tr, 0, sizeof tr);
   DfCursor s1 = {0}, s2 = {0}, s3 = {0};
-  df_cursor_reset(&s1, 0, 1);
-  df_cursor_reset(&s2, 0, 1);
-  df_cursor_reset(&s3, 0, 1);
+  df_cursor_reset(&s1, 0);
+  df_cursor_reset(&s2, 0);
+  df_cursor_reset(&s3, 0);
 
   /* s2 and s3 seed cleanly, then a draft sync verifies both */
   df_ovf_mark_seeded(&tr, &s2.seed_gen);
@@ -40,7 +40,7 @@ int main(void)
   assert(!df_ovf_is_poisoned(&tr, s3.seed_gen));
 
   /* resetting s1 clears its poisoned seed_gen */
-  df_cursor_reset(&s1, 10, 2);
+  df_cursor_reset(&s1, 10);
   assert(!df_ovf_is_poisoned(&tr, s1.seed_gen));
 
   /* saturating DF_OVF_BAD_MAX overflow windows falls back cleanly to bad_all_below */

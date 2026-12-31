@@ -468,7 +468,7 @@ static void check_dflash_mark_ring() {
   CHECK(q_mk->df.lo == 0 && q_mk->df.pos == (int32_t)P);
   CHECK(oseq_draft_all(&s_mk, &y0, 1, 0.0f, 0.0f, &d_mk, &c_mk, &n_mk, err));
   CHECK(n_mk == n_ref && std::memcmp(c_ref, c_mk, (size_t)n_ref * sizeof(float)) == 0);
-  df_cursor_reset(&((Q4xSeq*)oseq_impl(s_mk))->df, (int32_t)P, ++q_mk->f->df_gen_next);
+  df_cursor_reset(&((Q4xSeq*)oseq_impl(s_mk))->df, (int32_t)P);
   // Mutation check: with the ring wiped (no context), drafter confidences differ from the preserved-ring run
   CHECK(oseq_draft_all(&s_mk, &y0, 1, 0.0f, 0.0f, &d_wiped, &c_wiped, &n_wiped, err));
   CHECK(n_wiped == n_ref && std::memcmp(c_ref, c_wiped, (size_t)n_ref * sizeof(float)) != 0);
@@ -570,7 +570,7 @@ static void check_dflash_mark_ring() {
     osmos_destroy(em);
   }
   osmos_close(m);
-  std::printf("  DFlash2 mark_load ring preservation, seed_window (2048 vs MTP 1M), & stale-lineage: ok (%d drafts 0-ULP identical)\n", n_ref);
+  std::printf("  DFlash2 mark_load ring preservation, seed_window (2048 vs MTP 1M), & a second load: ok (%d drafts 0-ULP identical)\n", n_ref);
 }
 
 static void check_commit4_q4x_invariants() {

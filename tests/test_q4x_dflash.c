@@ -256,46 +256,44 @@ static void qwen4_dflash(const char *home)
 static void df_cursor_tests(void)
 {
   DfCursor c;
-  uint64_t g = 0;
   const uint32_t ring = 2056;
   /* 1. What a rewind costs the drafter: rows of the window before the new position overwritten or never seeded */
-  df_cursor_reset(&c, 0, ++g);
+  df_cursor_reset(&c, 0);
   df_cursor_seed(&c, ring, 0, 4000);
   assert(df_cursor_lost(&c, ring, 2048, 4000) == 0 && df_cursor_lost(&c, ring, 2048, 3992) == 0);
   assert(df_cursor_lost(&c, ring, 2048, 3900) == 92); /* 100 back, 8 of slack */
   assert(df_cursor_lost(&c, ring, 2048, 1000) == 1000); /* every row of [0, 1000) gone */
   assert(df_cursor_lost(&c, ring, 2048, 4001) == 2048); /* not seeded to there */
-  df_cursor_reset(&c, 0, ++g);
+  df_cursor_reset(&c, 0);
   df_cursor_seed(&c, ring, 0, 500);
   assert(df_cursor_lost(&c, ring, 2048, 100) == 0);
 
   /* 2. Single seed larger than ring clamps lo to to - ring */
-  df_cursor_reset(&c, 0, ++g);
+  df_cursor_reset(&c, 0);
   df_cursor_seed(&c, ring, 0, 4096);
   assert(c.lo == 4096 - (int32_t)ring && c.pos == 4096 && c.hi == 4096);
 
-  /* 3. Rollback above df.pos (normal rejected drafts) does NOT bump gen; rollback below df.pos DOES bump gen */
-  df_cursor_reset(&c, 0, ++g);
+  /* 3. Rollback above df.pos (normal rejected drafts) changes nothing; below df.pos it discards */
+  df_cursor_reset(&c, 0);
   df_cursor_seed(&c, ring, 0, 100);
-  const uint64_t g_pre = c.gen;
-  assert(!df_cursor_rewind(&c, ring, 105, g + 1)); /* rejected unseeded drafts: pos 105 > df.pos 100 */
-  assert(c.gen == g_pre && c.lo == 0 && c.pos == 100);
-  assert(df_cursor_rewind(&c, ring, 94, ++g)); /* explicit rollback discarding [94, 100) */
-  assert(c.gen != g_pre && c.lo == 0 && c.pos == 94 && c.hi == 94);
+  assert(!df_cursor_rewind(&c, ring, 105)); /* rejected unseeded drafts: pos 105 > df.pos 100 */
+  assert(c.lo == 0 && c.pos == 100);
+  assert(df_cursor_rewind(&c, ring, 94)); /* explicit rollback discarding [94, 100) */
+  assert(c.lo == 0 && c.pos == 94 && c.hi == 94);
 
   /* 4. INT32_MAX boundary (no signed overflow) */
-  df_cursor_reset(&c, INT32_MAX - 100, ++g);
+  df_cursor_reset(&c, INT32_MAX - 100);
   df_cursor_seed(&c, ring, INT32_MAX - 100, INT32_MAX);
   assert(c.lo == INT32_MAX - 100 && c.pos == INT32_MAX && c.hi == INT32_MAX);
 
   /* 5. Deep rollback past df_ring (Muse-Glimmer max_tokens >= 16384: 9031 -> 400 -> seed [400, 1000)) must reset hi so
      subsequent seeds accumulate context instead of clamping lo == pos permanently, and clear seed_gen when emptied */
   const uint32_t mg_ring = 2065;
-  df_cursor_reset(&c, 0, ++g);
+  df_cursor_reset(&c, 0);
   df_cursor_seed(&c, mg_ring, 0, 9031);
   c.seed_gen = 42;
   assert(c.lo == 9031 - (int32_t)mg_ring && c.pos == 9031 && c.hi == 9031);
-  assert(df_cursor_rewind(&c, mg_ring, 400, ++g));
+  assert(df_cursor_rewind(&c, mg_ring, 400));
   assert(c.lo == 400 && c.pos == 400 && c.hi == 400 && c.seed_gen == 0);
   df_cursor_seed(&c, mg_ring, 400, 1000);
   assert(c.lo == 400 && c.pos == 1000 && c.hi == 1000);
@@ -304,12 +302,12 @@ static void df_cursor_tests(void)
 
   /* 8. Shallow rewind preserves unoverwritten ring slots & seed_gen, survives chained rewind + new seeds, and exact
      ring-slot model agrees with DfCursor [lo, pos) across deep/shallow rewinds */
-  df_cursor_reset(&c, 0, ++g);
+  df_cursor_reset(&c, 0);
   df_cursor_seed(&c, mg_ring, 0, 3000);
   c.seed_gen = 7;
-  assert(df_cursor_rewind(&c, mg_ring, 2500, ++g));
+  assert(df_cursor_rewind(&c, mg_ring, 2500));
   assert(c.lo == 3000 - (int32_t)mg_ring && c.pos == 2500 && c.hi == 2500 && c.seed_gen == 7);
-  assert(df_cursor_rewind(&c, mg_ring, 1500, ++g));
+  assert(df_cursor_rewind(&c, mg_ring, 1500));
   assert(c.lo == 3000 - (int32_t)mg_ring && c.pos == 1500 && c.hi == 1500 && c.seed_gen == 7);
   df_cursor_seed(&c, mg_ring, 1500, 2000);
   assert(c.lo == 3000 - (int32_t)mg_ring && c.pos == 2000 && c.hi == 2000);
@@ -327,12 +325,12 @@ static void df_cursor_tests(void)
         uint64_t branch = 1;
         for (uint32_t s = 0; s < small_ring; s++)
           slot_pos[s] = -1, slot_branch[s] = 0;
-        df_cursor_reset(&c, 0, ++g);
+        df_cursor_reset(&c, 0);
         const int32_t f0 = df_seed_clamp_from(0, hi0, small_ring);
         for (int32_t p = f0; p < hi0; p++)
           slot_pos[(uint32_t)p % small_ring] = p, slot_branch[(uint32_t)p % small_ring] = branch;
         df_cursor_seed(&c, small_ring, f0, hi0);
-        assert(df_cursor_rewind(&c, small_ring, rw, ++g));
+        assert(df_cursor_rewind(&c, small_ring, rw));
         assert(c.lo <= c.pos && c.pos == rw && c.hi == rw);
         for (int32_t p = c.lo; p < c.pos; p++)
           assert(slot_pos[(uint32_t)p % small_ring] == p && slot_branch[(uint32_t)p % small_ring] == branch);
@@ -353,7 +351,7 @@ static void df_cursor_tests(void)
       }
     }
   }
-  printf("  DfCursor ring preservation, wrap, rollback, and lineage isolation: ok\n");
+  printf("  DfCursor ring preservation, wrap, and rollback: ok\n");
 }
 
 int main(void)

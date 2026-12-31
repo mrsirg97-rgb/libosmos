@@ -40,6 +40,6 @@ const char *df_state_check(const DfStateView *v, const DfStateHead *h, int32_t p
 /* rows [h->lo, pos) appended at p[n], each ring in one or two slices: the new count, or -1 past cap */
 int df_state_parts(const DfStateView *v, const DfStateHead *h, int32_t pos, StatePart *p, int n, int cap);
 /* the cursor after the rows are in place (an empty head: a reset one) */
-void df_state_commit(const DfStateHead *h, DfCursor *c, int32_t pos, uint64_t next_gen);
+void df_state_commit(const DfStateHead *h, DfCursor *c, int32_t pos);
 
 #endif

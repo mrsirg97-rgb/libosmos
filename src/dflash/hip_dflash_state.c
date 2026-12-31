@@ -68,9 +68,9 @@ int df_state_parts(const DfStateView *v, const DfStateHead *h, int32_t pos, Stat
   return n;
 }
 
-void df_state_commit(const DfStateHead *h, DfCursor *c, int32_t pos, uint64_t next_gen)
+void df_state_commit(const DfStateHead *h, DfCursor *c, int32_t pos)
 {
-  df_cursor_reset(c, pos, next_gen);
+  df_cursor_reset(c, pos);
   if (h->drafter)
     c->lo = h->lo;
 }
