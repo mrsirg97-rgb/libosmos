@@ -661,6 +661,8 @@ static void test_cli(void)
   assert(serve_cli_parse((int)(sizeof ok8 / sizeof *ok8), ok8, &a, err) && a.draft_widths && !a.no_draft_widths);
   char *ok9[] = {"osmos-serve", "--model", "/tmp/m.gguf", "--no-draft-widths", "--drafter", "/tmp/df.gguf", "--draft-max", "8"};
   assert(serve_cli_parse((int)(sizeof ok9 / sizeof *ok9), ok9, &a, err) && !a.draft_widths && a.no_draft_widths);
+  char *ok10[] = {"osmos-serve", "--model", "/tmp/m.gguf", "--npu", "/n", "--npu-share", "1.0"};
+  assert(serve_cli_parse((int)(sizeof ok10 / sizeof *ok10), ok10, &a, err) && a.npu_share == 1.0f);
   assert(w4a4_mat_bytes(16, 32) == W4A4_SUBTILE_BYTES && w4a4_mat_bytes(6656, 19968) == (6656ull / 16) * (19968ull / 32) * 288ull);
   assert(w4a4_mat_bytes(15, 32) == 0 && w4a4_mat_bytes(16, 48) == 0 && w4a4_mat_bytes(0, 32) == 0);
   assert(w4a4_act_q_bytes(4, 96) == 4 * 48 && w4a4_act_sx_bytes(4, 96) == 4 * 3 * sizeof(float));
@@ -671,7 +673,7 @@ static void test_cli(void)
       {"osmos-serve", "--model=", NULL},
       {"osmos-serve", "--model", "/tmp/m.gguf", "--draft-cum", "1e-50", NULL},
       {"osmos-serve", "--model", "/tmp/m.gguf", "--recur", "/r", "--recur-passes", "2", "--recur-cd=1e-50"},
-      {"osmos-serve", "--model", "/tmp/m.gguf", "--npu", "/n", "--npu-share", "0.99999999", NULL},
+      {"osmos-serve", "--model", "/tmp/m.gguf", "--npu", "/n", "--npu-share", "1.000001", NULL},
       {"osmos-serve", "--model", "/tmp/m.gguf", "--npu", "/n", "--npu-share", "1e-50", NULL},
       {"osmos-serve", "--model", "/tmp/m.gguf", "--recur", "/r", "--recur-passes", "9", NULL},
       {"osmos-serve", "--model", "/tmp/m.gguf", "--keep", "16", NULL},
