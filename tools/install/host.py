@@ -167,17 +167,17 @@ def tools(download, build=True, which=None, exists=None, rocm_dir=None, versions
     return True, "the tools: " + (", ".join(need) or "none needed")
 
 
-def npu(devices=None, libs=None, header="/usr/include/xrt/xrt_kernel.h"):
+def npu(devices=None, libs=None, header="/usr/include/xrt/xrt_kernel.h", build=True):
     """(ok, why): an AMD NPU osmos can use (0.7.0's --npu) - its device (the amdxdna driver's /dev/accel/accel*),
-    XRT's runtime library and its headers (libxrt-dev: osmos builds against them)"""
+    XRT's runtime library and, to build, its headers (libxrt-dev)"""
     devices = glob.glob("/dev/accel/accel*") if devices is None else devices
-    libs = (glob.glob("/usr/lib/x86_64-linux-gnu/libxrt_coreutil.so*") + glob.glob("/opt/xilinx/xrt/lib/libxrt_coreutil.so*")
+    libs = (glob.glob("/usr/lib/x86_64-linux-gnu/libxrt_coreutil.so*") + glob.glob("/opt/xilinx/xrt/lib*/libxrt_coreutil.so*")
             if libs is None else libs)
     if not devices:
         return False, "no NPU (/dev/accel/accel*: the amdxdna driver's) - the GPU alone runs the packs"
     if not libs:
         return False, "no XRT runtime (libxrt_coreutil): install xrt / libxrt2"
-    if not os.path.exists(header):
+    if build and not os.path.exists(header):
         return False, f"no XRT headers ({header}): install libxrt-dev"
     return True, f"an NPU ({devices[0]}) and XRT"
 

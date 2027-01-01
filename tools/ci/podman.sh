@@ -22,6 +22,7 @@ echo "== osmos-api"
 export OSMOS_GGUF_PY="$(python3 -c "import gguf, os; print(os.path.dirname(os.path.dirname(gguf.__file__)))")"
 make -j"$(nproc)" api > /dev/null && python3 tests/api/test_api.py 2>&1 | tail -4
 echo "== the installer"; python3 tools/install/test_install.py 2>&1 | tail -3
+echo "== the container start"; python3 docker/test_start.py 2>&1 | tail -3
 echo "== asan + ubsan"; make clean > /dev/null; make asan 2>&1 | tail -6
 echo "== tsan"; make clean > /dev/null; make tsan 2>&1 | tail -6
 echo "== ci: all passed"'

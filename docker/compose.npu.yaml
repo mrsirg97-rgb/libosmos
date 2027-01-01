@@ -1,0 +1,5 @@
+# the NPU too: COMPOSE_FILE=compose.yaml:compose.npu.yaml and OSMOS_OPTIONS=--npu in .env
+services:
+  osmos:
+    devices: [/dev/accel]
+    ulimits: {memlock: -1}

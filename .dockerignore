@@ -1,0 +1,6 @@
+.git
+build
+bin
+lib
+**/.env
+**/__pycache__

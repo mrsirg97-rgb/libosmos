@@ -177,9 +177,9 @@ def is_linux_7_4(release):
     return bool(release) and (release == "7.4" or release.startswith(("7.4.", "7.4-")))
 
 
-def npu(release=None, devices=None, libs=None, header="/usr/include/xrt/xrt_kernel.h"):
+def npu(release=None, devices=None, libs=None, header="/usr/include/xrt/xrt_kernel.h", build=True):
     """optional (0.7.0's --npu): none is a note, not a fault; warn softly on Linux 7.4 (issue #188)"""
-    ok, why = host.npu(devices, libs, header)
+    ok, why = host.npu(devices, libs, header, build)
     if not ok:
         return NOTE, why
     rel = os.uname().release if release is None else release
@@ -189,11 +189,11 @@ def npu(release=None, devices=None, libs=None, header="/usr/include/xrt/xrt_kern
     return OK, why
 
 
-def run(models):
-    """every check in order: host.py's (ok or FAIL), then these"""
+def run(models, build=True):
+    """every check in order: host.py's (ok or FAIL), then these; build=False (--no-build): none of a compiler's"""
     checks = [(OK if ok else FAIL, why) for ok, why in (host.gpu(), host.gpu_memory())]
-    checks += [driver(), compiler(), power(), memory(), tmp(), direct(models), ssd(models), network()]
-    tl = host.tools(True, True, check_compiler=False)
+    checks += [driver()] + ([compiler()] if build else []) + [power(), memory(), tmp(), direct(models), ssd(models), network()]
+    tl = host.tools(True, build, check_compiler=False)
     checks.append((OK if tl[0] else NOTE, tl[1]))
-    checks.append(npu())
+    checks.append(npu(build=build))
     return checks

@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.42.0]: A Container for Strix Halo and Gorgon Halo
+
+osmos without installing ROCm or a compiler (asked for in #193, where Fedora's own clang 20 built wrong kernels). The engine, the server and the kernels are 0.41.0's.
+
+- **The image (`docker/strix.Dockerfile`):** Fedora 44, ROCm 10.1 (HIP 7.16, clang 24) from AMD's signed packages, and AMD's NPU library built from its source at a pinned commit. About 600 MB. Gorgon Halo is the same gfx1151 with the same PCI id; it has not been run on one.
+- **Compose (`docker/compose.yaml`, `compose.npu.yaml`, `env.example`):** name a pack and a models folder; the first start downloads it, later ones start straight away, and a new version or other options install again. A pack already installed there is served as it is.
+- **Closed by default:** the port is on localhost only, and opening it needs an API key. The container keeps one capability (`DAC_OVERRIDE`) and is not privileged.
+- **Same results as outside it (Strix Halo, 140W):** Muse gives the same tokens with the GPU alone and with the NPU, at the same speed (drafted code 137 tok/s, 4K first token 4.8 s with the NPU). `osmos-evo-1214-s`, streamed from disk, gives the same answer at 47.2 tok/s in both. Run on Docker 29 and rootless Podman.
+- **Publishing (`.github/workflows/container.yml`):** a tag pushes `<version>-strix`. `strix`, which Compose runs, moves by hand after that image has run on a Halo.
+- **The installer:** `--no-build` no longer asks `--doctor` for a compiler, or `--npu` for XRT's headers.
+
 ## [0.41.1]: A Server Test That Failed by Chance
 
 The engine, the server and the kernels are 0.41.0's. `--npu` still fetches 0.41.0's kernel.
