@@ -1,14 +1,14 @@
 # libosmos
 
-**Run big models on your own machine, fast, at low power, and get the same answer every time.**
+**A local LLM engine for large models: fast, low power, and bit-exact.**
 
-libosmos is a local LLM engine written from scratch in C, HIP, and CUDA for **AMD Strix Halo (128 GB)** and **NVIDIA Blackwell / CUDA GPUs**. It's built for people with one good machine who want to see how far it can actually go: from a 1.7B helper that fits almost anywhere to a 768B model streamed off your SSD, with up to 1M tokens of context.
+libosmos is written from scratch in C, HIP, and CUDA for **AMD Strix Halo (128 GB)** and **NVIDIA Blackwell / CUDA GPUs**. It runs models from 1.7B up to 768B on a single machine, with up to 1M tokens of context. Models that don't fit in memory stream their experts from NVMe.
 
-It speaks both the OpenAI and Anthropic Messages APIs (including tool calling, vision, thinking budgets, and strict JSON Schema / `tool_choice` constrained decoding), so the chat UIs and coding agents you already use — including Claude Code — can point straight at it, several at a time. There is no Python, rocBLAS, or cuBLAS in the serving path.
+It serves the OpenAI and Anthropic Messages APIs, with tool calling, vision, thinking budgets, and strict JSON Schema / `tool_choice` constrained decoding. Chat UIs and coding agents, Claude Code included, can connect to it directly and share it. There is no Python, rocBLAS, or cuBLAS in the serving path.
 
-**Speed never changes the answer.** On the same machine with the same settings, you get the exact same tokens whether you run one chat or sixteen concurrent agents, speculative drafting on or off, single- or multi-GPU, or `140W` performance vs `70W` low power. We call that **0-ULP bit-exact**: not "close enough", identical down to the last bit.
+**Output is 0-ULP bit-exact.** On the same machine with the same model settings, you get identical tokens with 1 or 16 concurrent streams, with speculative drafting on or off, on one GPU or several, and at `140W` or `70W`.
 
-New here? Follow the [quick start](#quick-start). Want numbers first? Jump to [performance](#performance) (split into [Performance (140W)](#performance-140w) and [Low Power (70W)](#low-power-70w)). Curious what's under the hood? Read [how it works](#how-it-works).
+[Quick start](#quick-start) · [How it works](#how-it-works) · [Performance at 140W](#performance-140w) · [Low power at 70W](#low-power-70w) · [RTX 5090](#nvidia-blackwell-1--2-rtx-5090) · [Container](docker/README.md)
 
 ---
 
@@ -18,15 +18,18 @@ New here? Follow the [quick start](#quick-start). Want numbers first? Jump to [p
 
 **AMD Strix Halo (128 GB, Linux, ROCm / HIP 7.15+):**
 
-Linux only lets the GPU allocate part of system memory by default. Raise the TTM cap to ~113 GiB so the bigger models fit, then reboot once:
+By default, Linux caps how much system memory the GPU can map. The larger packs need a higher TTM limit (~113 GiB here), which takes effect after a reboot:
 
 ```sh
 echo 'options ttm pages_limit=29637704' | sudo tee /etc/modprobe.d/ttm.conf
 ```
 
-> Use AMD's ROCm with clang 22 or newer: Fedora 44's own packages (clang 20) build kernels that give wrong results, so the build refuses them ([#193](https://github.com/mrsirg97-rgb/libosmos/issues/193)). Install AMD's and build with `ROCM=<its root>`. Avoid ROCm 7.2 / HIP 7.2 (triggers false `f16` range overflows). On Linux 7.4, upstream `amdxdna` fails NPU dma-buf launches with `-EFAULT` before kernel commit `e32e83a6c5ec` ([#188](https://github.com/mrsirg97-rgb/libosmos/issues/188)); upgrade your kernel or leave `"npu"` out of `osmos.json`. Also give the box room to breathe — a flat desk during long runs can thermally throttle the GPU down to ~925 MHz instead of ~2.6 GHz.
+> **Known issues**
+> - **ROCm:** use AMD's packages with clang 22 or newer, and set `ROCM=<its root>` if it isn't in `/opt/rocm`. Fedora 44's own packages (clang 20) miscompile the kernels, so the build refuses them ([#193](https://github.com/mrsirg97-rgb/libosmos/issues/193)). HIP 7.2 reports false `f16` range overflows.
+> - **NPU on Linux 7.4:** `amdxdna` fails NPU dma-buf launches with `-EFAULT` before kernel commit `e32e83a6c5ec` ([#188](https://github.com/mrsirg97-rgb/libosmos/issues/188)). Upgrade the kernel, or leave `"npu"` out of `osmos.json`.
+> - **Cooling:** with restricted airflow, long runs can throttle the GPU from ~2.6 GHz to ~925 MHz.
 
-Clone the repo and run `--doctor`. It checks ROCm and its compiler, the memory limit, `O_DIRECT`, power profile, and disk before you download anything huge:
+Clone the repo and run `--doctor`. It checks ROCm and its compiler, the memory limit, `O_DIRECT`, the power profile, and the disk before any large download:
 
 ```sh
 git clone --recursive https://github.com/mrsirg97-rgb/libosmos.git
@@ -46,14 +49,14 @@ python3 tools/install/osmos_install.py <pack> --no-build
 ./bin/osmos-api --engine bin/cuda/osmos-serve --config ~/Models/osmos/<pack>
 ```
 
-On Strix Halo or Gorgon Halo you can skip the compiler and ROCm: [docker/](docker/README.md) has a prebuilt container with a Compose file, NPU included.
+**Container (Strix Halo, Gorgon Halo untested):** [docker/](docker/README.md) has a prebuilt image and a Compose file, with no ROCm or compiler to install.
 
 ### 2. Install a model and start serving
 
-A *pack* is a model paired with the drafter, memory layout, and sampling defaults we actually tested on it. If you're not sure where to start:
+A *pack* is a model plus the drafter, memory layout, and sampling defaults it was tested with. Good starting points:
 
-- **Just kicking the tires:** `osmos1.7b-q4` is a 1.3 GB download and runs at about 160 tok/s even on low power.
-- **Strix Halo, 128 GB:** `nemochonk-nano --q8-dense` — a 95B model that sits completely in memory with 1M context.
+- **Quick test:** `osmos1.7b-q4`, a 1.3 GB download that runs at about 160 tok/s at 70W.
+- **Strix Halo, 128 GB:** `nemochonk-nano --q8-dense`, a 95B model held fully in memory, with 1M context.
 - **One 32 GB GPU (e.g. RTX 5090):** `muse-glimmer-1.5` (dense 30B with vision) or `nemochonk-nano-liberated-q1` (95B with Q4 KV).
 
 The installer builds the engine, pulls the pack, checks SHA-256 hashes, writes `osmos.json`, and starts serving on `http://127.0.0.1:8091`:
@@ -120,15 +123,17 @@ Nemotron-Labs-Cascade-3-30B-A3B (Mamba-2, attention and MoE; 18.9 GB) runs on St
 
 #### NPU
 
-`--npu` shares the work between the GPU and the NPU. **On Strix Halo, both busy at once can hang or reset the machine, and may corrupt the NPU's results** ([ROCm/TheRock#8709](https://github.com/ROCm/TheRock/issues/8709)). Save your work first, and leave `--npu` off where a crash or a wrong answer matters.
+`--npu` splits part of the matrix work between the GPU and the NPU. It is opt-in.
 
-- **Firmware:** osmos refuses power firmware (PMFW) older than 10.100.8.0, AMD's fix, which comes in a BIOS update from the maker of your PC. `python3 tools/install/osmos_install.py --doctor` shows your version. `OSMOS_NPU_OLD_FIRMWARE=1` overrides the check.
-- **Newer firmware lowers the risk, it does not remove it:** our own Strix Halo, on 10.100.14.0, logged the issue's error once under GPU and NPU load. It did not hang. There is a report of hangs on 100.16.0.
-- **Check yours:** `sudo journalctl -k | grep -E "MC28_STATUS|data fabric sync flood"` prints nothing on a machine that has not hit it.
+> **Warning:** on Strix Halo, GPU and NPU load at the same time can hang or reset the machine, and may corrupt NPU results ([ROCm/TheRock#8709](https://github.com/ROCm/TheRock/issues/8709)). Save your work first, and don't use it where a crash or a wrong result matters.
+
+- **Firmware:** AMD's fix is power firmware (PMFW) 10.100.8.0, delivered in BIOS updates. osmos refuses older versions; `OSMOS_NPU_OLD_FIRMWARE=1` overrides that. `python3 tools/install/osmos_install.py --doctor` shows your version.
+- **Remaining risk:** our test machine (10.100.14.0) logged the same hardware error once under GPU and NPU load, without a hang. The issue has a report of hangs on 100.16.0.
+- **Check your log:** `sudo journalctl -k | grep -E "MC28_STATUS|data fabric sync flood"`. No output means no errors logged.
 
 ### 3. Connect your client
 
-Once the server is up, point any OpenAI-compatible client at it (OpenCode, Cline, Roo Code, Aider, Continue, Open WebUI, [rig](https://github.com/mrsirg97-rgb/rig), or any OpenAI SDK):
+Any OpenAI-compatible client works (OpenCode, Cline, Roo Code, Aider, Continue, Open WebUI, [rig](https://github.com/mrsirg97-rgb/rig), or any OpenAI SDK):
 
 - **Base URL:** `http://127.0.0.1:8091/v1`
 - **API Key:** `local` *(not required on localhost)*
@@ -144,7 +149,7 @@ curl http://127.0.0.1:8091/v1/chat/completions \
 
 Restart or sanity-check an installed pack anytime with `./bin/osmos-api --config ~/Models/osmos/<pack> [--check]`. For browser UIs, reverse proxies, or LAN access, pass `--allow-origin <origin>`, `--allow-host <host[:port]>`, and `--host 0.0.0.0 --api-key <secret>` (or `OSMOS_API_KEY`).
 
-`osmos-api` also serves Anthropic-compatible **`POST /v1/messages`** (streaming SSE + non-streaming JSON, tool use, strict schemas via `output_config.format`, extended thinking, base64 vision) and **`POST /v1/messages/count_tokens`** (accepting `x-api-key` or `Authorization: Bearer`), so Claude Code and Anthropic SDKs can point `ANTHROPIC_BASE_URL=http://127.0.0.1:8091` straight at it. Per-request hard thinking caps work via `reasoning_budget_tokens` (OpenAI) or `thinking.budget_tokens` (OpenAI & Anthropic).
+`osmos-api` also serves Anthropic-compatible **`POST /v1/messages`** (streaming SSE + non-streaming JSON, tool use, strict schemas via `output_config.format`, extended thinking, base64 vision) and **`POST /v1/messages/count_tokens`** (accepting `x-api-key` or `Authorization: Bearer`), so Claude Code and the Anthropic SDKs work with `ANTHROPIC_BASE_URL=http://127.0.0.1:8091`. Per-request hard thinking caps work via `reasoning_budget_tokens` (OpenAI) or `thinking.budget_tokens` (OpenAI & Anthropic).
 
 <details>
 <summary><code>osmos-api</code> CLI flags &amp; <code>osmos.json</code> reference</summary>
@@ -182,9 +187,9 @@ Key `osmos.json` fields (relative paths resolve beside `osmos.json`):
 
 ## How it works
 
-Most of the speed — and most of the low-power efficiency — comes from simply doing less wasted work: reading fewer bytes from DRAM, sharing every weight pass across concurrent streams, keeping registers out of scratch memory, and avoiding re-reading prompts we already processed.
+Decode on unified memory is mostly limited by DRAM bandwidth, so most of the speed and efficiency comes from moving less data: fewer bytes read per token, one weight pass shared by all concurrent streams, no register spills to scratch memory, and no re-reading of prompts that are already cached.
 
-- **Pure C11, HIP, and CUDA:** Hand-written kernels replace rocBLAS/hipBLASLt/cuBLAS on the hot path, and a strict GPU memory ledger accounts for every byte so the engine fails closed cleanly instead of crashing into OOM.
+- **Pure C11, HIP, and CUDA:** Hand-written kernels replace rocBLAS/hipBLASLt/cuBLAS on the hot path, and a strict GPU memory ledger accounts for every byte so the engine refuses an allocation that won't fit instead of running out of memory.
 - **0-ULP bit-exactness:** Fixed reduction orders and overflow guards keep outputs bit-identical across batch sizes (`1–16` streams), plain vs speculative drafting, single- vs multi-GPU splits, and `140W` vs `70W` power caps.
 - **Tiered NVMe / RAM / VRAM streaming:** Models larger than RAM (125–502 GB) keep their hottest MoE experts resident by activation frequency while cold experts and big Engram tables stream over `O_DIRECT` NVMe with priority preemption, prefetch, and GPU lookahead — without cache state ever depending on SSD timing.
 - **Batched speculative drafting & 1M paged KV:** Active lanes draft together (DSpark, DFlash2, inline MTP, DFly2 / DFly2.1) and share one dynamically paged KV pool running each model family's native long-context attention (sparse MLA, hybrid SWA + global NoPE, Gated DeltaProduct + Lightning Indexer, DeltaNet/SSM, D-LSA).
@@ -196,9 +201,9 @@ For the full architecture, see [DESIGN.md](DESIGN.md).
 
 ## Going further
 
-Once you have a model serving, three features worth trying:
+Three optional features:
 
-- **Multi-agent slot sharing:** set `"parallel": 8` and `"slots": {"shared": true}` in `osmos.json` (or `--slot-shared` on `osmos-serve`). All lanes share one paged KV pool; when several coding agents share a system prompt and tool definitions, the engine checkpoints that prefix so later turns jump straight past it.
+- **Multi-agent slot sharing:** set `"parallel": 8` and `"slots": {"shared": true}` in `osmos.json` (or `--slot-shared` on `osmos-serve`). All lanes share one paged KV pool; when several coding agents share a system prompt and tool definitions, the engine checkpoints that prefix so later turns skip it.
 - **On-the-fly dense overlays & W4A4 (`--q8-dense`, `--q5k-dense`, `--int4`):** quantize eligible dense projections on GPU at load across any pack with zero extra downloads (sensitive state-boundary projections stay lossless). Pair `--q5k-dense` with an on-device imatrix (`--calib`), or pass `--int4` / `--int4-dense` for faster W4A4 decode and up to 1.8× lower VRAM:
   ```sh
   # On-the-fly Q8_0 or Q5_KR dense quantization (works on any pack)
@@ -224,17 +229,17 @@ Once you have a model serving, three features worth trying:
 
 ## Performance
 
-A few quick numbers to set realistic expectations:
+Summary:
 
 - **Strix Halo (`140W`), one coding session:** 95B `nemochonk-nano --q8-dense` writes ~75 tok/s, lossless 180B `hy4.1-flash` ~44 tok/s, and 768B `osmos-evo-1214-s --q5k-dense` ~39 tok/s while streaming off NVMe.
 - **Strix Halo (`70W` low power):** actual package draw drops to **44.5–59.5 W** (cutting energy per token by **33–39%**), while the 8 model families keep **91–99% of their 1-stream speed** and **82–99% at 8 streams** — including `71.3 tok/s` (`0.71 J/tok`) on the 768B DeepSeek pack at `50.7 W`.
 - **RTX 5090 (`1× & 2×`):** on 1× 5090, `osmos35b` reaches **1,096 tok/s** across 8 streams (shipped code) and dense 30B `muse-glimmer-1.5` hits **522 tok/s** single-stream (**433 tok/s** coding session, **938 tok/s** at 4 streams); on 2× 5090, lossless 180B `hy4.1-flash` writes **101 tok/s** and 768B `osmos-evo-1214-s --q5k-dense` writes **61 tok/s** in a coding session.
 
-Drafted speed always depends on what you're generating — code and structured JSON draft much better than open-ended prose. All runs below are hash-verified with **0 token diffs** across stream counts (`S=1..16`), plain vs drafted, `140W` vs `70W`, and multi-GPU splits. Per-release logs live in [CHANGELOG.md](CHANGELOG.md).
+Drafted speed depends on the content: code and structured JSON draft much better than open-ended prose. All runs below are hash-verified with **0 token diffs** across stream counts (`S=1..16`), plain vs drafted, `140W` vs `70W`, and multi-GPU splits. Per-release logs live in [CHANGELOG.md](CHANGELOG.md).
 
 ### AMD Strix Halo (128 GB)
 
-Measured on one **Ryzen AI MAX+ 395 / Radeon 8060S** (`gfx1151`, 128 GB LPDDR5X, PCIe 4.0 NVMe). Because low-power efficiency and full-wattage throughput tell different parts of the story, the charts are split into two sections below — flip between them anytime on Linux with `powerprofilesctl set performance` (`140W`) and `powerprofilesctl set power-saver` (`70W`).
+Measured on one **Ryzen AI MAX+ 395 / Radeon 8060S** (`gfx1151`, 128 GB LPDDR5X, PCIe 4.0 NVMe). Results are split by power profile: `powerprofilesctl set performance` (`140W`) and `powerprofilesctl set power-saver` (`70W`).
 
 #### Performance (140W)
 
@@ -331,9 +336,9 @@ Not measured again (earlier prompts, up to the first stream's end):
 
 #### Low Power (70W)
 
-You can't brute-force a low-power cap — performance comes down to doing less work per token. On unified memory, LLM decode hits LPDDR5X bandwidth well before CU compute ceilings, so cutting register spills, fusing small projections, and overlapping independent streams keeps throughput almost flat when you drop from `140W` (`performance`) to `70W` (`power-saver`).
+On unified memory, decode usually hits the LPDDR5X bandwidth limit before the compute limit, so halving the power cap costs little speed. Fewer register spills, fused small projections, and overlapped streams reduce the work per token further.
 
-In practice, actual `amdgpu` package draw across all 8 model families sits at just **44.5–59.5 W** (whisper-quiet, **33–39% less energy per token**), while holding **91–99% of `140W` speed at 1 stream** and **82–99% at 8 concurrent streams**. The compute-bound ones give up the most at 8: dense 30B `muse-glimmer-1.5` drafted, and `osmos1.7b-q4`. Every single token hash matches `140W` bit for bit.
+Actual `amdgpu` package draw across all 8 model families is **44.5–59.5 W** (**33–39% less energy per token**), at **91–99% of `140W` speed at 1 stream** and **82–99% at 8 concurrent streams**. The compute-bound packs lose the most at 8 streams: dense 30B `muse-glimmer-1.5` drafted, and `osmos1.7b-q4`. All token hashes match the `140W` runs.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/charts/low_power_70w-dark.png">
@@ -506,7 +511,7 @@ The text ships in `tools/serve/workload/` (code from this repo at a pinned tag, 
 
 ## Docs, credits & license
 
-libosmos stands on a lot of other people's work — from the labs releasing open weights to the projects below. Thank you. Bug reports, numbers from your own hardware, and pull requests are always welcome; start with [CONTRIBUTING.md](CONTRIBUTING.md).
+libosmos builds on a lot of other people's work, from the labs releasing open weights to the projects below. Thank you! Bug reports, benchmarks from your hardware, and pull requests are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 - **Docs:** [DESIGN.md](DESIGN.md) · [CHANGELOG.md](CHANGELOG.md) · [CONTRIBUTING.md](CONTRIBUTING.md)
 - **Upstream libraries & models:** [libevt](https://github.com/mrsirg97-rgb/libevt), [Project Maya](https://github.com/mw00/project-maya), [llama.cpp](https://github.com/ggml-org/llama.cpp), [vLLM](https://github.com/vllm-project/vllm), [Talus](https://github.com/nsbradley88/talus-public), [STBLarge](https://github.com/joyzhang14-14/STBLarge), [stb_image](https://github.com/nothings/stb), [Meta](https://huggingface.co/meta-models), [DeepSeek](https://huggingface.co/deepseek-ai), [Mistral AI](https://huggingface.co/mistralai), [Qwen](https://huggingface.co/Qwen), [OpenBMB](https://huggingface.co/openbmb), [Thinking Machines](https://huggingface.co/thinkingmachines), [Liquid AI](https://huggingface.co/LiquidAI), [Tencent](https://huggingface.co/tencent) / [AngelSlim](https://huggingface.co/AngelSlim), [RadixArk](https://huggingface.co/RadixArk), [unsloth](https://huggingface.co/unsloth), [ISTA-DASLab](https://huggingface.co/ISTA-DASLab), [PG-19](https://huggingface.co/datasets/deepmind/pg19).
