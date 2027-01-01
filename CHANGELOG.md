@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.42.1]: `--npu` Warns of Hangs, and Refuses the Firmware Worst for Them
+
+On Strix Halo, the GPU and NPU both busy can hang or reset the machine, which is the load `--npu` makes ([ROCm/TheRock#8709](https://github.com/ROCm/TheRock/issues/8709)). The issue also reports corrupted NPU results. AMD's fix is power firmware (PMFW) 10.100.8.0, which reaches a machine in a BIOS update. 0.41.0 and 0.42.0 said none of this. Without `--npu` nothing changes.
+
+- **The fix may not be whole:** the Halo osmos is measured on has 10.100.14.0, and logged the issue's machine-check error (`MC28_STATUS 0x982010000004080b`) once, in a sustained Muse run with `--npu`. It did not hang. That run did not check its output. The issue has a report of hangs on 100.16.0.
+- **The server:** warns at every start with `--npu`.
+- **The engine (`src/npu/npu_firmware.c`):** reads the version from sysfs, no root needed, before it opens the NPU, and refuses one older than the fix or unreadable. So a pack already installed with `--npu` stops starting on old firmware: update the BIOS, or remove `"npu"` from its `osmos.json`. `OSMOS_NPU_OLD_FIRMWARE=1` takes the risk.
+- **The installer:** `--npu` makes the same check before it fetches anything, and `--doctor` names the version.
+
 ## [0.42.0]: A Container for Strix Halo and Gorgon Halo
 
 osmos without installing ROCm or a compiler (asked for in #193, where Fedora's own clang 20 built wrong kernels). The engine, the server and the kernels are 0.41.0's.

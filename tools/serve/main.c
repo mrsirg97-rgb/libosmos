@@ -283,6 +283,9 @@ int main(int argc, char **argv)
     rc = die("the GPU could not be set to sleep on waits (hipSetDeviceFlags)");
     goto cleanup;
   }
+  if (a.npu)
+    out("NOTE npu: the GPU and NPU both busy can hang or reset a Strix Halo, on newer firmware too: save your work, and "
+        "leave --npu off where a crash or a wrong answer matters (README, NPU)\n");
   uint64_t enc_reserve = 0;
   /* an expert family's --npu directory holds no dense kernel: its images stay the GPU's (said below) */
   const char *vision_npu = a.mmproj && a.npu && npu_dense_has_kernel(a.npu) ? a.npu : NULL;

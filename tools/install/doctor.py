@@ -177,11 +177,15 @@ def is_linux_7_4(release):
     return bool(release) and (release == "7.4" or release.startswith(("7.4.", "7.4-")))
 
 
-def npu(release=None, devices=None, libs=None, header="/usr/include/xrt/xrt_kernel.h", build=True):
+def npu(release=None, devices=None, libs=None, header="/usr/include/xrt/xrt_kernel.h", build=True, firmware=host.npu_firmware):
     """optional (0.7.0's --npu): none is a note, not a fault; warn softly on Linux 7.4 (issue #188)"""
     ok, why = host.npu(devices, libs, header, build)
     if not ok:
         return NOTE, why
+    good, fw = firmware()
+    if not good:
+        return NOTE, f"{why}, but {fw}"
+    why = f"{why}, {fw}" if fw else why
     rel = os.uname().release if release is None else release
     if is_linux_7_4(rel):
         return NOTE, (f"{why}, but kernel {rel} hits amdxdna -EFAULT on NPU dma-buf launches before commit "

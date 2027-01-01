@@ -2600,6 +2600,40 @@ class Npu(unittest.TestCase):
         ok, why = host.npu([accel], [lib], os.path.join(root, "none.h"), build=False)  # a prebuilt osmos: no headers
         self.assertTrue(ok, why)
 
+    def firmware(self, text, device="0x1586", env={}):
+        root = tempfile.mkdtemp()
+        dev = os.path.join(root, "bus", "pci", "devices", "0000:c2:00.0")
+        os.makedirs(os.path.join(dev, "fw_version"))
+        put(os.path.join(dev, "vendor"), b"0x1002\n")
+        put(os.path.join(dev, "device"), device.encode() + b"\n")
+        if text is not None:
+            put(os.path.join(dev, "fw_version", "smc_fw_version"), text.encode())
+        return host.npu_firmware(root, env)
+
+    def test_firmware(self):
+        for new in ("0x0a640800\n", "0x0a640e00\n"):
+            ok, why = self.firmware(new)
+            self.assertTrue(ok, new)
+            self.assertIn("not none", why)
+        for old in ("0x0a640700\n", "0x00647000\n", None, "", "junk\n"):  # (0x00647000: 0.100.112.0, older)
+            ok, why = self.firmware(old)
+            self.assertFalse(ok, old)
+            self.assertIn("BIOS", why)
+            self.assertTrue(self.firmware(old, env={"OSMOS_NPU_OLD_FIRMWARE": "1"})[0], old)
+            self.assertFalse(self.firmware(old, env={"OSMOS_NPU_OLD_FIRMWARE": "0"})[0], old)
+        self.assertTrue(self.firmware("0x00000001\n", device="0x150e")[0])     # Strix Point
+
+    def test_firmware_minimum_is_the_engines(self):
+        with open(os.path.join(os.path.dirname(__file__), "..", "..", "include", "osmos", "npu", "npu_firmware.h")) as f:
+            self.assertIn(f"#define NPU_PMFW_MIN 0x{host.PMFW_MIN:08x}u\n", f.read())
+
+    def test_doctor_notes_old_firmware(self):
+        args = dict(release="7.3.4", devices=["/dev/accel/accel0"], libs=["/x/libxrt_coreutil.so.2"], build=False)
+        self.assertEqual(doctor.npu(firmware=lambda: (True, "new"), **args)[0], doctor.OK)
+        level, why = doctor.npu(firmware=lambda: (False, "old BIOS"), **args)
+        self.assertEqual(level, doctor.NOTE)
+        self.assertIn("old BIOS", why)
+
 
 class Gpu(unittest.TestCase):
     """the GPU found by its PCI ids in sysfs (no ROCm needed: issue #25 - rocminfo's probe hung on a box without one)"""
@@ -2783,7 +2817,8 @@ class Doctor(unittest.TestCase):
     def test_npu_kernel_7_4_note(self):
         root = tempfile.mkdtemp()
         hdr = self.file(root, "xrt_kernel.h", "// stub\n")
-        args = dict(devices=["/dev/accel/accel0"], libs=["/usr/lib/libxrt_coreutil.so.2"], header=hdr)
+        args = dict(devices=["/dev/accel/accel0"], libs=["/usr/lib/libxrt_coreutil.so.2"], header=hdr,
+                    firmware=lambda: (True, ""))
         for rel in ("7.2.7+rex-amd64", "7.5.0", "7.40.0", "6.14.0"):
             level, why = doctor.npu(release=rel, **args)
             self.assertEqual(level, doctor.OK, (rel, why))

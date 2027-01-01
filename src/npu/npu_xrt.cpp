@@ -21,6 +21,7 @@
 extern "C" {
 #include "osmos/gpu/npu_pack.h"
 #include "osmos/npu/npu.h"
+#include "osmos/npu/npu_firmware.h"
 #include "osmos/mem/ledger_hip.h"
 }
 
@@ -137,6 +138,7 @@ static const struct {
 extern "C" Npu* npu_open(OsmosLedger* l, const char* dir, uint32_t D, uint32_t FF, uint32_t max_parts,
                          char err[OSMOS_ERR]) {
   if (!dir || !max_parts) return say(err, "open", "no kernel dir or max_parts"), nullptr;
+  if (!npu_firmware_ready(err)) return nullptr;
   Npu* n = nullptr;
   try {
     n = new Npu();

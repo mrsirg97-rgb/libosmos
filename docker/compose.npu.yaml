@@ -3,3 +3,5 @@ services:
   osmos:
     devices: [/dev/accel]
     ulimits: {memlock: -1}
+    environment:
+      OSMOS_NPU_OLD_FIRMWARE:

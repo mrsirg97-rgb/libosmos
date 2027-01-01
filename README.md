@@ -118,6 +118,14 @@ Aliases: `osmos1.7b` / `vibes1.7b` → `osmos1.7b-q8`, `qwen4-35b-a3b` → `qwen
 
 Nemotron-Labs-Cascade-3-30B-A3B (Mamba-2, attention and MoE; 18.9 GB) runs on Strix Halo from its own engine process, experimental and not an installer pack: [tools/cascade3](tools/cascade3/README.md). It decodes at 62 tok/s without a drafter (140W and 70W) and reads a cold prompt of 4K / 32K / 131K tokens at 2,855 / 2,619 / 1,882 tok/s at 140W and 2,294 / 2,029 / 1,334 at 70W (v0.40.0, ROCm 10.1), one conversation at a time. For coding and several agents, `qwen4-35b-a3b-q4` is the better pick.
 
+#### NPU
+
+`--npu` shares the work between the GPU and the NPU. **On Strix Halo, both busy at once can hang or reset the machine, and may corrupt the NPU's results** ([ROCm/TheRock#8709](https://github.com/ROCm/TheRock/issues/8709)). Save your work first, and leave `--npu` off where a crash or a wrong answer matters.
+
+- **Firmware:** osmos refuses power firmware (PMFW) older than 10.100.8.0, AMD's fix, which comes in a BIOS update from the maker of your PC. `python3 tools/install/osmos_install.py --doctor` shows your version. `OSMOS_NPU_OLD_FIRMWARE=1` overrides the check.
+- **Newer firmware lowers the risk, it does not remove it:** our own Strix Halo, on 10.100.14.0, logged the issue's error once under GPU and NPU load. It did not hang. There is a report of hangs on 100.16.0.
+- **Check yours:** `sudo journalctl -k | grep -E "MC28_STATUS|data fabric sync flood"` prints nothing on a machine that has not hit it.
+
 ### 3. Connect your client
 
 Once the server is up, point any OpenAI-compatible client at it (OpenCode, Cline, Roo Code, Aider, Continue, Open WebUI, [rig](https://github.com/mrsirg97-rgb/rig), or any OpenAI SDK):

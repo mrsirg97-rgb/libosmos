@@ -21,6 +21,7 @@
 #include "xrt/experimental/xrt_xclbin.h"
 
 #include "npu_atb_txn.h"
+#include "osmos/npu/npu_firmware.h"
 
 extern "C" {
 #include "osmos/gpu/mm.h"
@@ -226,6 +227,7 @@ extern "C" NpuDense* npu_dense_create(struct OsmosLedger* ledger, const char* di
                                       uint64_t max_w_elems, uint32_t max_n_npu, float share, char err[OSMOS_ERR]) {
   osmos_clear(err);
   if (!dir || !dir[0]) return osmos_fail(err, "npu_dense: no kernel directory"), nullptr;
+  if (!npu_firmware_ready(err)) return nullptr;
   if (!npu_dense_share_ok(share))
     return osmos_fail(err, "npu_dense: invalid npu_share %g (must be in (0, 1])", (double)share), nullptr;
   if (!max_tokens || !max_k || (max_k % NPU_DENSE_K_STEP) != 0u)
