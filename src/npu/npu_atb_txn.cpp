@@ -1,4 +1,4 @@
-/* Standalone dynamic TXN emitter for universal 2D-ATB bfp16ebs8 -> f32 XDNA 2 kernel (atb-bfp16/final.xclbin).
+/* Standalone dynamic TXN emitter for universal 2D-ATB bfp16ebs8 -> bf16-acc XDNA 2 kernel (atb-bfp16/final.xclbin).
    Generated from spikes/npu/atb/atb_bfp16.py via MLIR-AIE IRON (no Python/MLIR/LLVM runtime dependency). */
 #include "npu_atb_txn.h"
 
@@ -23,10 +23,10 @@
 #pragma GCC diagnostic pop
 #endif
 
-bool npu_atb_txn_generate(int32_t m_waves, int32_t k_steps, int32_t n_waves, int32_t n_stride,
-                          std::vector<uint32_t>& out, const char** refusal) {
+bool npu_atb_txn_generate(int32_t m_waves, int32_t k_steps, int32_t n_waves, std::vector<uint32_t>& out,
+                          const char** refusal) {
   aie_runtime::txn_refusal = nullptr;
-  auto res = generate_txn_main_sequence(m_waves, k_steps, n_waves, n_stride);
+  auto res = generate_txn_main_sequence(m_waves, k_steps, n_waves);
   if (!res) {
     if (refusal) *refusal = aie_runtime::txn_refusal ? aie_runtime::txn_refusal : "TXN generation refused";
     return false;

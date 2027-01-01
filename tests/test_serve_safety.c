@@ -839,11 +839,13 @@ static void test_fit_hint(void)
   /* the NPU's image rows are not the GPU's: a saved state made with one never loads under the other */
   {
     const uint64_t npu = npu_dense_identity_tag(NPU_DENSE_DEFAULT_SHARE);
-    uint64_t gpu_id = 0, npu_id = 0, npu_again = 0, half_id = 0;
+    const float alt_share = NPU_DENSE_DEFAULT_SHARE < 0.75f ? NPU_DENSE_DEFAULT_SHARE + 0.10f
+                                                            : NPU_DENSE_DEFAULT_SHARE - 0.10f;
+    uint64_t gpu_id = 0, npu_id = 0, npu_again = 0, alt_id = 0;
     assert(serve_vision_id(model, 64, NULL, 0, &gpu_id) && serve_vision_id(model, 64, NULL, npu, &npu_id));
     assert(serve_vision_id(model, 64, NULL, npu, &npu_again));
-    assert(serve_vision_id(model, 64, NULL, npu_dense_identity_tag(0.5f), &half_id));
-    assert(gpu_id && npu_id != gpu_id && npu_again == npu_id && half_id != npu_id && half_id != gpu_id);
+    assert(serve_vision_id(model, 64, NULL, npu_dense_identity_tag(alt_share), &alt_id));
+    assert(gpu_id && npu_id != gpu_id && npu_again == npu_id && alt_id != npu_id && alt_id != gpu_id);
   }
   if (geteuid() != 0)
   {

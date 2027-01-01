@@ -182,7 +182,7 @@ vision - image input, every family's one contract
 /* the NPU's default shares: each model's best measured */
 #define OSMOS_NPU_SHARE_DS 0.08f
 #define OSMOS_NPU_SHARE_QWEN 0.06f
-#define OSMOS_NPU_SHARE_DENSE 0.40f
+#define OSMOS_NPU_SHARE_DENSE 0.50f
 
 /* the counters a bench and the server's stats read: zeros where a family has none */
 typedef struct OsmosStats

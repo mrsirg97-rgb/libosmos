@@ -91,14 +91,13 @@ static void ref_pack_a(const float* x, uint32_t xs, uint32_t n, uint32_t K, std:
   const uint32_t k_steps = K / 64u;
   out.assign((size_t)m_pad * nb * 9u, 0);
   for (uint32_t m = 0; m < m_pad; m++) {
-    const uint32_t mw = m / 512u, mr = m % 512u;
-    const uint32_t r = mr & 3u;
-    const uint32_t row = (mr >> 2) & 3u;
-    const uint32_t s32 = mr >> 4;
-    const uint32_t sub = s32 & 1u;
-    const uint32_t half = (s32 >> 1) & 1u;
-    const uint32_t br = (s32 >> 2) & 1u;
-    const uint32_t st = s32 >> 3;
+    const uint32_t mw = m >> 9, mr = m & 511u;
+    const uint32_t row = mr >> 7;
+    const uint32_t cr = mr & 127u;
+    const uint32_t st = cr >> 5;
+    const uint32_t br = (cr >> 4) & 1u;
+    const uint32_t half = (cr >> 3) & 1u;
+    const uint32_t r = cr & 7u;
     for (uint32_t kb = 0; kb < nb; kb++) {
       float v[8] = {0};
       if (m < n) {
@@ -106,9 +105,7 @@ static void ref_pack_a(const float* x, uint32_t xs, uint32_t n, uint32_t K, std:
       }
       const uint32_t ks = kb >> 3, cb = kb & 7u;
       const uint64_t blk_idx =
-          (((((((((uint64_t)mw * 4u + row) * k_steps + ks) * 4u + st) * 2u + br) * 8u + cb) * 2u + half) * 2u + sub) *
-               4u +
-           r);
+          (((((((uint64_t)mw * 4u + row) * k_steps + ks) * 4u + st) * 2u + br) * 8u + cb) * 2u + half) * 8u + r;
       ref_pack_bfp8(v, out.data() + blk_idx * 9u);
     }
   }
@@ -197,7 +194,69 @@ static void test_gpu_packers() {
     }
     CHECK(hipFree(dsrc) == hipSuccess && hipFree(ddst) == hipSuccess);
   }
-  std::printf("  packers + tail copy: ok\n");
+
+  // Test npu_atb_unpack_c_bf16 bit-exact across nw-outer/mw-inner multi-wave + unaligned stride + sentinel guards
+  {
+    const uint32_t rows = 700, cols = 2048, total_rows = 708;
+    const uint32_t strides[] = {2560u, 2562u};  // aligned (mult of 4) and unaligned
+    const uint32_t m_waves = (rows + 511u) / 512u;
+    const uint32_t n_waves = cols / 1024u;
+    const size_t c_elems = (size_t)m_waves * 512u * n_waves * 1024u;
+    std::vector<uint16_t> hc(c_elems);
+    for (size_t i = 0; i < c_elems; i++) hc[i] = f32_to_bf16_bits(randf());
+
+    // CPU reference matching atb_bfp16.py unpack_c_atb: (nw, mw, col=8, row=4, st=4, br=2, blk=8, hm=2, hn=2, r=8, t=8)
+    std::vector<float> ref((size_t)rows * cols);
+    for (uint32_t nw = 0; nw < n_waves; nw++) {
+      for (uint32_t mw = 0; mw < m_waves; mw++) {
+        const uint64_t g = (uint64_t)nw * m_waves + mw;
+        for (uint32_t col = 0; col < 8; col++)
+          for (uint32_t row = 0; row < 4; row++)
+            for (uint32_t st = 0; st < 4; st++)
+              for (uint32_t br = 0; br < 2; br++)
+                for (uint32_t blk = 0; blk < 8; blk++)
+                  for (uint32_t hm = 0; hm < 2; hm++)
+                    for (uint32_t hn = 0; hn < 2; hn++)
+                      for (uint32_t r = 0; r < 8; r++) {
+                        const uint32_t m = mw * 512u + row * 128u + st * 32u + br * 16u + hm * 8u + r;
+                        if (m >= rows) continue;
+                        const uint32_t c0 = nw * 1024u + col * 128u + blk * 16u + hn * 8u;
+                        const uint64_t base =
+                            ((((((((g * 8u + col) * 4u + row) * 4u + st) * 2u + br) * 8u + blk) * 2u + hm) * 2u + hn) *
+                                 8u +
+                             r) *
+                            8u;
+                        for (uint32_t t = 0; t < 8; t++) {
+                          const uint32_t bits = (uint32_t)hc[base + t] << 16;
+                          std::memcpy(&ref[(size_t)m * cols + c0 + t], &bits, 4);
+                        }
+                      }
+      }
+    }
+
+    uint16_t* dc = nullptr;
+    CHECK(hipMalloc(&dc, hc.size() * 2) == hipSuccess);
+    CHECK(hipMemcpy(dc, hc.data(), hc.size() * 2, hipMemcpyHostToDevice) == hipSuccess);
+    const float SENT = -88888.75f;
+    for (uint32_t ys : strides) {
+      std::vector<float> hdst((size_t)total_rows * ys, SENT);
+      float* ddst = nullptr;
+      CHECK(hipMalloc(&ddst, hdst.size() * 4) == hipSuccess);
+      CHECK(hipMemcpy(ddst, hdst.data(), hdst.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
+      CHECK(npu_atb_unpack_c_bf16(dc, ddst, rows, cols, ys, nullptr) && hipDeviceSynchronize() == hipSuccess);
+      CHECK(hipMemcpy(hdst.data(), ddst, hdst.size() * 4, hipMemcpyDeviceToHost) == hipSuccess);
+      for (uint32_t r = 0; r < total_rows; r++) {
+        for (uint32_t c = 0; c < ys; c++) {
+          const float got = hdst[(size_t)r * ys + c];
+          const float exp = (r < rows && c < cols) ? ref[(size_t)r * cols + c] : SENT;
+          CHECK(std::memcmp(&got, &exp, 4) == 0);
+        }
+      }
+      CHECK(hipFree(ddst) == hipSuccess);
+    }
+    CHECK(hipFree(dc) == hipSuccess);
+  }
+  std::printf("  packers + tail copy + bf16 unpack: ok\n");
 }
 
 static void test_fail_closed_and_leaks() {

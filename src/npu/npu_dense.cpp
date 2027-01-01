@@ -36,7 +36,7 @@ namespace {
 
 constexpr uint64_t kVirtABytes = 256ull * 1024 * 1024 * 4;  // 1 GiB virtual TXN bound
 constexpr uint64_t kVirtWBytes = 256ull * 1024 * 1024 * 4;  // 1 GiB virtual TXN bound
-constexpr uint64_t kVirtCBytes = 512ull * 1024 * 1024 * 4;  // 2 GiB virtual TXN bound
+constexpr uint64_t kVirtCBytes = 256ull * 1024 * 1024 * 4;  // 1 GiB bf16 virtual TXN bound (512M bf16 elems)
 
 struct Dma {
   void* d = nullptr;
@@ -46,10 +46,15 @@ struct Dma {
   xrt::bo bo;
 };
 
+struct RegBuf {
+  void* d = nullptr;
+  uint64_t bytes = 0;
+};
+
 struct TxnKey {
-  int32_t m_waves, k_steps, n_waves, n_stride;
+  int32_t m_waves, k_steps, n_waves;
   bool operator==(const TxnKey& o) const {
-    return m_waves == o.m_waves && k_steps == o.k_steps && n_waves == o.n_waves && n_stride == o.n_stride;
+    return m_waves == o.m_waves && k_steps == o.k_steps && n_waves == o.n_waves;
   }
 };
 
@@ -58,7 +63,6 @@ struct TxnKeyHash {
     uint64_t h = (uint64_t)(uint32_t)k.m_waves * 0x9e3779b97f4a7c15ull;
     h ^= (uint64_t)(uint32_t)k.k_steps * 0xbf58476d1ce4e5b9ull;
     h ^= (uint64_t)(uint32_t)k.n_waves * 0x94d049bb133111ebull;
-    h ^= (uint64_t)(uint32_t)k.n_stride * 0x517cc1b727220a95ull;
     return (size_t)(h ^ (h >> 32));
   }
 };
@@ -118,8 +122,8 @@ struct NpuDense {
   uint64_t own_bytes = 0;
   Dma a_buf;
   Dma w_buf[2];
-  Dma tail_buf[2];
-  std::vector<Dma> devs;
+  Dma c_buf[2];
+  std::vector<RegBuf> devs;
   std::unordered_map<TxnKey, TxnEntry, TxnKeyHash> txn_cache;
   hipEvent_t ev_done[2] = {nullptr, nullptr};
   bool wedged = false;
@@ -164,35 +168,22 @@ static void free_dma(NpuDense* d, Dma& m) {
   m.bytes = 0, m.off = 0;
 }
 
-static bool dev_view(NpuDense* d, const void* ptr, uint64_t bytes, xrt::bo& out) {
-  const uint8_t* p = (const uint8_t*)ptr;
-  for (Dma& o : d->devs) {
-    const uint8_t* b = (const uint8_t*)o.d;
-    if (p >= b && (uint64_t)(p - b) <= o.bytes && bytes <= o.bytes - (uint64_t)(p - b)) {
-      out = xrt::bo(o.bo, (size_t)bytes, (size_t)(o.off + (uint64_t)(p - b)));
-      return true;
-    }
-  }
-  return false;
-}
-
 static bool dev_registered(const NpuDense* d, const void* ptr, uint64_t bytes) {
   const uint8_t* p = (const uint8_t*)ptr;
-  for (const Dma& o : d->devs) {
+  for (const RegBuf& o : d->devs) {
     const uint8_t* b = (const uint8_t*)o.d;
     if (p >= b && (uint64_t)(p - b) <= o.bytes && bytes <= o.bytes - (uint64_t)(p - b)) return true;
   }
   return false;
 }
 
-static TxnEntry* get_txn(NpuDense* d, uint32_t m_waves, uint32_t k_steps, uint32_t n_waves, uint32_t n_stride,
-                         char* err) {
-  const TxnKey key{(int32_t)m_waves, (int32_t)k_steps, (int32_t)n_waves, (int32_t)n_stride};
+static TxnEntry* get_txn(NpuDense* d, uint32_t m_waves, uint32_t k_steps, uint32_t n_waves, char* err) {
+  const TxnKey key{(int32_t)m_waves, (int32_t)k_steps, (int32_t)n_waves};
   auto it = d->txn_cache.find(key);
   if (it != d->txn_cache.end()) return &it->second;
   std::vector<uint32_t> txn;
   const char* refusal = nullptr;
-  if (!npu_atb_txn_generate(key.m_waves, key.k_steps, key.n_waves, key.n_stride, txn, &refusal)) {
+  if (!npu_atb_txn_generate(key.m_waves, key.k_steps, key.n_waves, txn, &refusal)) {
     say(err, d->last_err, "TXN generation refused", refusal);
     return nullptr;
   }
@@ -254,10 +245,10 @@ extern "C" NpuDense* npu_dense_create(struct OsmosLedger* ledger, const char* di
   const uint64_t m_pad = ((uint64_t)max_tokens + NPU_DENSE_M_WAVE - 1u) / NPU_DENSE_M_WAVE * NPU_DENSE_M_WAVE;
   const uint64_t a_bytes = m_pad * (uint64_t)max_k * 9u / 8u;
   const uint64_t w_bytes = max_w_elems * 9u / 8u;
-  const uint64_t t_bytes = (uint64_t)NPU_DENSE_M_WAVE * max_n_npu * sizeof(float);
-  if (a_bytes > kVirtABytes || w_bytes > kVirtWBytes || t_bytes > kVirtCBytes)
-    return osmos_fail(err, "npu_dense: scratch size exceeds ATB virtual bounds (A=%llu W=%llu T=%llu)",
-                      (unsigned long long)a_bytes, (unsigned long long)w_bytes, (unsigned long long)t_bytes),
+  const uint64_t c_bytes = m_pad * (uint64_t)max_n_npu * sizeof(uint16_t);
+  if (a_bytes > kVirtABytes || w_bytes > kVirtWBytes || c_bytes > kVirtCBytes)
+    return osmos_fail(err, "npu_dense: scratch size exceeds ATB virtual bounds (A=%llu W=%llu C=%llu)",
+                      (unsigned long long)a_bytes, (unsigned long long)w_bytes, (unsigned long long)c_bytes),
            nullptr;
 
   NpuDense* d = nullptr;
@@ -283,8 +274,8 @@ extern "C" NpuDense* npu_dense_create(struct OsmosLedger* ledger, const char* di
     }
 
     if (!alloc_dma(d, d->a_buf, a_bytes, err) || !alloc_dma(d, d->w_buf[0], w_bytes, err) ||
-        !alloc_dma(d, d->w_buf[1], w_bytes, err) || !alloc_dma(d, d->tail_buf[0], t_bytes, err) ||
-        !alloc_dma(d, d->tail_buf[1], t_bytes, err)) {
+        !alloc_dma(d, d->w_buf[1], w_bytes, err) || !alloc_dma(d, d->c_buf[0], c_bytes, err) ||
+        !alloc_dma(d, d->c_buf[1], c_bytes, err)) {
       npu_dense_destroy(d);
       return nullptr;
     }
@@ -302,15 +293,11 @@ extern "C" void npu_dense_destroy(NpuDense* d) {
   if (d->ev_done[1]) (void)hipEventDestroy(d->ev_done[1]);
   if (d->ev_done[0]) (void)hipEventDestroy(d->ev_done[0]);
   d->txn_cache.clear();
-  free_dma(d, d->tail_buf[1]);
-  free_dma(d, d->tail_buf[0]);
+  free_dma(d, d->c_buf[1]);
+  free_dma(d, d->c_buf[0]);
   free_dma(d, d->w_buf[1]);
   free_dma(d, d->w_buf[0]);
   free_dma(d, d->a_buf);
-  for (Dma& o : d->devs) {
-    o.bo = xrt::bo();
-    if (o.fd >= 0) (void)hsa_amd_portable_close_dmabuf(o.fd);
-  }
   delete d;
 }
 
@@ -323,28 +310,10 @@ extern "C" bool npu_dense_register(NpuDense* d, void* dev, uint64_t bytes, char 
   osmos_clear(err);
   if (!d || !dev || !bytes) return say(err, d ? d->last_err : nullptr, "register", "invalid arg");
   if (d->wedged) return say(err, d->last_err, "register", "NPU context wedged");
-  Dma o;
-  if (hsa_amd_portable_export_dmabuf(dev, bytes, &o.fd, &o.off) != HSA_STATUS_SUCCESS) {
-    if (o.fd >= 0) (void)hsa_amd_portable_close_dmabuf(o.fd);
-    return say(err, d->last_err, "register dma-buf export", nullptr);
-  }
-  try {
-    o.d = dev, o.bytes = bytes;
-    o.bo = xrt::bo(d->dev, (xrt::bo::export_handle)o.fd);
-    if (o.off > o.bo.size() || bytes > o.bo.size() - o.off) {
-      o.bo = xrt::bo();
-      (void)hsa_amd_portable_close_dmabuf(o.fd);
-      return say(err, d->last_err, "register dma-buf (offset past BO size)", nullptr);
-    }
-    touch_imported(o.bo, o.off, bytes);
-    o.bo.sync(XCL_BO_SYNC_BO_TO_DEVICE, (size_t)bytes, (size_t)o.off);
-    d->devs.push_back(std::move(o));
-    return true;
-  } catch (const std::exception& e) {
-    o.bo = xrt::bo();
-    if (o.fd >= 0) (void)hsa_amd_portable_close_dmabuf(o.fd);
-    return say(err, d->last_err, "register dma-buf import", e.what());
-  }
+  // v3 drains contiguously into internal bf16 c_buf[0..1] and unpacks to y on GPU; record bounds for fail-closed
+  // destination validation without pinning external scratch allocations in XRT's IOMMU tables.
+  d->devs.push_back(RegBuf{dev, bytes});
+  return true;
 }
 
 extern "C" bool npu_dense_takes(const NpuDense* d, uint32_t type, uint32_t rows, uint32_t cols, uint32_t ys) {
@@ -366,19 +335,17 @@ extern "C" bool npu_dense_takes(const NpuDense* d, uint32_t type, uint32_t rows,
 namespace {
 
 struct MatPlan {
-  uint32_t type = 0, rows = 0, nc = 0, ys = 0, full_waves = 0, rem = 0;
-  bool direct_all = false;
+  uint32_t type = 0, rows = 0, nc = 0, ys = 0, m_waves = 0;
   const void* w = nullptr;
   float* y = nullptr;
-  TxnEntry* txn_full = nullptr;
-  TxnEntry* txn_tail = nullptr;
-  xrt::bo bo_c_full;
-  xrt::bo bo_c_tail;
+  TxnEntry* txn = nullptr;
+  xrt::bo bo_c;
 };
 
 bool prepare_plan(NpuDense* d, uint32_t type, const void* w, uint32_t rows, uint32_t cols, uint32_t n, float* y,
                   uint32_t ys, uint32_t y_cap_rows, int slot, MatPlan& p, char* err) {
   if (!w || !y) return say(err, d->last_err, "dispatch", "NULL weight or output pointer");
+  if (!n || n > d->max_tokens) return say(err, d->last_err, "dispatch", "n == 0 or n > max_tokens");
   if (!npu_dense_takes(d, type, rows, cols, ys))
     return say(err, d->last_err, "dispatch", "shape/type/stride unsupported by NpuDense");
   const uint32_t cap = y_cap_rows ? y_cap_rows : n;
@@ -389,36 +356,16 @@ bool prepare_plan(NpuDense* d, uint32_t type, const void* w, uint32_t rows, uint
 
   p.type = type, p.rows = rows, p.nc = npu_dense_cols(rows, d->share), p.ys = ys, p.w = w, p.y = y;
   const uint32_t m_pad = ((n + NPU_DENSE_M_WAVE - 1u) / NPU_DENSE_M_WAVE) * NPU_DENSE_M_WAVE;
-  const uint32_t total_waves = m_pad / NPU_DENSE_M_WAVE;
+  p.m_waves = m_pad / NPU_DENSE_M_WAVE;
   const uint32_t k_steps = cols / NPU_DENSE_K_STEP;
   const uint32_t n_waves = p.nc / NPU_DENSE_N_WAVE;
-  const uint64_t pad_bytes = (uint64_t)m_pad * ys * sizeof(float);
+  const uint64_t c_bytes = (uint64_t)m_pad * p.nc * sizeof(uint16_t);
+  if (c_bytes > d->c_buf[slot].bytes || c_bytes > kVirtCBytes)
+    return say(err, d->last_err, "dispatch", "output bf16 buffer exceeds allocated c_buf or ATB virtual bound");
 
-  // Use zero-copy direct drain across all waves when y has headroom >= m_pad rows AND is wholly within registered BO.
-  p.direct_all = (cap >= m_pad) && (pad_bytes <= kVirtCBytes) && dev_registered(d, y, pad_bytes);
-  if (p.direct_all) {
-    p.full_waves = total_waves;
-    p.rem = 0;
-  } else {
-    p.full_waves = n / NPU_DENSE_M_WAVE;
-    p.rem = n % NPU_DENSE_M_WAVE;
-  }
-
-  if (p.full_waves > 0) {
-    const uint64_t full_bytes = (uint64_t)p.full_waves * NPU_DENSE_M_WAVE * ys * sizeof(float);
-    if (full_bytes > kVirtCBytes)
-      return say(err, d->last_err, "dispatch", "output slice exceeds 2 GiB ATB virtual bound");
-    if (!dev_view(d, y, full_bytes, p.bo_c_full))
-      return say(err, d->last_err, "dispatch", "output full-wave view outside registered buffer");
-    p.txn_full = get_txn(d, p.full_waves, k_steps, n_waves, ys, err);
-    if (!p.txn_full) return false;
-  }
-  if (p.rem > 0) {
-    const uint64_t tail_bytes = (uint64_t)NPU_DENSE_M_WAVE * p.nc * sizeof(float);
-    p.bo_c_tail = xrt::bo(d->tail_buf[slot].bo, (size_t)tail_bytes, (size_t)d->tail_buf[slot].off);
-    p.txn_tail = get_txn(d, 1u, k_steps, n_waves, p.nc, err);
-    if (!p.txn_tail) return false;
-  }
+  p.bo_c = xrt::bo(d->c_buf[slot].bo, (size_t)c_bytes, (size_t)d->c_buf[slot].off);
+  p.txn = get_txn(d, p.m_waves, k_steps, n_waves, err);
+  if (!p.txn) return false;
   return true;
 }
 
@@ -431,7 +378,7 @@ bool run_plans(NpuDense* d, MatPlan* plans, int count, uint32_t cols, const floa
   if (!x16 && (!x || xs < cols)) return say(err, d->last_err, "dispatch", "missing input activation x/x16");
 
   // 1. Pack A + W[0..count-1] on caller's stream directly before gpu_fn:
-  //    - Zero cross-stream event latency (automatically ordered after prior kernels writing x/x16 or reading y)
+  //    - Zero cross-stream event latency (automatically ordered after prior kernels writing x/x16 or reading c_buf)
   //    - Zero CU starvation against gpu_fn's large GEMM waves (packing finishes in ~0.15-0.35 ms at full 40-CU
   //      bandwidth, immediately firing ev_done[i] so XDNA 2 launches in 100% overlap with gpu_fn!)
   const bool a_ok = x16 ? npu_atb_pack_a_x16(x16, n, cols, (uint8_t*)d->a_buf.d, stream)
@@ -446,16 +393,20 @@ bool run_plans(NpuDense* d, MatPlan* plans, int count, uint32_t cols, const floa
   // 2. Immediately queue caller's GPU tail [N_npu, rows) on caller stream (runs right behind ev_done while XDNA 2 runs!)
   if (gpu_fn && !gpu_fn(gpu_ctx)) return say(err, d->last_err, "GPU sibling callback failed", nullptr);
 
-  // 4. Submit NPU runs as soon as each weight buffer finishes packing (pipelining W[1] pack behind NPU[0]!)
-  const uint64_t wave_a_bytes = (uint64_t)NPU_DENSE_M_WAVE * cols * 9u / 8u;
+  // 3. Submit one contiguous NPU run per matrix as soon as its weight buffer finishes packing (pipelining W[1] pack
+  //    behind NPU[0]), then wait for each run in order and immediately queue bf16 -> f32 unpack onto caller's stream
+  //    so y0 unpack overlaps NPU[1] execution on paired projections.
+  const uint64_t a_bytes = (uint64_t)plans[0].m_waves * NPU_DENSE_M_WAVE * cols * 9u / 8u;
   std::vector<xrt::run> runs;
   std::vector<xrt::bo> keep_bos;
-  runs.reserve((size_t)count * 2u);
-  keep_bos.reserve((size_t)count * 4u);
+  runs.reserve((size_t)count);
+  keep_bos.reserve((size_t)count + 1u);
 
   const double t0 = now_us();
   uint64_t total_flops = 0;
   try {
+    xrt::bo bo_a(d->a_buf.bo, (size_t)a_bytes, (size_t)d->a_buf.off);
+    keep_bos.push_back(bo_a);
     for (int i = 0; i < count; i++) {
       if (!gpu_event_wait(d->ev_done[i], false)) {
         if (!drain_runs(runs, 0)) d->wedged = true;
@@ -465,25 +416,19 @@ bool run_plans(NpuDense* d, MatPlan* plans, int count, uint32_t cols, const floa
       const uint64_t w_bytes = (uint64_t)p.nc * cols * 9u / 8u;
       xrt::bo bo_w(d->w_buf[i].bo, (size_t)w_bytes, (size_t)d->w_buf[i].off);
       keep_bos.push_back(bo_w);
-      if (p.full_waves > 0) {
-        const uint64_t a_full = (uint64_t)p.full_waves * wave_a_bytes;
-        xrt::bo bo_a(d->a_buf.bo, (size_t)a_full, (size_t)d->a_buf.off);
-        keep_bos.push_back(bo_a);
-        runs.push_back(d->kern(3u, p.txn_full->bo, p.txn_full->ninstr, bo_a, bo_w, p.bo_c_full));
-      }
-      if (p.rem > 0) {
-        const uint64_t a_off = (uint64_t)p.full_waves * wave_a_bytes;
-        xrt::bo bo_a_tail(d->a_buf.bo, (size_t)wave_a_bytes, (size_t)(d->a_buf.off + a_off));
-        keep_bos.push_back(bo_a_tail);
-        runs.push_back(d->kern(3u, p.txn_tail->bo, p.txn_tail->ninstr, bo_a_tail, bo_w, p.bo_c_tail));
-      }
+      runs.push_back(d->kern(3u, p.txn->bo, p.txn->ninstr, bo_a, bo_w, p.bo_c));
       total_flops += 2ull * (uint64_t)n * (uint64_t)cols * (uint64_t)p.nc;
     }
 
-    for (size_t r = 0; r < runs.size(); r++) {
-      if (runs[r].wait() != ERT_CMD_STATE_COMPLETED) {
-        if (!drain_runs(runs, r + 1)) d->wedged = true;
+    for (int i = 0; i < count; i++) {
+      if (runs[i].wait() != ERT_CMD_STATE_COMPLETED) {
+        if (!drain_runs(runs, (size_t)i + 1u)) d->wedged = true;
         return say(err, d->last_err, "NPU execution failed", nullptr);
+      }
+      const MatPlan& p = plans[i];
+      if (!npu_atb_unpack_c_bf16(d->c_buf[i].d, p.y, n, p.nc, p.ys, stream)) {
+        if (!drain_runs(runs, (size_t)i + 1u)) d->wedged = true;
+        return say(err, d->last_err, "bf16 C unpack kernel launch", nullptr);
       }
     }
   } catch (const std::exception& e) {
@@ -495,16 +440,6 @@ bool run_plans(NpuDense* d, MatPlan* plans, int count, uint32_t cols, const floa
   d->stats.dispatches += runs.size();
   d->stats.flops += total_flops;
   d->stats.wait_us += now_us() - t0;
-
-  // 5. Copy any safe tail waves from tail_buf[i] -> y[full_waves*512 .. n-1] on caller's stream
-  for (int i = 0; i < count; i++) {
-    const MatPlan& p = plans[i];
-    if (p.rem > 0) {
-      float* dst = p.y + (uint64_t)p.full_waves * NPU_DENSE_M_WAVE * p.ys;
-      if (!npu_atb_copy_tail((const float*)d->tail_buf[i].d, dst, p.rem, p.nc, p.ys, stream))
-        return say(err, d->last_err, "tail copy kernel launch", nullptr);
-    }
-  }
   return true;
 }
 

@@ -1,7 +1,8 @@
-/* Shape-agnostic, format-agnostic AMD XDNA 2 dense GEMM engine (2D-ATB bfp16ebs8 -> direct row-major f32 drain).
+/* Shape-agnostic, format-agnostic AMD XDNA 2 dense GEMM engine (2D-ATB v3 bfp16ebs8 -> bf16-acc contiguous drain).
    Single compiled xclbin (atb-bfp16/final.xclbin) + standalone C++ TXN generator (no Python/MLIR runtime deps).
-   Supports arbitrary dynamic (M, K, N, ys) across all quant::Type formats via GPU-staged bfp16ebs8 packing into
-   scope-owned OsmosLedger-tracked scratch buffers (SCOPE.md). Built with NPU=1; else every call fails closed. */
+   Supports arbitrary dynamic (M, K, N, ys) across all quant::Type formats via GPU-staged bfp16ebs8 packing and
+   block-linear bf16->f32 unpacking through scope-owned OsmosLedger-tracked scratch buffers (SCOPE.md).
+   Built with NPU=1; else every call fails closed. */
 #ifndef OSMOS_NPU_NPU_DENSE_H
 #define OSMOS_NPU_NPU_DENSE_H
 
@@ -20,12 +21,12 @@ extern "C" {
 #define NPU_DENSE_M_WAVE 512u   /* 4 core rows x 128 output rows per wave */
 #define NPU_DENSE_N_WAVE 1024u  /* 8 core cols x 128 output cols per wave */
 #define NPU_DENSE_K_STEP 64u    /* K reduction tile per step (multiple of 64 required) */
-#define NPU_DENSE_MAX_STRIDE 1048575u /* XDNA 2 shim DMA 20-bit word stride limit */
-#define NPU_DENSE_ABI 0x41544232u     /* "ATB2": hashed into state identity so GPU/NPU slots never mix */
+#define NPU_DENSE_MAX_STRIDE 1048575u /* Retained API ceiling for strided output validation */
+#define NPU_DENSE_ABI 0x41544233u     /* "ATB3": hashed into state identity so GPU/NPU slots never mix */
 
-/* Default NPU share for generic dense projections (derived from Strix Halo 70W/140W split sweeps:
-   40% peaks osmos1.7b Q8_0 at 1.37x/140W & 1.50x/70W; 50% peaks Muse-Glimmer Q4_K at 1.92x/140W & 1.80x/70W) */
-#define NPU_DENSE_DEFAULT_SHARE 0.40f
+/* Default NPU share for generic dense projections (derived from Strix Halo 70W/140W v3 sweeps:
+   0.50 peaks Muse-Glimmer 1.26x/1.30x, NemoChonk-Nano 1.09x/1.12x, osmos1.7b 1.14x/70W, Pixtral 1.36x/1.30x) */
+#define NPU_DENSE_DEFAULT_SHARE 0.50f
 
 typedef struct NpuDense NpuDense;
 
@@ -78,7 +79,8 @@ bool npu_dense_has_kernel(const char *dir);
    - max_tokens: max rows per step (a_buf sized to round_up(max_tokens, 512) * max_k * 9/8)
    - max_k: max K across eligible layers (must be > 0 and multiple of NPU_DENSE_K_STEP)
    - max_w_elems: max (N_npu * K) across eligible layers (double-buffered w_buf[2] sized to max_w_elems * 9/8 each)
-   - max_n_npu: max N_npu across eligible layers (tail_buf sized to 512 * max_n_npu * sizeof(float))
+   - max_n_npu: max N_npu across eligible layers (double-buffered bf16 c_buf[2] sized to round_up(max_tokens, 512) *
+     max_n_npu * sizeof(uint16_t) each)
    - share: static column share in (0, 1]
    Fails closed with loud context on any invalid arg, missing xclbin, or OOM (zero leaked bytes). */
 NpuDense *npu_dense_create(struct OsmosLedger *ledger, const char *dir, uint32_t max_tokens, uint32_t max_k,
@@ -90,7 +92,7 @@ uint64_t npu_dense_bytes(const NpuDense *d);
 NpuDenseStats npu_dense_stats(const NpuDense *d);
 const char *npu_dense_err(const NpuDense *d);
 
-/* Register a GPU output buffer (whole hipMalloc) for direct zero-copy strided NPU drain. */
+/* Register a GPU output buffer (whole hipMalloc) as an allowed destination for npu_dense_mat / npu_dense_pair. */
 bool npu_dense_register(NpuDense *d, void *dev, uint64_t bytes, char err[OSMOS_ERR]);
 
 /* True when (type, rows, cols, ys) can offload a non-zero static column slice to d. */
@@ -99,8 +101,7 @@ bool npu_dense_takes(const NpuDense *d, uint32_t type, uint32_t rows, uint32_t c
 /* Run single dense projection: computes columns [0, N_npu) on NPU concurrently with optional GPU callback/stream
    caller work for [N_npu, rows).
    - x16 != NULL: packs A from tiled _Float16 x16 (mm::x16_at); else packs from row-major float x (stride xs).
-   - y_cap_rows: writable row headroom in y (if >= round_up(n, 512), drains directly with zero copy; else drains
-     full 512-row waves directly and stages the <512 tail wave through tail_buf without touching rows >= n).
+   - y_cap_rows: writable row headroom in y (validated >= n; unpack kernel writes only rows [0, n) x cols [0, N_npu)).
    - gpu_fn / gpu_ctx: optional GPU launch invoked on `stream` AFTER packing is queued and BEFORE waiting on NPU,
      so GPU [N_npu, rows) runs concurrently with NPU [0, N_npu). NULL when NPU owns all rows or caller launched GPU. */
 typedef bool (*NpuDenseGpuFn)(void *ctx);

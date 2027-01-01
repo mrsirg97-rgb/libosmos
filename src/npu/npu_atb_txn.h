@@ -5,5 +5,5 @@
 #include <cstdint>
 #include <vector>
 
-bool npu_atb_txn_generate(int32_t m_waves, int32_t k_steps, int32_t n_waves, int32_t n_stride,
-                          std::vector<uint32_t>& out, const char** refusal);
+bool npu_atb_txn_generate(int32_t m_waves, int32_t k_steps, int32_t n_waves, std::vector<uint32_t>& out,
+                          const char** refusal);

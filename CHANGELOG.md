@@ -2,19 +2,20 @@
 
 ## [0.41.0]: Universal Shape-Agnostic XDNA 2 Dense GEMM Engine (`NpuDense`)
 
-Replaces per-model, per-shape hardcoded dense NPU kernels (`8.73 TFLOP/s` on `osmos1.7b` `Q8_0` only) with a single universal **2D-ATB `bfp16ebs8 -> bf16-acc -> f32`** XDNA 2 dense GEMM engine (`29.52 TFLOP/s` solo ceiling) that works across arbitrary projection widths, all 29 `quant::Type`s plus native `Fq4Mat` (W4A8), tunable `--npu-share` in `(0, 1.0]` (including 100% NPU low-wattage operation), and four families/subsystems: **Muse-Glimmer-1.5** (`mg`), **OsmosVision** (`Pixtral`, `Qwen3-VL`, `Muse ViT`), **NemoChonk-Nano 95B** (`m5`), and **LFM3** (`osmos1.7b`).
+Replaces per-model, per-shape hardcoded dense NPU kernels (`8.73 TFLOP/s` on `osmos1.7b` `Q8_0` only) with a single universal **2D-ATB v3 `bfp16ebs8 -> bf16-acc` contiguous bf16-drain** XDNA 2 dense GEMM engine (`33.0 TFLOP/s` solo ceiling in normal `default` power mode) that works across arbitrary projection widths, all 29 `quant::Type`s plus native `Fq4Mat` (W4A8), tunable `--npu-share` in `(0, 1.0]` (including 100% NPU low-wattage operation), and four families/subsystems: **Muse-Glimmer-1.5** (`mg`), **OsmosVision** (`Pixtral`, `Qwen3-VL`, `Muse ViT`), **NemoChonk-Nano 95B** (`m5`), and **LFM3** (`osmos1.7b`).
 
-### Universal 2D-ATB Kernel, Runtime TXN Emitter & `NpuDense` (`spikes/npu/atb/`, `kernels/npu_atb_pack.hip`, `src/npu/`, `src/mem/hip_mat_dispatch.c`)
+### Universal 2D-ATB v3 Kernel, Runtime TXN Emitter & `NpuDense` (`spikes/npu/atb/`, `kernels/npu_atb_pack.hip`, `src/npu/`, `src/mem/hip_mat_dispatch.c`)
 
 - **Single universal kernel (`spikes/npu/atb/{atb_bfp16.cc,atb_bfp16.py}`, `tools/npu/build.sh atb`):**
-  - 4x8 AIE2P array with true 2D broadcast (`M_WAVE=512`, `N_WAVE=1024`, `K_STEP=64`, `conv_even` rounding), compiling to one `1.2 MB` `atb-bfp16/final.xclbin` (`60 KB` gzipped release tarball).
-  - Standalone C++17 runtime BD/TXN generator (`src/npu/npu_atb_txn.{h,cpp}`, `src/npu/atb_bfp16_dispatch.inc`, vendored Apache-2.0 `TxnEncoding.h`) — zero Python, MLIR, or LLVM dependencies at runtime.
-- **Format-agnostic GPU `stream-W` packer (`kernels/npu_atb_pack.hip`, `include/osmos/gpu/npu_atb_pack.h`):**
-  - Packs F32 or tiled `x16` activations and any `quant::Type` (plus `QTYPE_F16` and wide/packed `Fq4Mat` via `fq4_layout.h`) directly into `OsmosLedger`-tracked dma-buf scratch (`0.05–0.33 ms`, zero permanent extra weight RAM).
+  - 4x8 AIE2P array with true 2D broadcast (`M_WAVE=512`, `N_WAVE=1024`, `K_STEP=64`, `conv_even` rounding), zero-copy `bf16` `C` drain (`C2 depth=1` → `C3 depth=2` MemTile), `nw`-outer MALL tiling with contiguous `C` drain, `.mul()` on `k=0` (eliminating `atb_zero_c`), and `AIE_LOOP_GPR_REALLOC`, compiling to one `139.6 KB` `atb-bfp16/final.xclbin` (`11.8 KB` gzipped release tarball).
+  - Standalone C++17 runtime BD/TXN generator (`src/npu/npu_atb_txn.{h,cpp}`, `src/npu/atb_bfp16_dispatch.inc`, vendored Apache-2.0 `TxnEncoding.h`) — zero Python, MLIR, or LLVM dependencies at runtime; one single contiguous NPU dispatch for any token count `n` (no full-wave + tail split).
+- **Format-agnostic GPU `stream-W` packer & LDS-coalesced `bf16->f32` unpacker (`kernels/npu_atb_pack.hip`, `include/osmos/gpu/npu_atb_pack.h`):**
+  - Packs F32 or tiled `x16` activations (`ROWS`-outer) and any `quant::Type` (plus `QTYPE_F16` and wide/packed `Fq4Mat` via `fq4_layout.h`) directly into `OsmosLedger`-tracked dma-buf scratch (`0.05–0.33 ms`, zero permanent extra weight RAM).
+  - Unpacks contiguous block-linear `bf16` `c_buf[0..1]` tiles into strided F32 outputs via a zero-bank-conflict 4 KiB LDS tile kernel (100% coalesced 4 KiB reads and 512 B/row writes), overlapping `c_buf[0]` unpack with `NPU[1]` on paired projections (`gate+up`).
   - Packs on the caller stream immediately ahead of the GPU tail to avoid CU starvation against `mm_tokens_x16`, and skips `mm_x16_whole` when `gpu_r == 0` (`--npu-share 1.0`).
 - **Strict deterministic partition (`include/osmos/npu/npu_dense.h`, `src/npu/npu_dense.cpp`, `src/mem/hip_mat_dispatch.c`):**
-  - `npu_dense_cols(rows, share)` uses a strict floor (`nc / rows <= share`, multiple of `1024`), pure function of `(rows, share)` independent of token count, chunk split, or batch size, hashed into every family's state identity (`NPU_DENSE_ABI` + exact share bits).
-  - Extends `--npu-share` / `osmos.json` `npu_share` to `(0, 1.0]` (`OSMOS_NPU_SHARE_DENSE = 0.40f`; legacy MoE `ds4`/`q4x` continue to require `(0, 1)`).
+  - `npu_dense_cols(rows, share)` uses a strict floor (`nc / rows <= share`, multiple of `1024`), pure function of `(rows, share)` independent of token count, chunk split, or batch size, hashed into every family's state identity (`NPU_DENSE_ABI` `"ATB3"` + exact share bits).
+  - Extends `--npu-share` / `osmos.json` `npu_share` to `(0, 1.0]` (`OSMOS_NPU_SHARE_DENSE = 0.50f`; legacy MoE `ds4`/`q4x` continue to require `(0, 1)`).
 
 ### Family Integrations (`src/{mg,vision,m5,lfm3}/`, `src/run/`, `tools/{serve,api,vision}/`)
 
@@ -26,21 +27,21 @@ Replaces per-model, per-shape hardcoded dense NPU kernels (`8.73 TFLOP/s` on `os
 
 | Workload | Profile | GPU-only | Best Split (`share`) | Speedup | Energy Delta | `share=1.0` (Low-Wattage) |
 | --- | --- | --- | --- | --- | --- | --- |
-| `Muse-Glimmer-1.5` (30B Q4_K, 2K PP) | 140W | `687.1 t/s` (131.9W) | **`810.9 t/s`** (`0.40`, 128.3W) | **1.18x** | **-17.6%** (`158.3 mJ/t`) | `473.1 t/s` @ **64.6W** (-28.9% J/t) |
-| `Muse-Glimmer-1.5` (30B Q4_K, 2K PP) | 70W | `548.9 t/s` (73.2W) | **`669.1 t/s`** (`0.50`, 73.3W) | **1.22x** | **-17.7%** (`109.8 mJ/t`) | `460.7 t/s` @ **54.4W** (-11.5% J/t) |
-| `NemoChonk-Nano` (95B `--q8-dense`, 2K PP) | 140W | `1752.2 t/s` (112.8W) | **`1867.0 t/s`** (`0.40`, 107.5W) | **1.07x** | **-10.7%** (`57.5 mJ/t`) | `1446.0 t/s` @ **87.6W** |
-| `NemoChonk-Nano` (95B `--q8-dense`, 2K PP) | 70W | `1518.9 t/s` (71.6W) | **`1649.2 t/s`** (`0.40`, 70.8W) | **1.09x** | **-8.9%** (`42.9 mJ/t`) | `1329.2 t/s` @ **61.9W** |
-| `osmos1.7b-Q4_0-QAT` (4K PP) | 70W | `6937.5 t/s` (60.4W) | **`7237.0 t/s`** (`0.50`, 60.3W) | **1.04x** | **-4.6%** (`8.3 mJ/t`) | `4794.8 t/s` @ **47.5W** |
-| `osmos1.7b-Q8_0` (4K PP) | 70W | `7112.2 t/s` (51.6W) | **`7415.7 t/s`** (`0.50`, 60.4W) | **1.04x** | `+12%` | `4679.4 t/s` @ **47.6W** |
-| `vision:pixtral-m5` (32x32 / 48x48) | 140W | `342.3 / 693.5 ms` | **`255.7 / 548.7 ms`** (`0.50`) | **1.34x / 1.26x** | **-29.2% / -18.6%** | `336.4 / 716.7 ms` @ **64.8 / 76.8W** |
-| `vision:pixtral-m5` (32x32 / 48x48) | 70W | `352.5 / 746.5 ms` | **`274.8 / 615.5 ms`** (`0.60`) | **1.28x / 1.21x** | **-32.0% / -18.9%** | `351.7 / 772.1 ms` @ **45.2 / 53.9W** |
-| `vision:muse-vit` (32x32 / 48x48) | 140W | `294.2 / 624.5 ms` | **`265.6 / 556.6 ms`** (`0.40`) | **1.11x / 1.12x** | `+6.7% / +3.6%` | `356.6 / 737.5 ms` @ **80.8 / 90.4W** |
-| `vision:muse-vit` (32x32 / 48x48) | 70W | `348.0 / 736.0 ms` | **`317.6 / 645.7 ms`** (`0.40`) | **1.10x / 1.14x** | **-3.4% / -7.9%** | `397.5 / 818.1 ms` @ **52.8 / 57.3W** |
-| `vision:qwen3vl` (32x32 / 48x48) | 140W / 70W | `183.7 / 220.9 ms` (48x48) | **`179.6 / 208.0 ms`** (`0.40`) | **1.02x / 1.06x** | — | `249.0 / 274.3 ms` @ **71.4 / 48.0W** |
+| `Muse-Glimmer-1.5` (30B Q4_K, 2K PP) | 140W | `687.0 t/s` (130.4W) | **`868.0 t/s`** (`0.50`, 125.6W) | **1.26x** | **-23.7%** (`144.8 mJ/t`) | `512.3 t/s` @ **69.7W** (-28.3% J/t) |
+| `Muse-Glimmer-1.5` (30B Q4_K, 2K PP) | 70W | `498.8 t/s` (62.0W) | **`646.9 t/s`** (`0.50`, 66.7W) | **1.30x** | **-17.1%** (`103.0 mJ/t`) | `492.6 t/s` @ **56.0W** (`0.99x` GPU) |
+| `NemoChonk-Nano` (95B `--q8-dense`, 2K PP) | 140W | `1752.5 t/s` (114.9W) | **`1917.9 t/s`** (`0.50`, 106.1W) | **1.09x** | **-15.5%** (`55.4 mJ/t`) | `1557.7 t/s` @ **91.3W** |
+| `NemoChonk-Nano` (95B `--q8-dense`, 2K PP) | 70W | `1510.7 t/s` (71.9W) | **`1689.7 t/s`** (`0.50`, 70.9W) | **1.12x** | **-11.8%** (`41.9 mJ/t`) | `1423.3 t/s` @ **65.1W** |
+| `osmos1.7b-Q4_0-QAT` (4K PP) | 70W | `6479.0 t/s` (55.2W) | **`6781.4 t/s`** (`0.50`, 54.3W) | **1.05x** | **-5.9%** (`8.0 mJ/t`) | `5427.9 t/s` @ **48.5W** |
+| `osmos1.7b-Q8_0` (4K PP) | 70W | `5985.8 t/s` (43.5W) | **`6836.7 t/s`** (`0.50`, 51.4W) | **1.14x** | `+2.7%` | `5494.2 t/s` @ **47.7W** (`0.92x` GPU) |
+| `vision:pixtral-m5` (32x32 / 48x48) | 140W | `340.1 / 696.4 ms` | **`257.8 / 512.8 ms`** (`0.50`) | **1.32x / 1.36x** | **-28.3% / -23.4%** | **`303.1 / 637.7 ms`** @ **71.2 / 85.2W** (beats GPU) |
+| `vision:pixtral-m5` (32x32 / 48x48) | 70W | `352.3 / 746.1 ms` | **`271.6 / 572.6 ms`** (`0.50–0.60`) | **1.30x / 1.30x** | **-34.5% / -26.7%** | **`320.7 / 689.6 ms`** @ **48.5 / 58.1W** (beats GPU) |
+| `vision:muse-vit` (32x32 / 48x48) | 140W | `298.8 / 619.1 ms` | **`267.0 / 555.6 ms`** (`0.45 / 0.50`) | **1.12x / 1.11x** | `+8.2% / -6.8%` | `324.3 / 668.3 ms` @ **83.1 / 95.4W** |
+| `vision:muse-vit` (32x32 / 48x48) | 70W | `349.1 / 731.1 ms` | **`313.2 / 640.0 ms`** (`0.50`) | **1.11x / 1.14x** | **-13.0% / -16.8%** | `353.4 / 747.0 ms` @ **54.1 / 59.6W** |
+| `vision:qwen3vl` (32x32 / 48x48) | 140W / 70W | `184.6 / 223.2 ms` (48x48) | **`173.5 / 201.6 ms`** (`0.40 / 0.45`) | **1.06x / 1.11x** | — | `220.8 / 238.0 ms` @ **74.2 / 49.5W** |
 
-- **Perplexity & KL (`ekld`, real English, `READ=1`):** `osmos1.7b Q8_0` mean KL `0.00034` (`top-1 98.92%`), `osmos1.7b Q4_0` `0.00290` (`98.14%`), `Muse-Glimmer-1.5 Q4_K` `0.00488` (`97.26%`), `NemoChonk-Nano 95B --q8-dense` `0.00435` (`96.09%`); Vision Pearson corr `0.9975` (Pixtral), `0.9995` (Qwen3-VL), `0.99991` (Muse ViT on real JPEG).
+- **Perplexity & KL (`ekld`, real English, `READ=1`):** `osmos1.7b Q8_0` mean KL `0.00034` (`top-1 98.92%`), `osmos1.7b Q4_0` `0.00290` (`98.14%`), `Muse-Glimmer-1.5 Q4_K` `0.00416` (`97.26%`, 1,023 tokens), `NemoChonk-Nano 95B --q8-dense` `0.00435` (`96.09%`); Vision Pearson corr `0.9975` (Pixtral), `0.9995` (Qwen3-VL), `0.99991` (Muse ViT on real JPEG) — identical to `v2` to 6 decimal places.
 - **Guarantees & tests:** 0-ULP repeat/split/batch and `drafted == plain` (DFlash2 + inline MTP), zero decode regression, zero `OsmosLedger` leaks; `make tests`, `make asan`, `make NPU=0` stub, `make NPU=1 gpu-build`, `tools/npu/build.sh ... atb`, `test_npu_dense`, `test_npu_dense_gpu`, `test_npu_live_gpu`, `test_npu_pack_gpu`, and `tests.api.test_api.{Version,Npu}` all pass.
-- **Images through `osmos-serve`:** with `--npu`, the server's image encoder uses the NPU too, at its own share (`0.40`, whatever `--npu-share` is). A directory with expert kernels alone leaves images on the GPU and says so. Saved conversations keep GPU-encoded and NPU-encoded images apart. NemoChonk with Pixtral, a fresh image of about 3,000 tokens at 140W: first token `5.05 s` on the GPU, `4.86 s` with the NPU for text alone, `4.42 s` with both.
+- **Images through `osmos-serve`:** with `--npu`, the server's image encoder uses the NPU too, at its own share (`0.50`, whatever `--npu-share` is). A directory with expert kernels alone leaves images on the GPU and says so. Saved conversations keep GPU-encoded and NPU-encoded images apart. NemoChonk with Pixtral, a fresh image of about 3,000 tokens at 140W: first token `5.05 s` on the GPU, `4.86 s` with the NPU for text alone, `4.42 s` with both.
 - **Installer:** `--npu` fetches the one dense kernel (`osmos-npu-atb-0.41.0.tar.gz`) for `osmos1.7b-q8`, `muse-glimmer-1.5`, `nemochonk-nano`, `nemochonk-nano-liberated` and `nemochonk-nano-liberated-q1`. `--q5k-dense --npu` is no longer refused: the kernel reads `Q5_K` too (`osmos1.7b`, 1,023 tokens, against the GPU's own run: mean KL `0.00025`).
 - **Upgrading an `osmos1.7b-q8` installed with `--npu`:** its folder holds the 0.21.0 kernel, which 0.41.0 refuses and names. Run `osmos-install osmos1.7b-q8 --npu` again to fetch the new one.
 

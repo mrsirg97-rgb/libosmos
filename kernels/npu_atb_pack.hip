@@ -1,6 +1,7 @@
-// GPU packing and tail-copy kernels for the universal 2D-ATB XDNA 2 dense GEMM engine (osmos/gpu/npu_atb_pack.h).
-// Packs row-major F32 or tiled x16 _Float16 activations and ANY quant::Type weight matrix into 2D-ATB v2
-// bfp16ebs8 tile layouts (M_WAVE=512, N_WAVE=1024, K_STEP=64), matching spikes/npu/atb/atb_bfp16.cc bit-for-bit.
+// GPU packing and unpack kernels for the universal 2D-ATB v3 XDNA 2 dense GEMM engine (osmos/gpu/npu_atb_pack.h).
+// Packs row-major F32 or tiled x16 _Float16 activations and ANY quant::Type weight matrix into 2D-ATB v3
+// bfp16ebs8 tile layouts (M_WAVE=512, N_WAVE=1024, K_STEP=64), and unpacks contiguous block-linear bf16 C
+// tiles into row-major strided F32 outputs, matching spikes/npu/atb/atb_bfp16.{cc,py} bit-for-bit.
 #include <cstdint>
 
 #include "fq4_layout.h"
@@ -53,20 +54,17 @@ __device__ inline void pack_bfp16ebs8(const float (&v)[8], uint8_t* o) {
 }
 
 __device__ inline uint64_t a_blk_index(uint32_t m, uint32_t kb, uint32_t k_steps) {
-  const uint32_t mw = m / kMWave, mr = m % kMWave;
-  // Row mapping for 4-row interleaved drain: mr = (((st*2 + br)*2 + half)*2 + sub)*16 + row*4 + r
-  const uint32_t r = mr & 3u;
-  const uint32_t row = (mr >> 2) & 3u;
-  const uint32_t s32 = mr >> 4;
-  const uint32_t sub = s32 & 1u;
-  const uint32_t half = (s32 >> 1) & 1u;
-  const uint32_t br = (s32 >> 2) & 1u;
-  const uint32_t st_idx = s32 >> 3;
+  const uint32_t mw = m >> 9, mr = m & 511u;
+  // ROWS-outer mapping: each of the 4 core rows owns 128 contiguous output rows
+  // mr = ((((row * 4 + st) * 2 + br) * 2 + half) * 8 + r)
+  const uint32_t row = mr >> 7;
+  const uint32_t cr = mr & 127u;
+  const uint32_t st_idx = cr >> 5;
+  const uint32_t br = (cr >> 4) & 1u;
+  const uint32_t half = (cr >> 3) & 1u;
+  const uint32_t r = cr & 7u;
   const uint32_t ks = kb >> 3, cb = kb & 7u;
-  return (((((((((uint64_t)mw * 4u + row) * k_steps + ks) * 4u + st_idx) * 2u + br) * 8u + cb) * 2u + half) * 2u +
-           sub) *
-              4u +
-          r);
+  return (((((((uint64_t)mw * 4u + row) * k_steps + ks) * 4u + st_idx) * 2u + br) * 8u + cb) * 2u + half) * 8u + r;
 }
 
 __device__ inline uint64_t b_blk_index(uint32_t row, uint32_t kb, uint32_t k_steps) {
@@ -215,6 +213,70 @@ __global__ void copy_tail_k(const float* __restrict__ src, float* __restrict__ d
   }
 }
 
+// Unpack contiguous v3 block-linear bf16 C buffer:
+//   (nw, mw, col=8, row=4, st=4, br=2, blk=8, hm=2, hn=2, r=8, t=8 bf16)
+// One 256-thread block unpacks one (16 rows x 128 cols) tile via 4 KiB LDS:
+//   - Phase 1: 256 threads read 256 contiguous uint4s (4096 B, 100% coalesced, zero cache-line waste)
+//   - Phase 2: 16 threads/row write 16 contiguous float4 pairs (512 B/row, 100% coalesced)
+__global__ void unpack_c_bf16_k(const uint4* __restrict__ src_u4, float* __restrict__ dst, uint32_t rows, uint32_t cols,
+                                uint32_t dst_stride) {
+  __shared__ uint4 smem[16][17];
+  const uint32_t m_waves = (rows + kMWave - 1u) / kMWave;
+  const uint32_t c_tiles = cols >> 7;  // cols / 128
+  const uint32_t tile_id = blockIdx.x;
+  const uint32_t c_tile = tile_id % c_tiles;
+  const uint32_t m_tile = tile_id / c_tiles;
+
+  const uint32_t m_base = m_tile << 4;
+  if (m_base >= rows) return;
+  const uint32_t c_base = c_tile << 7;
+
+  const uint32_t mw = m_tile >> 5;
+  const uint32_t mt = m_tile & 31u;
+  const uint32_t row = mt >> 3;
+  const uint32_t st_idx = (mt >> 1) & 3u;
+  const uint32_t br = mt & 1u;
+
+  const uint32_t nw = c_tile >> 3;
+  const uint32_t col = c_tile & 7u;
+
+  const uint64_t g = (uint64_t)nw * m_waves + mw;
+  const uint64_t tile_base = (((((g * 8u + col) * 4u + row) * 4u + st_idx) * 2u + br) << 8);
+
+  const uint32_t tid = threadIdx.x;
+  const uint32_t r = tid & 7u;
+  const uint32_t hn = (tid >> 3) & 1u;
+  const uint32_t hm = (tid >> 4) & 1u;
+  const uint32_t blk = tid >> 5;
+  smem[(hm << 3) | r][(blk << 1) | hn] = src_u4[tile_base + tid];
+  __syncthreads();
+
+  const uint32_t lm = tid >> 4;
+  const uint32_t lg = tid & 15u;
+  const uint32_t m = m_base + lm;
+  if (m >= rows) return;
+
+  const uint4 v = smem[lm][lg];
+  float4 f0, f1;
+  f0.x = __uint_as_float(v.x << 16);
+  f0.y = __uint_as_float(v.x & 0xFFFF0000u);
+  f0.z = __uint_as_float(v.y << 16);
+  f0.w = __uint_as_float(v.y & 0xFFFF0000u);
+  f1.x = __uint_as_float(v.z << 16);
+  f1.y = __uint_as_float(v.z & 0xFFFF0000u);
+  f1.z = __uint_as_float(v.w << 16);
+  f1.w = __uint_as_float(v.w & 0xFFFF0000u);
+  float* out = dst + (uint64_t)m * dst_stride + (uint64_t)(c_base + (lg << 3));
+  if (((uintptr_t)out & 15u) == 0u) {
+    float4* dp = (float4*)out;
+    dp[0] = f0;
+    dp[1] = f1;
+  } else {
+    out[0] = f0.x, out[1] = f0.y, out[2] = f0.z, out[3] = f0.w;
+    out[4] = f1.x, out[5] = f1.y, out[6] = f1.z, out[7] = f1.w;
+  }
+}
+
 template <quant::Type QT>
 bool launch_pack_w(const void* w, uint32_t N, uint32_t K, uint8_t* dst, void* stream) {
   if ((K % (uint32_t)quant::Block<QT>::values) != 0u) return false;
@@ -349,5 +411,16 @@ extern "C" bool npu_atb_copy_tail(const float* src, float* dst, uint32_t rows, u
   if (!src || !dst || !rows || !cols || (cols & 3u) != 0u || dst_stride < cols) return false;
   const uint64_t total = (uint64_t)rows * (cols >> 2);
   copy_tail_k<<<grid(total), kThreads, 0, st(stream)>>>(src, dst, rows, cols, dst_stride);
+  return ok();
+}
+
+extern "C" bool npu_atb_unpack_c_bf16(const void* src_bf16, float* dst, uint32_t rows, uint32_t cols,
+                                      uint32_t dst_stride, void* stream) {
+  if (!src_bf16 || !dst || !rows || !cols || (cols % kNWave) != 0u || dst_stride < cols) return false;
+  const uint32_t m_tiles = (rows + 15u) >> 4;
+  const uint32_t c_tiles = cols >> 7;
+  const uint64_t blocks = (uint64_t)m_tiles * c_tiles;
+  if (blocks > UINT32_MAX) return false;
+  unpack_c_bf16_k<<<(uint32_t)blocks, 256u, 0, st(stream)>>>((const uint4*)src_bf16, dst, rows, cols, dst_stride);
   return ok();
 }

@@ -267,8 +267,8 @@
     "npu-atb": {
       "release": "v0.41.0",
       "path": "osmos-npu-atb-0.41.0.tar.gz",
-      "bytes": 60219,
-      "sha256": "45d93146386f1f915be64346e5df3a002bff2d44a09253b5916d22e89b045904"
+      "bytes": 11751,
+      "sha256": "399fd708c51cb98699704bc236851f7f49c964852d72f9baf8a121f7980aa75b"
     },
     "ink2-ud-iq1_s-1": {
       "repo": "unsloth/Inkling-2-Small-GGUF",
