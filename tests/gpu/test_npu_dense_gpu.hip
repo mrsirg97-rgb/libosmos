@@ -171,30 +171,6 @@ static void test_gpu_packers() {
           hipFree(dx16) == hipSuccess && hipFree(dovf) == hipSuccess);
   }
 
-  // Test npu_atb_copy_tail + sentinel guards
-  {
-    const uint32_t rows = 37, cols = 1024, ys = 1536, total_rows = 40;
-    const float SENT = -99999.25f;
-    std::vector<float> hsrc((size_t)rows * cols);
-    for (auto& v : hsrc) v = randf();
-    std::vector<float> hdst((size_t)total_rows * ys, SENT);
-    float *dsrc = nullptr, *ddst = nullptr;
-    CHECK(hipMalloc(&dsrc, hsrc.size() * 4) == hipSuccess);
-    CHECK(hipMalloc(&ddst, hdst.size() * 4) == hipSuccess);
-    CHECK(hipMemcpy(dsrc, hsrc.data(), hsrc.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
-    CHECK(hipMemcpy(ddst, hdst.data(), hdst.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
-    CHECK(npu_atb_copy_tail(dsrc, ddst, rows, cols, ys, nullptr) && hipDeviceSynchronize() == hipSuccess);
-    CHECK(hipMemcpy(hdst.data(), ddst, hdst.size() * 4, hipMemcpyDeviceToHost) == hipSuccess);
-    for (uint32_t r = 0; r < total_rows; r++) {
-      for (uint32_t c = 0; c < ys; c++) {
-        const float got = hdst[(size_t)r * ys + c];
-        const float exp = (r < rows && c < cols) ? hsrc[(size_t)r * cols + c] : SENT;
-        CHECK(std::memcmp(&got, &exp, 4) == 0);
-      }
-    }
-    CHECK(hipFree(dsrc) == hipSuccess && hipFree(ddst) == hipSuccess);
-  }
-
   // Test npu_atb_unpack_c_bf16 bit-exact across nw-outer/mw-inner multi-wave + unaligned stride + sentinel guards
   {
     const uint32_t rows = 700, cols = 2048, total_rows = 708;
@@ -256,7 +232,7 @@ static void test_gpu_packers() {
     }
     CHECK(hipFree(dc) == hipSuccess);
   }
-  std::printf("  packers + tail copy + bf16 unpack: ok\n");
+  std::printf("  packers + bf16 unpack: ok\n");
 }
 
 static void test_fail_closed_and_leaks() {

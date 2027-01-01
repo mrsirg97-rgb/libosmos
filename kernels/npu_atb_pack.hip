@@ -195,24 +195,6 @@ __global__ void pack_w_f16_k(const _Float16* __restrict__ w, uint32_t N, uint32_
   pack_bfp16ebs8(v, dst + b_blk_index(row, kb, K / kKStep) * 9u);
 }
 
-__global__ void copy_tail_k(const float* __restrict__ src, float* __restrict__ dst, uint32_t rows, uint32_t cols,
-                            uint32_t dst_stride) {
-  const uint32_t cols4 = cols >> 2;
-  const uint64_t id = (uint64_t)blockIdx.x * kThreads + threadIdx.x;
-  if (id >= (uint64_t)rows * cols4) return;
-  const uint32_t c4 = (uint32_t)(id % cols4);
-  const uint32_t r = (uint32_t)(id / cols4);
-  const float4* sp = (const float4*)(src + (uint64_t)r * cols);
-  float4* dp = (float4*)(dst + (uint64_t)r * dst_stride);
-  if (((uintptr_t)(dst + (uint64_t)r * dst_stride) & 15u) == 0u) {
-    dp[c4] = sp[c4];
-  } else {
-    const float4 v = sp[c4];
-    float* d = dst + (uint64_t)r * dst_stride + (uint64_t)c4 * 4u;
-    d[0] = v.x, d[1] = v.y, d[2] = v.z, d[3] = v.w;
-  }
-}
-
 // Unpack contiguous v3 block-linear bf16 C buffer:
 //   (nw, mw, col=8, row=4, st=4, br=2, blk=8, hm=2, hn=2, r=8, t=8 bf16)
 // One 256-thread block unpacks one (16 rows x 128 cols) tile via 4 KiB LDS:
@@ -404,14 +386,6 @@ extern "C" bool npu_atb_pack_w(uint32_t type, const void* w, uint32_t N, uint32_
     case QTYPE_NVFP4: return launch_pack_w<quant::kNVFP4>(w, N, K, dst, stream);
     default: return false;
   }
-}
-
-extern "C" bool npu_atb_copy_tail(const float* src, float* dst, uint32_t rows, uint32_t cols, uint32_t dst_stride,
-                                  void* stream) {
-  if (!src || !dst || !rows || !cols || (cols & 3u) != 0u || dst_stride < cols) return false;
-  const uint64_t total = (uint64_t)rows * (cols >> 2);
-  copy_tail_k<<<grid(total), kThreads, 0, st(stream)>>>(src, dst, rows, cols, dst_stride);
-  return ok();
 }
 
 extern "C" bool npu_atb_unpack_c_bf16(const void* src_bf16, float* dst, uint32_t rows, uint32_t cols,

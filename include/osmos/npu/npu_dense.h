@@ -24,8 +24,8 @@ extern "C" {
 #define NPU_DENSE_MAX_STRIDE 1048575u /* Retained API ceiling for strided output validation */
 #define NPU_DENSE_ABI 0x41544233u     /* "ATB3": hashed into state identity so GPU/NPU slots never mix */
 
-/* Default NPU share for generic dense projections (derived from Strix Halo 70W/140W v3 sweeps:
-   0.50 peaks Muse-Glimmer 1.26x/1.30x, NemoChonk-Nano 1.09x/1.12x, osmos1.7b 1.14x/70W, Pixtral 1.36x/1.30x) */
+/* Default NPU share for generic dense projections (derived from Strix Halo 140W v3 sweeps:
+   0.50 peaks Muse-Glimmer 1.26x, NemoChonk-Nano 1.09x, Pixtral 1.36x) */
 #define NPU_DENSE_DEFAULT_SHARE 0.50f
 
 typedef struct NpuDense NpuDense;

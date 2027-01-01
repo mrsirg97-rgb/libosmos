@@ -485,22 +485,15 @@ Wired across four families/subsystems: `lfm3` (`osmos1.7b`), `mg` (`Muse-Glimmer
   - `NemoChonk-Nano 95B --q8-dense` (511 tok): GPU `NLL 2.10379` | `share=0.40` `mean KL 0.00435` (`top-1 96.09%`) | `share=1.00` `mean KL 0.00519` (`top-1 94.13%`)
   - Vision Pearson corr vs GPU (`share=0.40`): Pixtral `0.9975`, Qwen3-VL `0.9995`, Muse ViT-G/14 `0.99991` (real `quads.jpg`, `0.9966` on `32x32` synthetic) — identical to v2 to 6 decimal places.
 
-### 3. Real E2E Performance & Power (`v3`, `140W performance` & `70W power-saver`, cold prefill `--no-slots`)
+### 3. Real E2E Performance & Power (`v3`, `140W performance`, cold prefill `--no-slots`)
 | Model / Workload | Profile | GPU-only | Best Split (`share`) | Speedup | Energy (`mJ/t` or `J/img`) | `share=1.0` (Power Mode) |
 | --- | --- | --- | --- | --- | --- | --- |
 | `Muse-Glimmer-1.5` (30B Q4_K, 2K PP) | 140W | 687.0 t/s (130.4W) | **868.0 t/s** (`0.50`, 125.6W) | **1.26x** | `189.8 -> 144.8` (**-23.7%**) | 512.3 t/s @ **69.7W** (`136.1 mJ/t`, -28.3%) |
-| `Muse-Glimmer-1.5` (30B Q4_K, 2K PP) | 70W | 498.8 t/s (62.0W) | **646.9 t/s** (`0.50`, 66.7W) | **1.30x** | `124.3 -> 103.0` (**-17.1%**) | 492.6 t/s @ **56.0W** (`0.99x` GPU, `113.7 mJ/t`) |
 | `NemoChonk-Nano` (95B `--q8-dense`, 2K PP) | 140W | 1752.5 t/s (114.9W) | **1917.9 t/s** (`0.50`, 106.1W) | **1.09x** | `65.6 -> 55.4` (**-15.5%**) | 1557.7 t/s @ **91.3W** (`58.6 mJ/t`) |
-| `NemoChonk-Nano` (95B `--q8-dense`, 2K PP) | 70W | 1510.7 t/s (71.9W) | **1689.7 t/s** (`0.50`, 70.9W) | **1.12x** | `47.5 -> 41.9` (**-11.8%**) | 1423.3 t/s @ **65.1W** (`45.7 mJ/t`) |
 | `osmos1.7b-Q4_0-QAT` (4K PP) | 140W | 8248.8 t/s (96.6W) | 8228.3 t/s (`0.60`, 95.2W) | 1.00x | `11.7 -> 11.6` (-0.9%) | 5739.1 t/s @ **73.1W** |
-| `osmos1.7b-Q4_0-QAT` (4K PP) | 70W | 6479.0 t/s (55.2W) | **6781.4 t/s** (`0.50`, 54.3W) | **1.05x** | `8.5 -> 8.0` (**-5.9%**) | 5427.9 t/s @ **48.5W** |
 | `osmos1.7b-Q8_0` (4K PP) | 140W | 8860.1 t/s (76.5W) | 8527.2 t/s (`0.60`, 87.1W) | 0.96x* | `8.6 -> 10.2` | 5793.5 t/s @ **67.5W** |
-| `osmos1.7b-Q8_0` (4K PP) | 70W | 5985.8 t/s (43.5W) | **6836.7 t/s** (`0.50`, 51.4W) | **1.14x** | `7.3 -> 7.5` | 5494.2 t/s @ **47.7W** (`0.92x` GPU) |
 | `vision:pixtral-m5` (32x32 / 48x48) | 140W | 340.1 / 696.4 ms | **257.8 / 512.8 ms** (`0.50`) | **1.32x / 1.36x** | `-28.3% / -23.4%` | **303.1 / 637.7 ms** @ **71.2 / 85.2W** (beats GPU) |
-| `vision:pixtral-m5` (32x32 / 48x48) | 70W | 352.3 / 746.1 ms | **271.6 / 572.6 ms** (`0.50–0.60`) | **1.30x / 1.30x** | `-34.5% / -26.7%` | **320.7 / 689.6 ms** @ **48.5 / 58.1W** (beats GPU) |
 | `vision:muse-vit` (32x32 / 48x48) | 140W | 298.8 / 619.1 ms | **267.0 / 555.6 ms** (`0.45 / 0.50`) | **1.12x / 1.11x** | `+8.2% / -6.8%` | 324.3 / 668.3 ms @ **83.1 / 95.4W** |
-| `vision:muse-vit` (32x32 / 48x48) | 70W | 349.1 / 731.1 ms | **313.2 / 640.0 ms** (`0.50`) | **1.11x / 1.14x** | `-13.0% / -16.8%` | 353.4 / 747.0 ms @ **54.1 / 59.6W** |
 | `vision:qwen3vl` (32x32 / 48x48) | 140W | 70.7 / 184.6 ms | **69.0 / 173.5 ms** (`0.45 / 0.40`) | **1.02x / 1.06x** | `-0.2% / +14.1%` | 101.9 / 220.8 ms @ **60.1 / 74.2W** |
-| `vision:qwen3vl` (32x32 / 48x48) | 70W | 82.3 / 223.2 ms | **83.7 / 201.6 ms** (`0.45`) | `0.98x` / **1.11x** | `+3.7% / -7.2%` | 106.2 / 238.0 ms @ **39.6 / 49.5W** |
 
-*Note on `osmos1.7b-Q8_0` at 140W (`0.96x`): GPU-only draws only 76.5W (far below the 140W PPT cap) and runs fused `mm_tokens_swiglu_x16` (zero intermediate F32 `ga`/`up` DRAM writes); splitting `gate+up` across GPU+NPU must materialize F32 `ga`/`up` (`252 MB/layer`) and run `ops_swiglu_x16`. Under the 70W cap where GPU clocks throttle, XDNA 2 overcomes that DRAM cost and wins `+14%` on `Q8_0` and `+5%` on `Q4_0`. On `Muse-Glimmer-1.5`, **70W + NPU (`646.9 t/s` @ 67W) achieves 94.2% of 140W GPU-only (`687.0 t/s` @ 130W) at half the power**, and `140W + NPU` hits **`868.0 t/s` (`1.26x`) at `-23.7%` energy/token**.
+*Note on `osmos1.7b-Q8_0` at 140W (`0.96x`): GPU-only draws only 76.5W (far below the 140W PPT cap) and runs fused `mm_tokens_swiglu_x16` (zero intermediate F32 `ga`/`up` DRAM writes); splitting `gate+up` across GPU+NPU must materialize F32 `ga`/`up` (`252 MB/layer`) and run `ops_swiglu_x16`. On `Muse-Glimmer-1.5`, `140W + NPU` hits **`868.0 t/s` (`1.26x`) at `-23.7%` energy/token**.
