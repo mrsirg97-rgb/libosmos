@@ -31,6 +31,16 @@ void validate(const Gguf *g)
   auto eps = gguf_kv(g, "nemotron_h_moe.attention.layer_norm_rms_epsilon");
   if (!eps || eps->type != GGUF_FLOAT32 || eps->v.f != 1e-5f)
     throw std::runtime_error("unexpected RMS epsilon");
+  for (const char *absent_zero : {"nemotron_h_moe.rope.dimension_count", "nemotron_h_moe.attention.sliding_window"})
+  {
+    const GgufKv *kv_opt = gguf_kv(g, absent_zero);
+    if (kv_opt)
+    {
+      int64_t val = 0;
+      if (kv_opt->type == GGUF_ARRAY || !gguf_int(kv_opt, 0, &val) || val != 0)
+        throw std::runtime_error(std::string("unexpected ") + absent_zero);
+    }
+  }
   const GgufKv *pre = gguf_kv(g, "tokenizer.ggml.pre");
   const GgufKv *eos_kv = gguf_kv(g, "tokenizer.ggml.eos_token_id");
   int64_t eos_id = 0;

@@ -180,10 +180,13 @@ api: $(API)
 
 # Cascade 3 (tools/cascade3): its own engine process beside osmos-serve, speaking the same protocol to osmos-api
 CASCADE := $(BIN_DIR)/osmos-serve-cascade3
-CASCADE_OBJS := $(OBJ_DIR)/tools/cascade3/main.o $(OBJ_DIR)/tools/cascade3/validate.o
+CASCADE_OBJS := $(OBJ_DIR)/tools/cascade3/main.o $(OBJ_DIR)/tools/cascade3/validate_hip.o
 $(OBJ_DIR)/tools/cascade3/main.o: tools/cascade3/main.hip
 	@mkdir -p $(dir $@)
 	$(HIPCC) -O3 -ffp-contract=off -std=c++17 -Wall -Wextra -Werror $(DEPFLAGS) -Iinclude -I$(KERNEL_DIR) --offload-arch=$(HIP_ARCH) -c $< -o $@
+$(OBJ_DIR)/tools/cascade3/validate_hip.o: tools/cascade3/validate.cc
+	@mkdir -p $(dir $@)
+	$(HIPCC) -O2 -std=c++17 -Wall -Wextra -Werror $(DEPFLAGS) -Iinclude -c $< -o $@
 $(OBJ_DIR)/tools/cascade3/validate.o: tools/cascade3/validate.cc
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) $(DEPFLAGS) -c $< -o $@

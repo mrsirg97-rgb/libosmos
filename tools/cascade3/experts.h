@@ -49,7 +49,8 @@ constexpr int whole_tiles(int rows) { return (rows + MM_TILE - 1) / MM_TILE * MM
 class Experts
 {
 public:
-  Experts() : bounds(bounds_of(max_chunk)), x16(size_t(bounds.slots) * std::max(hidden, width) * sizeof(_Float16)),
+  Experts() : bounds(bounds_of(max_chunk)),
+              x16(size_t(whole_tiles(bounds.slots)) * std::max(hidden, width) * sizeof(_Float16)),
               matrices(size_t(bounds.entries) * Q4X_GROUP_TENSORS), entry(size_t(bounds.entries) * 5),
               slot(size_t(bounds.slots) * 2), place(max_chunk * active), offsets(experts * 3)
   {

@@ -6,7 +6,7 @@ Adds experimental support for NVIDIA's **Nemotron-Labs-Cascade-3-30B-A3B** hybri
 
 ### Cascade 3 Engine, Chat Template & Tekken Pre-Tokenizer (`src/text/{chat_cascade.c,pretok*.c}`, `tools/cascade3/`, `tools/api/`, `Makefile`)
 
-- **Cascade 3 chat template & `"tekken"` pre-tokenizer (`include/osmos/text/chat_cascade.h`, `src/text/chat_cascade.c`, `src/text/pretok.c`):**
+- **Cascade 3 chat template & `"tekken"` pre-tokenizer (`include/osmos/text/chat_cascade.h`, `src/text/chat_cascade.c`, `src/text/pretok_o200k.c`, `src/text/tokenizer.c`):**
   - Matches NVIDIA's `chat_template.jinja` byte for byte (`tests/test_chat_cascade.c`: 32 rendered chats + 8 refusals from NVIDIA's reference output, plus `"input_text"` content parts, `py_str` control-character refusal, empty-span UB guard, and strict `reasoning_content` validation).
   - Adds `"tekken"` pre-tokenizer mode (single-digit splitting vs `"tekken-num3"` 3-digit grouping).
 - **Standalone `osmos-serve-cascade3` engine (`tools/cascade3/`):**
@@ -14,7 +14,7 @@ Adds experimental support for NVIDIA's **Nemotron-Labs-Cascade-3-30B-A3B** hybri
   - Speaks `osmos-serve`'s wire protocol directly to `osmos-api` (auto-selected when GGUF `general.architecture == "nemotron_h_moe"`).
 - **osmos's kernels (`tools/cascade3/{model,experts,attention,ops,buffers}.h`; no shared kernel changes):**
   - `Q8_0` matrices on `mm_tokens_x16`, `Q4_0` experts sorted into 16-row tiles on `mm_group`, the router on `mv_strided`, attention on Muse-Glimmer's 16-heads-a-key-head kernels (8.6x on a 2,048-token chunk after 129K tokens). Prompts are read 2,048 tokens at a time (512 before); the scan takes four channels a wave (2.2x, the same bits); a norm adds the residual before it.
-  - Inputs, keys and values are `F16`: mean KL 0.011 and 271 of 279 top tokens the same against the NumPy forward (`FP32` before: 5e-11). An input past `F16`'s range refuses the request. Kept state takes 18 KiB a token (36 before).
+  - Inputs, keys and values are `F16`: mean KL 0.011 and 271 of 279 top tokens the same against the NumPy forward (`FP32` before: 5e-11). An input past `F16`'s range refuses the request. Working + 2 kept copies take 18 KiB a token combined (6 KiB each; 36 before).
   - `reference.py` compares every row of two prompts by KL, where it compared one row. A kept prompt is valid only once its copy is done.
 - **Hardening & `v0.39.0` API alignment (`tools/cascade3/{proto.h,model.h,session.h,main.hip,ops.h,attention.h}`, `tools/api/`):**
   - Bounded non-blocking POSIX `LineReader` (16 MiB line cap, `\r` stripping, embedded-NUL rejection) + 64-entry FIFO `CommandQueue` so concurrent `GEN` requests queue cleanly instead of aborting, `STOP <rid>` cancels queued or active runs, `GEN 0` fills remaining context, `cache=0` / `--no-cache-prompt` / `--max-tokens` (`<= 2048`) are honored, and unsupported commands (`GRAMMAR`, `IMG`, `grammar=1`, `think_budget`, `spec=1`) fail closed while preserving `rid`.

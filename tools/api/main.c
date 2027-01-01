@@ -285,15 +285,18 @@ int main(int argc, char **argv)
   api.d = arch ? dialect_resolve(arch, pre && pre->type == GGUF_STRING ? pre->v.s : NULL,
                                  tmpl && tmpl->type == GGUF_STRING ? tmpl->v.s : NULL, &api.dialect_store)
                : NULL;
-  if (api.d && !strcmp(api.d->arch, "nemotron_h_moe") && !cli.engine_arg)
+  if (api.d && !strcmp(api.d->arch, "nemotron_h_moe"))
   {
-    const int ew =
-        snprintf(engine, sizeof engine, "%.*s/osmos-serve-cascade3", slash ? (int)(slash - self) : 1, slash ? self : ".");
-    if (ew < 0 || (size_t)ew >= sizeof engine)
+    if (!cli.engine_arg)
     {
-      gguf_destroy(g);
-      rc = cli_die("Cascade 3 engine path too long");
-      goto cleanup;
+      const int ew = snprintf(engine, sizeof engine, "%.*s/osmos-serve-cascade3", slash ? (int)(slash - self) : 1,
+                              slash ? self : ".");
+      if (ew < 0 || (size_t)ew >= sizeof engine)
+      {
+        gguf_destroy(g);
+        rc = cli_die("Cascade 3 engine path too long");
+        goto cleanup;
+      }
     }
     const char *unsupported = NULL;
     if (c.parallel != 1 || c.max_context > CASCADE_MAX_CONTEXT || c.drafter[0])
@@ -309,7 +312,8 @@ int main(int argc, char **argv)
     else if (c.kv_q8 || c.kv_q4 || c.kv_tokens || c.kv_gb > 0 || c.devices[0] || c.cpu_threads || c.no_int8 ||
              c.int4 || c.dense_quant != OSMOS_DQ_NONE || c.calib[0] || c.stream_ngram_set)
       unsupported = "Cascade 3 does not support kv_q8/q4/tokens/gb, devices, cpu_threads, int4/int8, dense_quant, or stream_ngram";
-    else if (c.no_draft_depth || c.draft_widths || c.drafter_feature[0] || c.rope_stages[0] || c.npu[0] || c.recur[0])
+    else if (c.no_draft_depth || c.draft_widths || c.no_draft_widths || c.draft_max || c.draft_cum > 0 ||
+             c.drafter_feature[0] || c.rope_stages[0] || c.npu[0] || c.recur[0])
       unsupported = "Cascade 3 does not support drafting options, rope_stages, npu, or recur";
     else if (c.vision_rows[0] || c.vision_mmproj[0] || c.vision_tokens)
       unsupported = "Cascade 3 reads text only (vision is not supported)";

@@ -24,6 +24,7 @@ struct Snapshot
     prefix.clear(); // a copy that fails leaves nothing to start from
     memory.copy(m.memory, size_t(m.pos));
     ok(hipMemcpy(last.get(), m.last.get(), hidden * sizeof(float), hipMemcpyDeviceToDevice));
+    ok(hipStreamSynchronize(nullptr));
     prefix.assign(prompt.begin(), prompt.begin() + m.pos);
   }
   void restore(Model &m) const

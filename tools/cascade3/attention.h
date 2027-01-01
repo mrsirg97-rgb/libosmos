@@ -10,6 +10,7 @@ extern "C"
 
 // Keys and values as F16 rows, a position after another. An entry past F16's range sets overflow.
 constexpr int heads_q = inner / head_dim;
+static_assert(inner % 512 == 0);
 __global__ void store_kv(const float *k, const float *v, _Float16 *keys, _Float16 *values, int *overflow)
 {
   const size_t i = size_t(blockIdx.y) * kv + blockIdx.x * blockDim.x + threadIdx.x;
@@ -17,6 +18,15 @@ __global__ void store_kv(const float *k, const float *v, _Float16 *keys, _Float1
     atomicOr(overflow, 1);
   keys[i] = _Float16(k[i]);
   values[i] = _Float16(v[i]);
+}
+// attn_mg16 casts FP32 queries directly to F16; check Q against F16's range so overflow cannot silently collapse to 0.
+__global__ void check_f16(const float *x, int *overflow)
+{
+  const size_t i = size_t(blockIdx.y) * (inner / 4) + blockIdx.x * blockDim.x + threadIdx.x;
+  const float4 v = reinterpret_cast<const float4 *>(x)[i];
+  if (!(fabsf(v.x) <= mm::kF16Max) || !(fabsf(v.y) <= mm::kF16Max) || !(fabsf(v.z) <= mm::kF16Max) ||
+      !(fabsf(v.w) <= mm::kF16Max))
+    atomicOr(overflow, 1);
 }
 __global__ void fill(float *x, float value) { x[blockIdx.x * blockDim.x + threadIdx.x] = value; }
 
@@ -34,6 +44,7 @@ public:
     if (!core)
       throw std::runtime_error(err);
     fill<<<max_chunk * heads_q / 128, 128>>>(gate.get(), OPEN);
+    ok(hipGetLastError());
   }
   static size_t bytes(int cap)
   {

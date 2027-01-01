@@ -63,9 +63,12 @@ std::unique_ptr<Model> open_model(const char *path, int cap, int copies)
 int run_once(const char *path, int chunk, int gen)
 {
   std::vector<int> prompt;
-  for (int id; std::cin >> id;)
+  for (std::string tok; std::cin >> tok;)
   {
-    if (id < 0 || id >= vocab || prompt.size() >= size_t(limit - gen))
+    int id = -1;
+    const char *end = tok.data() + tok.size();
+    const auto parsed = std::from_chars(tok.data(), end, id);
+    if (parsed.ec != std::errc() || parsed.ptr != end || id < 0 || id >= vocab || prompt.size() >= size_t(limit - gen))
       throw std::runtime_error("invalid token or length");
     prompt.push_back(id);
   }
@@ -122,6 +125,7 @@ public:
       slots.emplace_back(cap);
     }
   }
+  ~Server() { (void)hipDeviceSynchronize(); }
   void loop()
   {
     setvbuf(stdout, nullptr, _IOLBF, 0);
@@ -259,13 +263,13 @@ private:
     }
     catch (const std::exception &e)
     {
+      // Invalidate host-side slot & position state before any throwing GPU cleanup.
+      mp->pos = 0;
+      if (matched >= 0 && matched < int(slots.size()))
+        slots[matched].prefix.clear();
       try
       {
-        (void)hipDeviceSynchronize();
-        mp->pos = 0;
-        mp->memory.clear_all();
-        if (matched >= 0 && matched < int(slots.size()))
-          slots[matched].prefix.clear();
+        mp->recover();
       }
       catch (...)
       {

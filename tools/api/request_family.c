@@ -184,6 +184,8 @@ bool request_mc5(const Dialect *d, const Json *body, Request *r, char err[OSMOS_
 bool request_cascade(const Dialect *d, const Json *body, Request *r, char err[OSMOS_ERR])
 {
   (void)d;
+  if (r->reasoning_budget_tokens)
+    return osmos_fail(err, "thinking budget: not supported by Cascade 3");
   return check_binary_effort(request_effort(body, r), "Cascade 3", err) && finish_family(body, r, err);
 }
 

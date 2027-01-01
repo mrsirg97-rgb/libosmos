@@ -226,6 +226,18 @@ void test_validate()
   assert(validate_refuses(&s.g));
   s.tensors[10].dims[0] -= 1;
 
+  // Unexpected non-zero RoPE or sliding window refused; 0 allowed
+  for (const char *opt_key : {"nemotron_h_moe.rope.dimension_count", "nemotron_h_moe.attention.sliding_window"})
+  {
+    s.add_i32(opt_key, 0);
+    s.sync();
+    assert(!validate_refuses(&s.g));
+    s.kvs.back().v.i = 64;
+    assert(validate_refuses(&s.g));
+    s.kvs.pop_back();
+    s.sync();
+  }
+
   // Extra unexpected tensor refused
   s.add_tensor("extra.weight", QTYPE_F32, hidden);
   s.sync();
@@ -275,6 +287,7 @@ void test_server_opts()
   assert(opts_refuses({"e", "--max-context", "8192"}));                                        // missing --model
   assert(opts_refuses({"e", "--model", "m.gguf"}));                                            // missing --max-context
   assert(opts_refuses({"e", "--model", "m.gguf", "--max-context", "0"}));                      // 0 ctx
+  assert(opts_refuses({"e", "--model", "m.gguf", "--max-context", "1"}));                      // < 2 ctx
   assert(opts_refuses({"e", "--model", "m.gguf", "--max-context", "-1"}));                     // neg ctx
   assert(opts_refuses({"e", "--model", "m.gguf", "--max-context", "1048577"}));                // over limit
   assert(opts_refuses({"e", "--model", "m.gguf", "--max-context", "8192x"}));                  // trailing junk
@@ -404,25 +417,39 @@ void test_queue_and_reader()
   assert(q.poll_active(1) == Heard::nothing);
   assert(q.queued() == 2);
 
-  // 4. STOP for active rid returns Heard::stop immediately; queued FIFO order preserved (rid=3, rid=5)
-  const char *stop_a = "STOP 1\n";
-  write_all(p[1], stop_a, strlen(stop_a));
+  // 4. STOP for active rid returns Heard::stop immediately; buffered STOP for queued rid drains before next_command dispatches it
+  const char *stop_both = "STOP 1\nSTOP 3\n";
+  write_all(p[1], stop_both, strlen(stop_both));
   assert(q.poll_active(1) == Heard::stop);
 
   std::string cmd;
-  assert(q.next_command(cmd) && cmd == "GEN 4 rid=3 3,4");
   assert(q.next_command(cmd) && cmd == "GEN 4 rid=5 7,8");
+  assert(emitted.size() == 1 && emitted[0] == "DONE 3 0 0 0.000000 0.000000 cancel 0 0 0 0 0\n");
+  emitted.clear();
   assert(q.queued() == 0);
+
+  // 4b. Buffered QUIT drains before dispatching a queued command
+  const char *q_then_quit = "GEN 4 rid=6 1,2\nSTOP 1\nQUIT\n";
+  write_all(p[1], q_then_quit, strlen(q_then_quit));
+  assert(q.poll_active(1) == Heard::stop);
+  assert(q.queued() == 1);
+  assert(!q.next_command(cmd));
+
+  close(p[0]);
+  close(p[1]);
+  assert(pipe(p) == 0);
+  CommandQueue q1(
+      p[0], [&](const std::string &s) { emitted.push_back(s); }, /*max_queue=*/2, /*max_line_bytes=*/64);
 
   // 5. Bare STOP during active request cancels it
   const char *bare_stop = "STOP\n";
   write_all(p[1], bare_stop, strlen(bare_stop));
-  assert(q.poll_active(99) == Heard::stop);
+  assert(q1.poll_active(99) == Heard::stop);
 
   // 6. Embedded NUL rejected with rid preserved, followed by valid line
   const std::string nul_line = std::string("GEN 4 rid=30 1,") + '\0' + ",2\nGEN 4 rid=31 9,10\n";
   write_all(p[1], nul_line.data(), nul_line.size());
-  assert(q.next_command(cmd) && cmd == "GEN 4 rid=31 9,10");
+  assert(q1.next_command(cmd) && cmd == "GEN 4 rid=31 9,10");
   assert(emitted.size() == 1 && emitted[0] == "ERR 30 line contains NUL byte\n");
   emitted.clear();
 
@@ -430,17 +457,17 @@ void test_queue_and_reader()
   const std::string big1 = "GEN 4 rid=40 " + std::string(100, '1');
   const std::string big2 = std::string(100, '2') + "\nGEN 4 rid=41 11,12\n";
   write_all(p[1], big1.data(), big1.size());
-  assert(q.poll_active(1) == Heard::nothing); // still discarding, non-blocking
+  assert(q1.poll_active(1) == Heard::nothing); // still discarding, non-blocking
   write_all(p[1], big2.data(), big2.size());
-  assert(q.next_command(cmd) && cmd == "GEN 4 rid=41 11,12");
+  assert(q1.next_command(cmd) && cmd == "GEN 4 rid=41 11,12");
   assert(emitted.size() == 1 && emitted[0] == "ERR 40 line too long\n");
   emitted.clear();
 
   // 8. QUIT during active request returns Heard::quit and stops next_command
   const char *quit_cmd = "QUIT\n";
   write_all(p[1], quit_cmd, strlen(quit_cmd));
-  assert(q.poll_active(1) == Heard::quit);
-  assert(!q.next_command(cmd));
+  assert(q1.poll_active(1) == Heard::quit);
+  assert(!q1.next_command(cmd));
 
   close(p[0]);
   close(p[1]);

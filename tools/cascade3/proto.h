@@ -101,8 +101,8 @@ inline ServerOpts parse_server_opts(int argc, const char *const *argv)
   }
   if (opts.model.empty())
     throw std::runtime_error("Cascade needs --model");
-  if (opts.cap < 1)
-    throw std::runtime_error("Cascade needs --max-context");
+  if (opts.cap < 2)
+    throw std::runtime_error("Cascade needs --max-context >= 2");
   return opts;
 }
 
@@ -415,9 +415,19 @@ public:
       return false;
     if (!wait_q_.empty())
     {
-      out = std::move(wait_q_.front().line);
-      wait_q_.pop_front();
-      return true;
+      if (!drain_pending())
+        return false;
+      if (!wait_q_.empty())
+      {
+        out = std::move(wait_q_.front().line);
+        wait_q_.pop_front();
+        return true;
+      }
+      if (eof_seen_)
+      {
+        quit_ = true;
+        return false;
+      }
     }
     ReadLine rl;
     while (reader_.next(rl, true))
@@ -469,7 +479,51 @@ private:
   EmitFn emit_;
   size_t max_queue_;
   bool quit_ = false;
+  bool eof_seen_ = false;
   std::deque<QueuedCmd> wait_q_;
+
+  bool drain_pending()
+  {
+    ReadLine rl;
+    while (reader_.next(rl, false))
+    {
+      if (rl.status == ReadStatus::eof)
+      {
+        eof_seen_ = true;
+        return true;
+      }
+      if (rl.status == ReadStatus::too_long || rl.status == ReadStatus::bad_nul)
+      {
+        emit_bad_line(rl);
+        continue;
+      }
+      if (rl.text.empty() || rl.text == "STOP")
+        continue;
+      if (rl.text == "QUIT")
+      {
+        quit_ = true;
+        return false;
+      }
+      if (rl.text.rfind("STOP ", 0) == 0)
+      {
+        long long srid = 0;
+        if (!gen_rid(rl.text.c_str() + 5, &srid))
+          emit_(format_err(false, 0, "invalid STOP"));
+        else
+          cancel_queued(srid);
+        continue;
+      }
+      long long qrid = 0;
+      const bool has_rid = gen_line_rid(rl.text.data(), rl.text.size(), &qrid);
+      if (wait_q_.size() >= max_queue_)
+      {
+        emit_(format_err(has_rid, qrid, "wait queue full"));
+        continue;
+      }
+      wait_q_.push_back(QueuedCmd{std::move(rl.text), has_rid, qrid});
+    }
+    return true;
+  }
 
   void emit_bad_line(const ReadLine &rl)
   {

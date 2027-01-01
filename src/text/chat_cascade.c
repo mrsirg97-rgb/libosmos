@@ -287,3 +287,26 @@ bool cchat_render(const Json *messages, const Json *tools, ChatMode mode, JsonBu
 {
   return cchat_render_with(messages, messages, tools, mode, out, err);
 }
+
+/* Cascade 3's Tekken special/control tokens (tokenizer_config.json @69f8b67), excluding completion markup
+   (<think>, </think>, <tool_call>, </tool_call>) and excluding Qwen multimodal tokens absent from this tokenizer. */
+const char *const cchat_refused[] = {IM_START,          QCHAT_EOS,         "<tool_response>",  "</tool_response>",
+                                     "<unk>",           "<s>",             "</s>",             "[INST]",
+                                     "[/INST]",         "[AVAILABLE_TOOLS]", "[/AVAILABLE_TOOLS]", "[TOOL_RESULTS]",
+                                     "[/TOOL_RESULTS]", "[TOOL_CALLS]",    NULL};
+
+bool cchat_parse_shaped(const char *text, const char *shape, size_t len, ChatMode mode, const Json *tools,
+                        JsonBuf *out, char err[OSMOS_ERR])
+{
+  return qchat_parse_with_refused(text, shape, len, mode, tools, NULL, cchat_refused, out, err);
+}
+
+bool cchat_parse(const char *text, size_t len, ChatMode mode, const Json *tools, JsonBuf *out, char err[OSMOS_ERR])
+{
+  return cchat_parse_shaped(text, text, len, mode, tools, out, err);
+}
+
+void cchat_loose(const char *text, const char *shape, size_t len, ChatMode mode, const Json *tools, JsonBuf *out)
+{
+  qchat_loose_with_refused(text, shape, len, mode, tools, NULL, cchat_refused, out);
+}

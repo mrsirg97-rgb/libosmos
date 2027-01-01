@@ -11,6 +11,13 @@ bool cchat_render(const Json *messages, const Json *tools, ChatMode mode, JsonBu
 bool cchat_render_with(const Json *messages, const Json *branch, const Json *tools, ChatMode mode, JsonBuf *out,
                        char err[OSMOS_ERR]);
 
+/* Cascade 3 completion parser (Qwen XML markup with Cascade 3's Tekken special-token refusal list). */
+extern const char *const cchat_refused[];
+bool cchat_parse(const char *text, size_t len, ChatMode mode, const Json *tools, JsonBuf *out, char err[OSMOS_ERR]);
+bool cchat_parse_shaped(const char *text, const char *shape, size_t len, ChatMode mode, const Json *tools,
+                        JsonBuf *out, char err[OSMOS_ERR]);
+void cchat_loose(const char *text, const char *shape, size_t len, ChatMode mode, const Json *tools, JsonBuf *out);
+
 #endif
 
 /*

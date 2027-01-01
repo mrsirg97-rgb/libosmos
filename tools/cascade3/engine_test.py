@@ -136,7 +136,7 @@ def sessions():
     assert c.gen(a)[0] == whole[0]
     c.send("QUIT")
     assert c.p.wait(30) == 0
-    for cap in ("0", "-1", "1048577", "8192x"):
+    for cap in ("0", "1", "-1", "1048577", "8192x"):
         p = subprocess.run([ENGINE, "--model", MODEL, "--max-context", cap], stdin=subprocess.DEVNULL, capture_output=True)
         assert p.returncode and b"READY" not in p.stdout, cap
     print("refusals: ok", flush=True)

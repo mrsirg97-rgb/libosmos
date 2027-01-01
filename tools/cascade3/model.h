@@ -40,9 +40,9 @@ struct Memory
   }
   void copy(const Memory &from, size_t positions)
   {
-    const size_t rows = positions * kv;
-    if (rows > stride || rows > from.stride)
+    if (positions > stride / kv || positions > from.stride / kv)
       throw std::runtime_error("snapshot copy exceeds context capacity");
+    const size_t rows = positions * kv;
     auto move = [](auto *to, const auto *source, size_t n)
     { ok(hipMemcpy(to, source, n * sizeof *to, hipMemcpyDeviceToDevice)); };
     move(states.get(), from.states.get(), state_size);
@@ -102,6 +102,12 @@ public:
     for (int i = 0; i < n; ++i)
       if (tokens[i] < 0 || tokens[i] >= vocab)
         throw std::runtime_error("a token outside the vocabulary");
+    struct ClearPrefix
+    {
+      std::string &p;
+      ~ClearPrefix() { p.clear(); }
+    } clear_prefix{prefix};
+    prefix.clear();
     ok(hipMemcpy(ids.get(), tokens, size_t(n) * sizeof(int), hipMemcpyHostToDevice));
     embed<<<dim3(hidden / 128, n), 128>>>(at("token_embd.weight"), ids.get(), x.get());
     int m = 0, att = 0;
@@ -109,8 +115,8 @@ public:
     for (int l = 0; schedule[l]; ++l)
     {
       prefix = "blk." + std::to_string(l) + ".";
-      norm<<<dim3(1, whole_tiles(n)), 256>>>(x.get(), owed ? sum.get() : nullptr, floats("attn_norm.weight"), y.get(),
-                                             f16(x16), overflow(), hidden, n);
+      norm<<<dim3(1, whole_tiles(n)), 256>>>(x.get(), owed ? sum.get() : nullptr, floats("attn_norm.weight"),
+                                             schedule[l] == 'E' ? y.get() : nullptr, f16(x16), overflow(), hidden, n);
       owed = schedule[l] != 'E';
       if (schedule[l] == 'M')
         mamba(m++, n);
@@ -122,13 +128,14 @@ public:
     prefix.clear();
     static_assert(schedule[sizeof schedule - 2] == 'E'); // mix leaves nothing owed
     ok(hipMemcpy(last.get(), x.get() + size_t(n - 1) * hidden, hidden * sizeof(float), hipMemcpyDeviceToDevice));
-    pos += n;
     ok(hipGetLastError());
+    pos += n;
   }
 
   // The token after the last row: greedy at temperature 0, else drawn as osmos-serve draws it.
   int pick(const OsmosSampling &s)
   {
+    prefix.clear();
     norm<<<dim3(1, MM_TILE), 256>>>(last.get(), nullptr, floats("output_norm.weight"), nullptr, f16(x16), overflow(), hidden, 1);
     dense("output.weight", logits.get(), hidden, vocab, 1);
     ok(hipGetLastError());
@@ -155,6 +162,16 @@ public:
       throw std::runtime_error("an activation went past F16's range");
     }
     return got[0];
+  }
+  // Drains pending GPU work and resets model state + sticky overflow/error flags after a failed request.
+  void recover()
+  {
+    (void)hipDeviceSynchronize();
+    (void)hipGetLastError();
+    prefix.clear();
+    pos = 0;
+    ok(hipMemset(overflow(), 0, sizeof(int)));
+    memory.clear_all();
   }
   std::vector<float> read_logits() const
   {
@@ -235,7 +252,8 @@ private:
     dense("attn_k.weight", key.get(), hidden, kv, n);
     dense("attn_v.weight", value.get(), hidden, kv, n);
     store_kv<<<dim3(kv / 128, n), 128>>>(key.get(), value.get(), k + size_t(pos) * kv, v + size_t(pos) * kv, overflow());
-    if (!attention.run(a.get(), k, v, pos, n, b.get(), f16(x16), overflow()))
+    check_f16<<<dim3(inner / 512, n), 128>>>(a.get(), overflow());
+    if (!attention.run(a.get(), k, v, pos, n, nullptr, f16(x16), overflow()))
       throw std::runtime_error(prefix + "attn: attention was not launched");
     dense("attn_output.weight", sum.get(), inner, hidden, n);
   }

@@ -238,6 +238,8 @@ static bool parse_tool_choice(const Json *body, const Dialect *d, Request *r, ch
     const Json *nm = json_get(fn, "name");
     if (!nm || nm->type != JSON_STRING || !nm->len || json_has_nul(nm))
       return osmos_fail(err, "tool_choice.function.name: a non-empty string");
+    if (d && d->arch && !strcmp(d->arch, "nemotron_h_moe"))
+      return osmos_fail(err, "tool_choice: named tool_choice is not supported by Cascade 3");
     if (!dialect_tools_have_name(d, eff_tools, nm->s, nm->len))
       return osmos_fail(err, "tool_choice: unknown tool '%.*s' (not declared in tools)",
                         (int)(nm->len < 64 ? nm->len : 64), nm->s);
