@@ -167,7 +167,7 @@ def tools(download, build=True, which=None, exists=None, rocm_dir=None, versions
     return True, "the tools: " + (", ".join(need) or "none needed")
 
 
-# npu_firmware.h's NPU_PMFW_MIN: the first power firmware with AMD's fix for GPU and NPU work at once (ROCm/TheRock#8709)
+# npu_firmware.h's NPU_PMFW_MIN: AMD's fix for GPU and NPU work at once (ROCm/TheRock#8709)
 PMFW_MIN = 0x0a640800
 
 
@@ -189,7 +189,8 @@ def npu_firmware(sys_root="/sys", env=None):
         v = _hex(dev, "fw_version", "smc_fw_version")
         name = "unreadable" if v is None else ".".join(str(v >> s & 255) for s in (24, 16, 8, 0))
         if v is not None and v >= PMFW_MIN:
-            return True, f"power firmware {name}"
+            return True, (f"power firmware {name}: AMD's fix for hangs with the GPU and NPU both busy, less risk but not "
+                          "none (README, NPU)")
         if env.get("OSMOS_NPU_OLD_FIRMWARE") == "1":
             return True, f"power firmware {name}: OSMOS_NPU_OLD_FIRMWARE=1 takes its risk of hangs"
         return False, (f"power firmware {name}: before 10.100.8.0 the GPU and NPU both busy can hang or reset the machine "

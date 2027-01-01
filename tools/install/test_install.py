@@ -2612,7 +2612,9 @@ class Npu(unittest.TestCase):
 
     def test_firmware(self):
         for new in ("0x0a640800\n", "0x0a640e00\n"):
-            self.assertTrue(self.firmware(new)[0], new)
+            ok, why = self.firmware(new)
+            self.assertTrue(ok, new)
+            self.assertIn("not none", why)
         for old in ("0x0a640700\n", "0x00647000\n", None, "", "junk\n"):  # (0x00647000: 0.100.112.0, older)
             ok, why = self.firmware(old)
             self.assertFalse(ok, old)

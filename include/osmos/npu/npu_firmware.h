@@ -1,5 +1,6 @@
 /* Strix Halo's power firmware (PMFW), asked before the NPU is opened: before 10.100.8.0 GPU and NPU work at once can
-   hang or reset the machine (ROCm/TheRock#8709). A BIOS update carries it; nothing here can. */
+   hang or reset the machine (ROCm/TheRock#8709). A BIOS update carries the fix. Newer is less risk, not none: the
+   issue's machine-check error was logged on 10.100.14.0 with both busy. */
 #ifndef OSMOS_NPU_NPU_FIRMWARE_H
 #define OSMOS_NPU_NPU_FIRMWARE_H
 
