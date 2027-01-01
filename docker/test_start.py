@@ -1,6 +1,7 @@
 """docker/start.py on fake packs: what each start runs, and what it refuses"""
 import json
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -12,6 +13,7 @@ import start  # noqa: E402
 class Start(unittest.TestCase):
     def setUp(self):
         self.models = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.models, True)
         self.ran = []
 
     def env(self, **kw):
@@ -78,6 +80,12 @@ class Start(unittest.TestCase):
         with self.assertRaises(SystemExit) as x:
             self.go()
         self.assertIn("/nowhere/big.gguf", str(x.exception))
+        os.remove(os.path.join(self.models, "muse", "big.gguf"))
+        os.makedirs(os.path.join(self.models, "muse", "drafter"))
+        os.symlink("/nowhere/dspark.bin", os.path.join(self.models, "muse", "drafter", "dspark.bin"))
+        with self.assertRaises(SystemExit) as x:
+            self.go()
+        self.assertIn("/nowhere/dspark.bin", str(x.exception))
 
     def test_open_to_the_network_needs_a_key(self):
         for bind in ("0.0.0.0", "192.168.1.4", "::", "[::]", "", "localhost.evil.com", "127.0.0.1.evil.com"):

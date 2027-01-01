@@ -60,10 +60,12 @@ def prepare(env, version, run):
         if opts:
             raise SystemExit(f"{out} was installed outside the container: OSMOS_OPTIONS would not change it - set them "
                              "with osmos-install, or remove that folder's osmos.json to install it here")
-        for f in os.scandir(out):
-            if not os.path.exists(f.path):
-                raise SystemExit(f"{f.path} links to {os.readlink(f.path)}, which the container cannot see: add that "
-                                 "folder to compose.yaml's volumes, at the same path")
+        for dirpath, _, files in os.walk(out):
+            for name in files:
+                p = os.path.join(dirpath, name)
+                if os.path.islink(p) and not os.path.exists(p):
+                    raise SystemExit(f"{p} links to {os.readlink(p)}, which the container cannot see: add that "
+                                     "folder to compose.yaml's volumes, at the same path")
         print(f"{pack}: installed outside the container, served as it is", flush=True)
     elif read(mark) != want:
         os.makedirs(out, exist_ok=True)

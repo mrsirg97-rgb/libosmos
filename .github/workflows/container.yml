@@ -33,16 +33,26 @@ jobs:
         with:
           submodules: true
 
+      - name: free runner disk space
+        if: github.event_name == 'push'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
       - name: build and push the version's image
         if: github.event_name == 'push'
         run: |
           set -eu
+          img="$(printf '%s' "$IMAGE" | tr '[:upper:]' '[:lower:]')"
           v="$(sed -n 's/^#define OSMOS_VERSION "\(.*\)"$/\1/p' include/osmos/version.h)"
           [ "$VERSION" = "v$v" ] || { echo "container: tag $VERSION is not v$v: not pushed" >&2; exit 1; }
-          docker build -f docker/strix.Dockerfile -t "$IMAGE:$v-strix" \
+          docker build -f docker/strix.Dockerfile -t "$img:$v-strix" \
             --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" .
-          docker push "$IMAGE:$v-strix"
+          docker push "$img:$v-strix"
 
       - name: the version's image as strix
         if: github.event_name == 'workflow_dispatch'
-        run: docker buildx imagetools create -t "$IMAGE:strix" "$IMAGE:${VERSION#v}-strix"
+        run: |
+          set -eu
+          img="$(printf '%s' "$IMAGE" | tr '[:upper:]' '[:lower:]')"
+          docker buildx imagetools create -t "$img:strix" "$img:${VERSION#v}-strix"
