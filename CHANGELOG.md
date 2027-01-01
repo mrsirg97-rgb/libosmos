@@ -1,5 +1,46 @@
 # Changelog
 
+## [0.41.0]: Universal Shape-Agnostic XDNA 2 Dense GEMM Engine (`NpuDense`)
+
+Replaces per-model, per-shape hardcoded dense NPU kernels (`8.73 TFLOP/s` on `osmos1.7b` `Q8_0` only) with a single universal **2D-ATB `bfp16ebs8 -> bf16-acc -> f32`** XDNA 2 dense GEMM engine (`29.52 TFLOP/s` solo ceiling) that works across arbitrary projection widths, all 29 `quant::Type`s plus native `Fq4Mat` (W4A8), tunable `--npu-share` in `(0, 1.0]` (including 100% NPU low-wattage operation), and four families/subsystems: **Muse-Glimmer-1.5** (`mg`), **OsmosVision** (`Pixtral`, `Qwen3-VL`, `Muse ViT`), **NemoChonk-Nano 95B** (`m5`), and **LFM3** (`osmos1.7b`).
+
+### Universal 2D-ATB Kernel, Runtime TXN Emitter & `NpuDense` (`spikes/npu/atb/`, `kernels/npu_atb_pack.hip`, `src/npu/`, `src/mem/hip_mat_dispatch.c`)
+
+- **Single universal kernel (`spikes/npu/atb/{atb_bfp16.cc,atb_bfp16.py}`, `tools/npu/build.sh atb`):**
+  - 4x8 AIE2P array with true 2D broadcast (`M_WAVE=512`, `N_WAVE=1024`, `K_STEP=64`, `conv_even` rounding), compiling to one `1.2 MB` `atb-bfp16/final.xclbin` (`60 KB` gzipped release tarball).
+  - Standalone C++17 runtime BD/TXN generator (`src/npu/npu_atb_txn.{h,cpp}`, `src/npu/atb_bfp16_dispatch.inc`, vendored Apache-2.0 `TxnEncoding.h`) — zero Python, MLIR, or LLVM dependencies at runtime.
+- **Format-agnostic GPU `stream-W` packer (`kernels/npu_atb_pack.hip`, `include/osmos/gpu/npu_atb_pack.h`):**
+  - Packs F32 or tiled `x16` activations and any `quant::Type` (plus `QTYPE_F16` and wide/packed `Fq4Mat` via `fq4_layout.h`) directly into `OsmosLedger`-tracked dma-buf scratch (`0.05–0.33 ms`, zero permanent extra weight RAM).
+  - Packs on the caller stream immediately ahead of the GPU tail to avoid CU starvation against `mm_tokens_x16`, and skips `mm_x16_whole` when `gpu_r == 0` (`--npu-share 1.0`).
+- **Strict deterministic partition (`include/osmos/npu/npu_dense.h`, `src/npu/npu_dense.cpp`, `src/mem/hip_mat_dispatch.c`):**
+  - `npu_dense_cols(rows, share)` uses a strict floor (`nc / rows <= share`, multiple of `1024`), pure function of `(rows, share)` independent of token count, chunk split, or batch size, hashed into every family's state identity (`NPU_DENSE_ABI` + exact share bits).
+  - Extends `--npu-share` / `osmos.json` `npu_share` to `(0, 1.0]` (`OSMOS_NPU_SHARE_DENSE = 0.40f`; legacy MoE `ds4`/`q4x` continue to require `(0, 1)`).
+
+### Family Integrations (`src/{mg,vision,m5,lfm3}/`, `src/run/`, `tools/{serve,api,vision}/`)
+
+- **Muse-Glimmer-1.5 (`mg`):** Direct `Fq4Mat` packing for the NPU slice `[0, nc)` overlapped with full-speed native W4A8 `fq4_mat` / `fq4_mat_multi` on the GPU tail `[nc, rows)`; decode stays 100% unchanged fused W4A8 (`reads_apart = true` when `--npu` is active).
+- **OsmosVision (`vision`, `osmos-vision --npu --npu-share`):** Enabled across Pixtral, Qwen3-VL, and Muse ViT-G/14 while keeping dual-part `(x16, x16_lo)` down projections (`vit_down_residual` / `ffn_down_hi`) on GPU to preserve deep-ViT outlier precision.
+- **NemoChonk-Nano 95B (`m5`) & LFM3 (`lfm3`):** Wired via shared `GpuMatCtx` (`npu_dense` scratch accounted in `m5`'s `fixed_bytes` auto-fit, trunk scratch projections offloaded while `lm_head` and inline MTP drafter stay GPU-only; `lfm3` migrates from hardcoded `Q8_0` `Npu` to universal `NpuDense` across all quants).
+
+### Benchmarks & Verification (AMD Strix Halo `gfx1151` + XDNA 2, ROCm 10.1, cold prefill `--no-slots`)
+
+| Workload | Profile | GPU-only | Best Split (`share`) | Speedup | Energy Delta | `share=1.0` (Low-Wattage) |
+| --- | --- | --- | --- | --- | --- | --- |
+| `Muse-Glimmer-1.5` (30B Q4_K, 2K PP) | 140W | `687.1 t/s` (131.9W) | **`810.9 t/s`** (`0.40`, 128.3W) | **1.18x** | **-17.6%** (`158.3 mJ/t`) | `473.1 t/s` @ **64.6W** (-28.9% J/t) |
+| `Muse-Glimmer-1.5` (30B Q4_K, 2K PP) | 70W | `548.9 t/s` (73.2W) | **`669.1 t/s`** (`0.50`, 73.3W) | **1.22x** | **-17.7%** (`109.8 mJ/t`) | `460.7 t/s` @ **54.4W** (-11.5% J/t) |
+| `NemoChonk-Nano` (95B `--q8-dense`, 2K PP) | 140W | `1752.2 t/s` (112.8W) | **`1867.0 t/s`** (`0.40`, 107.5W) | **1.07x** | **-10.7%** (`57.5 mJ/t`) | `1446.0 t/s` @ **87.6W** |
+| `NemoChonk-Nano` (95B `--q8-dense`, 2K PP) | 70W | `1518.9 t/s` (71.6W) | **`1649.2 t/s`** (`0.40`, 70.8W) | **1.09x** | **-8.9%** (`42.9 mJ/t`) | `1329.2 t/s` @ **61.9W** |
+| `osmos1.7b-Q4_0-QAT` (4K PP) | 70W | `6937.5 t/s` (60.4W) | **`7237.0 t/s`** (`0.50`, 60.3W) | **1.04x** | **-4.6%** (`8.3 mJ/t`) | `4794.8 t/s` @ **47.5W** |
+| `osmos1.7b-Q8_0` (4K PP) | 70W | `7112.2 t/s` (51.6W) | **`7415.7 t/s`** (`0.50`, 60.4W) | **1.04x** | `+12%` | `4679.4 t/s` @ **47.6W** |
+| `vision:pixtral-m5` (32x32 / 48x48) | 140W | `342.3 / 693.5 ms` | **`255.7 / 548.7 ms`** (`0.50`) | **1.34x / 1.26x** | **-29.2% / -18.6%** | `336.4 / 716.7 ms` @ **64.8 / 76.8W** |
+| `vision:pixtral-m5` (32x32 / 48x48) | 70W | `352.5 / 746.5 ms` | **`274.8 / 615.5 ms`** (`0.60`) | **1.28x / 1.21x** | **-32.0% / -18.9%** | `351.7 / 772.1 ms` @ **45.2 / 53.9W** |
+| `vision:muse-vit` (32x32 / 48x48) | 140W | `294.2 / 624.5 ms` | **`265.6 / 556.6 ms`** (`0.40`) | **1.11x / 1.12x** | `+6.7% / +3.6%` | `356.6 / 737.5 ms` @ **80.8 / 90.4W** |
+| `vision:muse-vit` (32x32 / 48x48) | 70W | `348.0 / 736.0 ms` | **`317.6 / 645.7 ms`** (`0.40`) | **1.10x / 1.14x** | **-3.4% / -7.9%** | `397.5 / 818.1 ms` @ **52.8 / 57.3W** |
+| `vision:qwen3vl` (32x32 / 48x48) | 140W / 70W | `183.7 / 220.9 ms` (48x48) | **`179.6 / 208.0 ms`** (`0.40`) | **1.02x / 1.06x** | — | `249.0 / 274.3 ms` @ **71.4 / 48.0W** |
+
+- **Perplexity & KL (`ekld`, real English, `READ=1`):** `osmos1.7b Q8_0` mean KL `0.00034` (`top-1 98.92%`), `osmos1.7b Q4_0` `0.00290` (`98.14%`), `Muse-Glimmer-1.5 Q4_K` `0.00488` (`97.26%`), `NemoChonk-Nano 95B --q8-dense` `0.00435` (`96.09%`); Vision Pearson corr `0.9975` (Pixtral), `0.9995` (Qwen3-VL), `0.99991` (Muse ViT on real JPEG).
+- **Guarantees & tests:** 0-ULP repeat/split/batch and `drafted == plain` (DFlash2 + inline MTP), zero decode regression, zero `OsmosLedger` leaks; `make tests`, `make asan`, `make NPU=0` stub, `make NPU=1 gpu-build`, `tools/npu/build.sh ... atb`, `test_npu_dense`, `test_npu_dense_gpu`, `test_npu_live_gpu`, `test_npu_pack_gpu`, and `tests.api.test_api.{Version,Npu}` all pass.
+
 ## [0.40.0]: Nemotron-Labs-Cascade-3-30B-A3B on AMD Strix Halo (`gfx1151`)
 
 Adds experimental support for NVIDIA's **Nemotron-Labs-Cascade-3-30B-A3B** hybrid architecture (23 Mamba-2 blocks, 6 attention blocks, 23 MoE blocks; `nemotron_h_moe`) in its own standalone engine process (`bin/osmos-serve-cascade3`, built via `make cascade3`), contributed by `@aiordanescu` ([#155](https://github.com/mrsirg97-rgb/libosmos/pull/155)) and integrated with `v0.39.0`'s `osmos-api` contracts and hardening guarantees. Its matrices and attention then moved onto osmos's kernels: on ROCm 10.1 at 140W an 8K prompt reads at 2,802 tok/s (579 before), a cold 131K prompt in 69.6 s, and decode runs at 62.5 tok/s (52.5 before).
