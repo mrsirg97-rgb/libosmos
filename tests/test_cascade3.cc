@@ -226,17 +226,20 @@ void test_validate()
   assert(validate_refuses(&s.g));
   s.tensors[10].dims[0] -= 1;
 
-  // Unexpected non-zero RoPE or sliding window refused; 0 allowed
-  for (const char *opt_key : {"nemotron_h_moe.rope.dimension_count", "nemotron_h_moe.attention.sliding_window"})
-  {
-    s.add_i32(opt_key, 0);
-    s.sync();
-    assert(!validate_refuses(&s.g));
-    s.kvs.back().v.i = 64;
-    assert(validate_refuses(&s.g));
-    s.kvs.pop_back();
-    s.sync();
-  }
+  // The published file names a RoPE size its forward never reads: taken
+  s.add_i32("nemotron_h_moe.rope.dimension_count", 84);
+  s.sync();
+  assert(!validate_refuses(&s.g));
+  s.kvs.pop_back();
+
+  // A sliding window refused; 0 allowed
+  s.add_i32("nemotron_h_moe.attention.sliding_window", 0);
+  s.sync();
+  assert(!validate_refuses(&s.g));
+  s.kvs.back().v.i = 64;
+  assert(validate_refuses(&s.g));
+  s.kvs.pop_back();
+  s.sync();
 
   // Extra unexpected tensor refused
   s.add_tensor("extra.weight", QTYPE_F32, hidden);
