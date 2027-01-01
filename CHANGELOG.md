@@ -1,5 +1,47 @@
 # Changelog
 
+## [0.41.0]: Universal Shape-Agnostic XDNA 2 Dense GEMM Engine (`NpuDense`)
+
+Replaces per-model, per-shape hardcoded dense NPU kernels (`8.73 TFLOP/s` on `osmos1.7b` `Q8_0` only) with a single universal **2D-ATB v3 `bfp16ebs8 -> bf16-acc` contiguous bf16-drain** XDNA 2 dense GEMM engine (`33.0 TFLOP/s` solo ceiling in normal `default` power mode) that works across arbitrary projection widths, all 29 `quant::Type`s plus native `Fq4Mat` (W4A8), tunable `--npu-share` in `(0, 1.0]` (including 100% NPU low-wattage operation), and four families/subsystems: **Muse-Glimmer-1.5** (`mg`), **OsmosVision** (`Pixtral`, `Qwen3-VL`, `Muse ViT`), **NemoChonk-Nano 95B** (`m5`), and **LFM3** (`osmos1.7b`).
+
+### Universal 2D-ATB v3 Kernel, Runtime TXN Emitter & `NpuDense` (`spikes/npu/atb/`, `kernels/npu_atb_pack.hip`, `src/npu/`, `src/mem/hip_mat_dispatch.c`)
+
+- **Single universal kernel (`spikes/npu/atb/{atb_bfp16.cc,atb_bfp16.py}`, `tools/npu/build.sh atb`):**
+  - 4x8 AIE2P array with true 2D broadcast (`M_WAVE=512`, `N_WAVE=1024`, `K_STEP=64`, `conv_even` rounding), zero-copy `bf16` `C` drain (`C2 depth=1` → `C3 depth=2` MemTile), `nw`-outer MALL tiling with contiguous `C` drain, `.mul()` on `k=0` (eliminating `atb_zero_c`), and `AIE_LOOP_GPR_REALLOC`, compiling to one `139.6 KB` `atb-bfp16/final.xclbin` (`11.8 KB` gzipped release tarball).
+  - Standalone C++17 runtime BD/TXN generator (`src/npu/npu_atb_txn.{h,cpp}`, `src/npu/atb_bfp16_dispatch.inc`, vendored Apache-2.0 `TxnEncoding.h`) — zero Python, MLIR, or LLVM dependencies at runtime; one single contiguous NPU dispatch for any token count `n` (no full-wave + tail split).
+- **Format-agnostic GPU `stream-W` packer & LDS-coalesced `bf16->f32` unpacker (`kernels/npu_atb_pack.hip`, `include/osmos/gpu/npu_atb_pack.h`):**
+  - Packs F32 or tiled `x16` activations (`ROWS`-outer) and any `quant::Type` (plus `QTYPE_F16` and wide/packed `Fq4Mat` via `fq4_layout.h`) directly into `OsmosLedger`-tracked dma-buf scratch (`0.05–0.33 ms`, zero permanent extra weight RAM).
+  - Unpacks contiguous block-linear `bf16` `c_buf[0..1]` tiles into strided F32 outputs via a zero-bank-conflict 4 KiB LDS tile kernel (100% coalesced 4 KiB reads and 512 B/row writes), overlapping `c_buf[0]` unpack with `NPU[1]` on paired projections (`gate+up`).
+  - Packs on the caller stream immediately ahead of the GPU tail to avoid CU starvation against `mm_tokens_x16`, and skips `mm_x16_whole` when `gpu_r == 0` (`--npu-share 1.0`).
+- **Strict deterministic partition (`include/osmos/npu/npu_dense.h`, `src/npu/npu_dense.cpp`, `src/mem/hip_mat_dispatch.c`):**
+  - `npu_dense_cols(rows, share)` uses a strict floor (`nc / rows <= share`, multiple of `1024`), pure function of `(rows, share)` independent of token count, chunk split, or batch size, hashed into every family's state identity (`NPU_DENSE_ABI` `"ATB3"` + exact share bits).
+  - Extends `--npu-share` / `osmos.json` `npu_share` to `(0, 1.0]` (`OSMOS_NPU_SHARE_DENSE = 0.50f`; legacy MoE `ds4`/`q4x` continue to require `(0, 1)`).
+
+### Family Integrations (`src/{mg,vision,m5,lfm3}/`, `src/run/`, `tools/{serve,api,vision}/`)
+
+- **Muse-Glimmer-1.5 (`mg`):** Direct `Fq4Mat` packing for the NPU slice `[0, nc)` overlapped with full-speed native W4A8 `fq4_mat` / `fq4_mat_multi` on the GPU tail `[nc, rows)`; decode stays 100% unchanged fused W4A8 (`reads_apart = true` when `--npu` is active).
+- **OsmosVision (`vision`, `osmos-vision --npu --npu-share`):** Enabled across Pixtral, Qwen3-VL, and Muse ViT-G/14 while keeping dual-part `(x16, x16_lo)` down projections (`vit_down_residual` / `ffn_down_hi`) on GPU to preserve deep-ViT outlier precision.
+- **NemoChonk-Nano 95B (`m5`) & LFM3 (`lfm3`):** Wired via shared `GpuMatCtx` (`npu_dense` scratch accounted in `m5`'s `fixed_bytes` auto-fit, trunk scratch projections offloaded while `lm_head` and inline MTP drafter stay GPU-only; `lfm3` migrates from hardcoded `Q8_0` `Npu` to universal `NpuDense` across all quants).
+
+### Benchmarks & Verification (AMD Strix Halo `gfx1151` + XDNA 2, ROCm 10.1, cold prefill `--no-slots`)
+
+| Workload | Profile | GPU-only | Best Split (`share`) | Speedup | Energy Delta | `share=1.0` (Low-Wattage) |
+| --- | --- | --- | --- | --- | --- | --- |
+| `Muse-Glimmer-1.5` (30B Q4_K, 2K PP) | 140W | `687.0 t/s` (130.4W) | **`868.0 t/s`** (`0.50`, 125.6W) | **1.26x** | **-23.7%** (`144.8 mJ/t`) | `512.3 t/s` @ **69.7W** (-28.3% J/t) |
+| `NemoChonk-Nano` (95B `--q8-dense`, 2K PP) | 140W | `1752.5 t/s` (114.9W) | **`1917.9 t/s`** (`0.50`, 106.1W) | **1.09x** | **-15.5%** (`55.4 mJ/t`) | `1557.7 t/s` @ **91.3W** |
+| `osmos1.7b-Q4_0-QAT` (4K PP) | 140W | `8248.8 t/s` (96.6W) | `8228.3 t/s` (`0.60`, 95.2W) | 1.00x | `-0.9%` (`11.6 mJ/t`) | `5739.1 t/s` @ **73.1W** |
+| `osmos1.7b-Q8_0` (4K PP) | 140W | `8860.1 t/s` (76.5W) | `8527.2 t/s` (`0.60`, 87.1W) | 0.96x | `+18.6%` (`10.2 mJ/t`) | `5793.5 t/s` @ **67.5W** |
+| `vision:pixtral-m5` (32x32 / 48x48) | 140W | `340.1 / 696.4 ms` | **`257.8 / 512.8 ms`** (`0.50`) | **1.32x / 1.36x** | **-28.3% / -23.4%** | **`303.1 / 637.7 ms`** @ **71.2 / 85.2W** (beats GPU) |
+| `vision:muse-vit` (32x32 / 48x48) | 140W | `298.8 / 619.1 ms` | **`267.0 / 555.6 ms`** (`0.45 / 0.50`) | **1.12x / 1.11x** | `+8.2% / -6.8%` | `324.3 / 668.3 ms` @ **83.1 / 95.4W** |
+| `vision:qwen3vl` (32x32 / 48x48) | 140W | `70.7 / 184.6 ms` | **`69.0 / 173.5 ms`** (`0.45 / 0.40`) | **1.02x / 1.06x** | `-0.2% / +14.1%` | `101.9 / 220.8 ms` @ **60.1 / 74.2W** |
+
+- **From cold, and sustained:** the table's prompts are short runs. `Muse-Glimmer-1.5` at 140W, 4K prompts back to back: about `860 t/s` from cold at `0.50` (`0.40`: about `790`), and `711–782 t/s` once hot (`0.40`: `754–789`; the GPU alone: `648–667`), so about **1.15x** sustained.
+- **Perplexity & KL (`ekld`, real English, `READ=1`):** `osmos1.7b Q8_0` mean KL `0.00034` (`top-1 98.92%`), `osmos1.7b Q4_0` `0.00290` (`98.14%`), `Muse-Glimmer-1.5 Q4_K` `0.00416` (`97.26%`, 1,023 tokens), `NemoChonk-Nano 95B --q8-dense` `0.00435` (`96.09%`); Vision Pearson corr `0.9975` (Pixtral), `0.9995` (Qwen3-VL), `0.99991` (Muse ViT on real JPEG) — identical to `v2` to 6 decimal places.
+- **Guarantees & tests:** 0-ULP repeat/split/batch and `drafted == plain` (DFlash2 + inline MTP), zero decode regression, zero `OsmosLedger` leaks; `make tests`, `make asan`, `make NPU=0` stub, `make NPU=1 gpu-build`, `tools/npu/build.sh ... atb`, `test_npu_dense`, `test_npu_dense_gpu`, `test_npu_live_gpu`, `test_npu_pack_gpu`, and `tests.api.test_api.{Version,Npu}` all pass.
+- **Images through `osmos-serve`:** with `--npu`, the server's image encoder uses the NPU too, at its own share (`0.50`, whatever `--npu-share` is). A directory with expert kernels alone leaves images on the GPU and says so. Saved conversations keep GPU-encoded and NPU-encoded images apart. NemoChonk with Pixtral, a fresh image of about 3,000 tokens at 140W: first token `5.08 s` on the GPU, `4.09 s` with the NPU for text and images.
+- **Installer:** `--npu` fetches the one dense kernel (`osmos-npu-atb-0.41.0.tar.gz`) for `osmos1.7b-q8`, `muse-glimmer-1.5`, `nemochonk-nano`, `nemochonk-nano-liberated` and `nemochonk-nano-liberated-q1`. `--q5k-dense --npu` is no longer refused: the kernel reads `Q5_K` too (`osmos1.7b` at `0.50`, 1,023 tokens, against the GPU's own run: mean KL `0.00078`).
+- **Upgrading an `osmos1.7b-q8` installed with `--npu`:** its folder holds the 0.21.0 kernel, which 0.41.0 refuses and names. Run `osmos-install osmos1.7b-q8 --npu` again to fetch the new one.
+
 ## [0.40.0]: Nemotron-Labs-Cascade-3-30B-A3B on AMD Strix Halo (`gfx1151`)
 
 Adds experimental support for NVIDIA's **Nemotron-Labs-Cascade-3-30B-A3B** hybrid architecture (23 Mamba-2 blocks, 6 attention blocks, 23 MoE blocks; `nemotron_h_moe`) in its own standalone engine process (`bin/osmos-serve-cascade3`, built via `make cascade3`), contributed by `@aiordanescu` ([#155](https://github.com/mrsirg97-rgb/libosmos/pull/155)) and integrated with `v0.39.0`'s `osmos-api` contracts and hardening guarantees. Its matrices and attention then moved onto osmos's kernels: on ROCm 10.1 at 140W an 8K prompt reads at 2,802 tok/s (579 before), a cold 131K prompt in 69.6 s, and decode runs at 62.5 tok/s (52.5 before).

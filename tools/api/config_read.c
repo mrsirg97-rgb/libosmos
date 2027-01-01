@@ -234,9 +234,9 @@ static bool field(Config *c, const char *cfg_dir, const char *k, const Json *v, 
   if (!strcmp(k, "profile"))
     return bool_field(v, &c->profile, false, k, err);
   if (!strcmp(k, "npu_share"))
-    return json_num_f64(v, &c->npu_share) && c->npu_share > 0 && c->npu_share < 1
+    return json_num_f64(v, &c->npu_share) && c->npu_share > 0 && c->npu_share <= 1
                ? true
-               : config_fail(err, "a share between 0 and 1", k);
+               : config_fail(err, "a share in (0, 1]", k);
   if (!strcmp(k, "temperature"))
     return json_num_f64(v, &c->temperature) && c->temperature >= 0 && c->temperature <= CONFIG_TEMP_MAX &&
                    (c->temperature == 0 || c->temperature >= (double)FLT_MIN)

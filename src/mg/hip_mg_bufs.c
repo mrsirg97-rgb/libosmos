@@ -150,7 +150,7 @@ bool mg_bufs_make(MgForward *f, const Q4xDflashGeometry *df_gw, uint64_t df_scra
   const bool need_fq4_q = f->w4a8 && !(qdim % FQ4_GROUP);
   const bool need_w4_q = f->int4 && !(qdim % W4A4_GROUP);
   const bool need_w4_ff = f->int4 && !(ff % W4A4_GROUP);
-  const bool all_ffn_packed = f->all_ffn_fq4 || f->all_ffn_w4a4;
+  const bool all_ffn_packed = (f->all_ffn_fq4 || f->all_ffn_w4a4) && !f->want_npu;
 
   /* 1. Persistent step buffers */
   const GpuWant persist[] = {

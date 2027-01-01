@@ -107,6 +107,8 @@ typedef struct M5Options
   const OsmosCalib *calib;     /* optional borrowed imatrix calibration weights for Q5_K */
   const OsmosAdapter *adapter; /* engine-wide residual-direction adapter (osmos/model/adapter.h; NULL: none) */
   OsmosAdapterOverride adapter_ov;
+  const char *npu;             /* optional XDNA 2 universal dense kernels directory (atb-bfp16/), or NULL */
+  float npu_share;             /* static column share in (0, 1.0] (0: NPU_DENSE_DEFAULT_SHARE when npu != NULL) */
 } M5Options;
 
 /* image rows replacing token embeddings at step tokens [t, t + n) (NoPE: no rotary grid needed) */
@@ -187,5 +189,6 @@ const uint64_t *m5_forward_picks(const M5Forward *f);
 /* streamed-mode membrane wait and miss counters (zeros when whole) */
 void m5_forward_waits(const M5Forward *f, uint64_t waits[2], uint64_t wait_ns[2]);
 void m5_forward_streamed(const M5Forward *f, uint64_t *streamed, uint64_t *guessed, uint64_t *guess_read);
+void m5_forward_npu_stats(const M5Forward *f, uint64_t *calls, uint64_t *dispatches, double *wait_us);
 
 #endif

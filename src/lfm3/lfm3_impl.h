@@ -23,7 +23,7 @@
 #include "osmos/gpu/bufs.h"
 #include "osmos/gpu/lsa_close.h"
 #include "osmos/gpu/lsa_ops.h"
-#include "osmos/gpu/npu_pack.h"
+#include "osmos/gpu/mat_dispatch.h"
 #include "osmos/gpu/overflow.h"
 #include "osmos/gpu/q4x_ops.h"
 #include "osmos/gpu/step_common.h"
@@ -33,15 +33,13 @@
 #include "osmos/lsa.h"
 #include "osmos/mem/kv_pool_hip.h"
 #include "osmos/mem/ledger_hip.h"
-#include "osmos/npu/npu.h"
+#include "osmos/npu/npu_dense.h"
 #include "osmos/q4x/dflash.h"
 #include "osmos/run/adapter_gpu.h"
 
 #define F 4ull                               /* a float's bytes */
 #define LFM3_X16_ROWS_MAX MM_X16_ROWS_MAX    /* cap x16 slab at mm's max tiled rows */
 #define LFM3_YARN_MAX_FACTOR 64u             /* maximum YaRN scaling factor per stage */
-#define LFM3_NPU_D 2048                      /* osmos1.7b dense Q8_0 NPU width */
-#define LFM3_NPU_FF 7680                     /* osmos1.7b dense Q8_0 NPU FFN width */
 
 typedef DfBuf Lfm3DfBuf;
 
@@ -147,13 +145,8 @@ struct Lfm3Forward
   DfOvfTracker df_ovf_trk;
   int32_t *df_overflow, *df_pin_overflow;
   Lfm3DfBuf d;
-  /* optional XDNA 2 dense Q8_0 FFN gate+up offload */
-  Npu *npu;
-  hipStream_t npu_st;
-  hipEvent_t npu_ready, npu_packed;
-  uint32_t npu_slices;
-  const void **npu_wg, **npu_wu;
-  void **npu_c0, **npu_c1;
+  /* optional XDNA 2 universal dense 2D-ATB GEMM engine */
+  NpuDense *npu;
   /* shared paged KV + LSA pool (LFM3_FULL layers only; 1 page == LSA_WINDOW == 512 tokens) */
   KvPool *kv_pool;
   uint64_t kv_bytes;

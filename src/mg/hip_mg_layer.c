@@ -8,7 +8,7 @@
 #include "osmos/gpu/mm.h"
 #include "osmos/gpu/ops.h"
 
-static void attn_needs(const MgForward *f, int l, uint32_t n, bool *all_w4, bool *all_fq, bool *need_xn,
+static void attn_needs(const MgForward *f, int l, uint32_t n, bool read, bool *all_w4, bool *all_fq, bool *need_xn,
                        bool *need_act, bool *need_w4, bool *need_x16)
 {
   const MgGeometry *g = &f->w->geo;
@@ -30,10 +30,11 @@ static void attn_needs(const MgForward *f, int l, uint32_t n, bool *all_w4, bool
   *need_x16 = !f->probe && n <= f->x16_rows && any_mm;
   const bool all_cov = (p_q || (*need_x16 && mm_q)) && (p_k || (*need_x16 && mm_k)) &&
                        (p_v || (*need_x16 && mm_v)) && (p_g || (*need_x16 && mm_g));
-  *need_xn = !all_cov || (*need_w4 && *need_act) || f->probe != NULL;
+  *need_xn = !all_cov || (*need_w4 && *need_act) || f->probe != NULL || (read && f->npu != NULL);
 }
 
-static bool attention(MgForward *f, const MgRun *run, uint32_t runs, uint32_t n, int l, const MgGraphShape *gs)
+static bool attention(MgForward *f, const MgRun *run, uint32_t runs, uint32_t n, int l, bool read,
+                      const MgGraphShape *gs)
 {
   const MgGeometry *g = &f->w->geo;
   const MgLayer *L = &f->w->layer[l];
@@ -43,7 +44,7 @@ static bool attention(MgForward *f, const MgRun *run, uint32_t runs, uint32_t n,
   double t = f->pf.on > 1 ? osmos_now_s() : 0.0;
 
   bool all_w4 = false, all_fq = false, need_xn = false, need_act = false, need_w4 = false, x16_ready = false;
-  attn_needs(f, l, n, &all_w4, &all_fq, &need_xn, &need_act, &need_w4, &x16_ready);
+  attn_needs(f, l, n, read, &all_w4, &all_fq, &need_xn, &need_act, &need_w4, &x16_ready);
   (void)need_xn;
 
   bool ok = mg_seen(f, "attn_x", l, f->xn, (uint64_t)n * D, false);
@@ -59,7 +60,7 @@ static bool attention(MgForward *f, const MgRun *run, uint32_t runs, uint32_t n,
     };
     ok = w4a4_mat_multi(outs, 4, D, &f->w4_d, n, f->st);
   }
-  else if (ok && all_fq)
+  else if (ok && all_fq && !(read && f->npu))
   {
     const Fq4Out outs[4] = {
         {mg_fq4(f, L->q), qdim, f->q, qdim},
@@ -83,8 +84,10 @@ static bool attention(MgForward *f, const MgRun *run, uint32_t runs, uint32_t n,
   }
   else if (ok)
   {
-    ok = mg_mat_pair_or_fb(f, L->q, qdim, f->q, L->gate, qdim, f->gate, D, f->xn, &f->act_d, &f->w4_d, n, &x16_ready) &&
-         mg_mat_pair_or_fb(f, L->k, kvdim, f->k, L->v, kvdim, f->v, D, f->xn, &f->act_d, &f->w4_d, n, &x16_ready);
+    ok = mg_mat_pair_or_fb(f, L->q, qdim, f->q, L->gate, qdim, f->gate, D, f->xn, &f->act_d, &f->w4_d, n, read,
+                           &x16_ready) &&
+         mg_mat_pair_or_fb(f, L->k, kvdim, f->k, L->v, kvdim, f->v, D, f->xn, &f->act_d, &f->w4_d, n, read,
+                           &x16_ready);
   }
   ok = ok && mg_part(f, 1, &t);
 
@@ -181,17 +184,20 @@ static bool attention(MgForward *f, const MgRun *run, uint32_t runs, uint32_t n,
     ok = w4a4_quant_x(f->att, qdim, n, qdim, &f->w4_q, f->st) &&
          w4a4_mat(mg_w4a4(f, L->out), D, qdim, &f->w4_q, n, f->y, D, f->st);
   else if (ok && out_fq)
+  {
+    bool dummy = false;
     ok = fq4_quant_x(f->att, qdim, n, qdim, &f->act_q, f->st) &&
-         fq4_mat(mg_fq4(f, L->out), D, qdim, &f->act_q, n, f->y, D, f->st);
+         mg_mat_fq4_or_fb(f, L->out, D, qdim, f->att, &f->act_q, NULL, n, f->y, read, &dummy);
+  }
   else if (ok)
   {
     bool ready = att_x16;
-    ok = mg_mat_fq4_or_fb(f, L->out, D, qdim, f->att, NULL, NULL, n, f->y, &ready);
+    ok = mg_mat_fq4_or_fb(f, L->out, D, qdim, f->att, NULL, NULL, n, f->y, read, &ready);
   }
   return ok && mg_part(f, 4, &t);
 }
 
-static bool ffn(MgForward *f, uint32_t n, int l)
+static bool ffn(MgForward *f, uint32_t n, int l, bool read)
 {
   const MgGeometry *g = &f->w->geo;
   const MgLayer *L = &f->w->layer[l];
@@ -204,7 +210,7 @@ static bool ffn(MgForward *f, uint32_t n, int l)
            w4a4_mat(wd, D, ff, &f->w4_ff, n, f->y, D, f->st) && mg_part(f, 6, &t);
 
   const Fq4Mat *fg = mg_fq4(f, L->ffn_gate), *fu = mg_fq4(f, L->ffn_up), *fd = mg_fq4(f, L->ffn_down);
-  if ((!f->probe || !f->ga) && fg && fu && fd && f->act_ff.q)
+  if ((!f->probe || !f->ga) && !(read && f->npu) && fg && fu && fd && f->act_ff.q)
     return fq4_gate_up_swiglu(fg, fu, ff, D, &f->act_d, n, &f->act_ff, f->st) &&
            fq4_mat(fd, D, ff, &f->act_ff, n, f->y, D, f->st) && mg_part(f, 6, &t);
 
@@ -212,16 +218,19 @@ static bool ffn(MgForward *f, uint32_t n, int l)
                    ((!(wg || fg) && mg_mm_takes(f, L->ffn_gate, ff, D)) ||
                     (!(wu || fu) && mg_mm_takes(f, L->ffn_up, ff, D)));
   bool ok = mg_seen(f, "ffn_x", l, f->xn, (uint64_t)n * D, false) &&
-            mg_mat_pair_or_fb(f, L->ffn_gate, ff, f->ga, L->ffn_up, ff, f->up, D, f->xn, &f->act_d, &f->w4_d, n,
+            mg_mat_pair_or_fb(f, L->ffn_gate, ff, f->ga, L->ffn_up, ff, f->up, D, f->xn, &f->act_d, &f->w4_d, n, read,
                               &x16_ready);
   if (ok && wd && f->w4_ff.q)
     ok = w4a4_swiglu_quant(f->ga, f->up, n, ff, f->probe ? f->act : NULL, &f->w4_ff, f->st) &&
          mg_seen(f, "ffn_down_x", l, f->act, (uint64_t)n * ff, false) &&
          w4a4_mat(wd, D, ff, &f->w4_ff, n, f->y, D, f->st);
   else if (ok && fd && f->act_ff.q)
-    ok = fq4_swiglu_quant(f->ga, f->up, n, ff, f->probe ? f->act : NULL, &f->act_ff, f->st) &&
+  {
+    bool dummy = false;
+    ok = fq4_swiglu_quant(f->ga, f->up, n, ff, (f->probe || (read && f->npu)) ? f->act : NULL, &f->act_ff, f->st) &&
          mg_seen(f, "ffn_down_x", l, f->act, (uint64_t)n * ff, false) &&
-         fq4_mat(fd, D, ff, &f->act_ff, n, f->y, D, f->st);
+         mg_mat_fq4_or_fb(f, L->ffn_down, D, ff, f->act, &f->act_ff, NULL, n, f->y, read, &dummy);
+  }
   else if (ok)
   {
     const bool sw_x16 = !f->probe && n <= f->x16_rows && mg_mm_takes(f, L->ffn_down, D, ff);
@@ -229,12 +238,12 @@ static bool ffn(MgForward *f, uint32_t n, int l)
     ok = (sw_x16 ? ops_swiglu_x16(f->ga, f->up, ff, INFINITY, NULL, n, NULL, f->x16, f->overflow, f->st)
                  : ops_swiglu(f->ga, f->up, ff, INFINITY, NULL, n, f->act, f->st)) &&
          mg_seen(f, "ffn_down_x", l, f->act, (uint64_t)n * ff, false) &&
-         mg_mat_fq4_or_fb(f, L->ffn_down, D, ff, f->act, NULL, NULL, n, f->y, &down_ready);
+         mg_mat_fq4_or_fb(f, L->ffn_down, D, ff, f->act, NULL, NULL, n, f->y, read, &down_ready);
   }
   return ok && mg_part(f, 6, &t);
 }
 
-bool mg_layer(MgForward *f, const MgRun *run, uint32_t runs, uint32_t n, int l, bool fuse_out, bool head_x16,
+bool mg_layer(MgForward *f, const MgRun *run, uint32_t runs, uint32_t n, int l, bool read, bool fuse_out, bool head_x16,
               const MgGraphShape *gs, bool *tap_done)
 {
   const MgGeometry *g = &f->w->geo;
@@ -242,7 +251,7 @@ bool mg_layer(MgForward *f, const MgRun *run, uint32_t runs, uint32_t n, int l, 
   const uint32_t D = (uint32_t)g->n_embd, ff = (uint32_t)g->n_ff;
   if (tap_done)
     *tap_done = false;
-  if (!attention(f, run, runs, n, l, gs) || !mg_adapt(f, OSMOS_SITE_ATTN, l, f->y, n))
+  if (!attention(f, run, runs, n, l, read, gs) || !mg_adapt(f, OSMOS_SITE_ATTN, l, f->y, n))
     return false;
 
   /* Post-attention norm (1e-8) + residual add + Pre-FFN norm (1e-5) */
@@ -255,7 +264,7 @@ bool mg_layer(MgForward *f, const MgRun *run, uint32_t runs, uint32_t n, int l, 
   const bool mm_u = !(wu || fu) && mg_mm_takes(f, L->ffn_up, ff, D);
   const bool ffn_x16 = !f->probe && n <= f->x16_rows && (mm_g || mm_u);
   const bool ffn_cov = ((wg || fg) || (ffn_x16 && mm_g)) && ((wu || fu) || (ffn_x16 && mm_u));
-  const bool ffn_xn = !ffn_cov || (ffn_w4 && ffn_act) || f->probe != NULL;
+  const bool ffn_xn = !ffn_cov || (ffn_w4 && ffn_act) || f->probe != NULL || (read && f->npu != NULL);
   const bool pre_ok =
       ffn_w4 ? w4a4_post_add_pre(f->h, f->y, mg_fv(f, L->attn_post_norm), g->post_norm_eps, mg_fv(f, L->ffn_norm),
                                  g->rms_eps, n, D, ffn_xn ? f->xn : NULL, &f->w4_d, ffn_x16 ? f->x16 : NULL,
@@ -266,7 +275,7 @@ bool mg_layer(MgForward *f, const MgRun *run, uint32_t runs, uint32_t n, int l, 
   if (!pre_ok || !mg_part(f, 5, &t))
     return false;
 
-  if (!ffn(f, n, l) || !mg_adapt(f, OSMOS_SITE_FFN, l, f->y, n))
+  if (!ffn(f, n, l, read) || !mg_adapt(f, OSMOS_SITE_FFN, l, f->y, n))
     return false;
 
   /* Post-FFN norm (1e-8) + residual add + optional DFlash-2 tap + optional next pre-norm (1e-5) */
@@ -275,7 +284,7 @@ bool mg_layer(MgForward *f, const MgRun *run, uint32_t runs, uint32_t n, int l, 
   const GgufTensor *next_w = !last ? f->w->layer[l + 1].attn_norm : (fuse_out ? f->w->output_norm : NULL);
   bool next_xn = false, next_act = false, next_w4 = false, next_x16 = false, dummy_w4 = false, dummy_fq = false;
   if (!last)
-    attn_needs(f, l + 1, n, &dummy_w4, &dummy_fq, &next_xn, &next_act, &next_w4, &next_x16);
+    attn_needs(f, l + 1, n, read, &dummy_w4, &dummy_fq, &next_xn, &next_act, &next_w4, &next_x16);
   else if (fuse_out)
   {
     const bool out_fq = mg_fq4(f, f->w->output) != NULL;

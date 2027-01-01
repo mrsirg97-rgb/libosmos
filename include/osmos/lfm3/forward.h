@@ -108,8 +108,8 @@ typedef struct Lfm3Options
                                      step's, its rings each sequence's; NULL none */
   struct OsmosLedger *ledger;     /* every allocation of the forward and its sequences counted in it; borrowed, outlives
                                      the forward; NULL counts nothing */
-  const char *npu;                /* optional XDNA 2 dense Q8_0 kernels directory (q8-dense-gu/), or NULL */
-  float npu_share;                /* reserved (dense Q8_0 uses the kernel's static column partition) */
+  const char *npu;                /* optional XDNA 2 universal dense kernels directory (atb-bfp16/), or NULL */
+  float npu_share;                /* static column share in (0, 1.0] (0: NPU_DENSE_DEFAULT_SHARE when npu != NULL) */
   uint32_t kv_tokens;             /* shared full-layer KV+LSA pool capacity in tokens (0: max_ctx) */
   bool int4;                      /* opt-in W4A4 native iu4/RHT32 execution across layer projections */
   OsmosDenseQuant dense_quant;     /* opt-in dynamic GPU dense quantization (--q8-dense / --q5k-dense) */

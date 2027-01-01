@@ -264,11 +264,11 @@
       "bytes": 228809,
       "sha256": "e13d5487dfde848411dd6698f7be92c7727f3e5105678995eacdd80a9c7fc454"
     },
-    "npu-lfm3": {
-      "release": "v0.21.0",
-      "path": "osmos-npu-lfm3-0.21.0.tar.gz",
-      "bytes": 16241,
-      "sha256": "2e8967cd98d2a6c1bce28c9d0f0f5d98b6e4b67c63985ccd98c64037cce1e4a7"
+    "npu-atb": {
+      "release": "v0.41.0",
+      "path": "osmos-npu-atb-0.41.0.tar.gz",
+      "bytes": 11751,
+      "sha256": "ece3607d83ef00c5aaf39ba5974f6a4206f6cd8ec9a54f4f755db69ab4db5f9c"
     },
     "ink2-ud-iq1_s-1": {
       "repo": "unsloth/Inkling-2-Small-GGUF",
@@ -1163,7 +1163,7 @@
       "drafter_kind": "dflash2",
       "overlay": null,
       "lsa": "osmos1.7b-lsa",
-      "npu": "npu-lfm3",
+      "npu": "npu-atb",
       "rig": {
         "id": "osmos1.7b-q8",
         "max_tokens": 131072,
@@ -1576,6 +1576,7 @@
       "dense_q8": "m5-nano-dense-q8",
       "mmproj": "m5-nano-mmproj-bf16",
       "vision_tokens": 3025,
+      "npu": "npu-atb",
       "rig": {
         "id": "nemochonk-nano",
         "max_tokens": 131072,
@@ -1664,6 +1665,7 @@
       "adapter": "muse-glimmer-1.5-liberated",
       "mmproj": "muse-glimmer-1.5-mmproj",
       "vision_tokens": 4096,
+      "npu": "npu-atb",
       "rig": {
         "id": "muse-glimmer-1.5",
         "max_tokens": 131072,
@@ -1708,6 +1710,7 @@
       "dense_q8": "m5-nano-lib-dense-q8",
       "mmproj": "m5-nano-lib-mmproj-bf16",
       "vision_tokens": 3025,
+      "npu": "npu-atb",
       "rig": {
         "id": "nemochonk-nano-liberated",
         "max_tokens": 131072,
@@ -1748,6 +1751,7 @@
       "dense_q8": "m5-nano-lib-q1-dense-q8",
       "mmproj": "m5-nano-lib-mmproj-bf16",
       "vision_tokens": 3025,
+      "npu": "npu-atb",
       "rig": {
         "id": "nemochonk-nano-liberated-q1",
         "max_tokens": 131072,

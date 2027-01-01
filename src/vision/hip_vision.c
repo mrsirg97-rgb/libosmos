@@ -11,6 +11,7 @@
 #include "hip_vision_impl.h"
 #include "osmos/err_hip.h"
 #include "osmos/gpu/bufs.h"
+#include "osmos/gpu/mat_dispatch.h"
 #include "osmos/gpu/mm.h"
 #include "osmos/gpu/vit_ops.h"
 #include "osmos/mem/ledger_hip.h"
@@ -269,6 +270,93 @@ static void scratch_plan(OsmosVision *v, GpuWant want[SCRATCH_BUFS], uint64_t *t
   *pin_out = in_pin > out_pin ? in_pin : out_pin;
 }
 
+static void vision_npu_track(uint32_t rows, uint32_t cols, float share, uint32_t *max_k, uint32_t *max_n,
+                             uint64_t *max_w)
+{
+  if (!cols || (cols % NPU_DENSE_K_STEP) != 0u)
+    return;
+  const uint32_t nc = npu_dense_cols(rows, share);
+  if (!nc)
+    return;
+  if (cols > *max_k)
+    *max_k = cols;
+  if (nc > *max_n)
+    *max_n = nc;
+  const uint64_t we = (uint64_t)nc * (uint64_t)cols;
+  if (we > *max_w)
+    *max_w = we;
+}
+
+static bool vision_npu_plan(OsmosVision *v, const OsmosVisionOpts *o, char *err)
+{
+  if (!o->npu || !o->npu[0])
+    return true;
+  if (o->npu_share != 0.0f && !npu_dense_share_ok(o->npu_share))
+    return osmos_fail(err, "vision: invalid npu_share %g (must be 0 or in (0, 1])", (double)o->npu_share);
+  if (!npu_dense_built())
+    return osmos_fail(err, "vision: NPU requested but binary built without NPU=1");
+  if (!npu_dense_has_kernel(o->npu))
+    return osmos_fail(err, "vision: missing atb-bfp16/final.xclbin in %s", o->npu);
+  const float share = o->npu_share == 0.0f ? NPU_DENSE_DEFAULT_SHARE : o->npu_share;
+  const MmprojShape *s = &v->s;
+  const uint32_t e = s->n_embd, ff = s->n_ff, wide = s->merge * s->merge * e, mid = s->mm_mid ? s->mm_mid : wide;
+  uint32_t max_k = 0, max_n = 0;
+  uint64_t max_w = 0;
+  vision_npu_track(3 * e, e, share, &max_k, &max_n, &max_w);
+  vision_npu_track(e, e, share, &max_k, &max_n, &max_w);
+  vision_npu_track(ff, e, share, &max_k, &max_n, &max_w);
+  vision_npu_track(e, v->ffp, share, &max_k, &max_n, &max_w);
+  vision_npu_track(e, wide, share, &max_k, &max_n, &max_w);
+  vision_npu_track(mid, wide, share, &max_k, &max_n, &max_w);
+  vision_npu_track(mid, mid, share, &max_k, &max_n, &max_w);
+  vision_npu_track(s->proj_dim, e, share, &max_k, &max_n, &max_w);
+  vision_npu_track(s->proj_dim, mid, share, &max_k, &max_n, &max_w);
+  vision_npu_track(s->proj_dim, s->proj_dim, share, &max_k, &max_n, &max_w);
+  if (!max_n || !max_k || !max_w)
+    return osmos_fail(err, "vision: no eligible ViT projections for NPU share %g", (double)share);
+  if (!(v->npu_dir = strdup(o->npu)))
+    return osmos_fail(err, "vision: out of memory");
+  v->npu_share = share, v->npu_max_k = max_k, v->npu_max_n = max_n, v->npu_max_w = max_w;
+  return true;
+}
+
+static uint64_t vision_npu_est_bytes(const OsmosVision *v)
+{
+  if (!v->npu_dir)
+    return 0;
+  const uint64_t m_pad = ((uint64_t)v->max_n + NPU_DENSE_M_WAVE - 1u) / NPU_DENSE_M_WAVE * NPU_DENSE_M_WAVE;
+  const uint64_t a_b = m_pad * (uint64_t)v->npu_max_k * 9u / 8u;
+  const uint64_t w_b = v->npu_max_w * 9u / 8u;
+  const uint64_t t_b = (uint64_t)NPU_DENSE_M_WAVE * v->npu_max_n * F;
+  return a_b + 2u * w_b + 2u * t_b;
+}
+
+static bool vision_npu_make(OsmosVision *v, char *err)
+{
+  if (!v->npu_dir)
+    return true;
+  GpuWant want[SCRATCH_BUFS];
+  uint64_t tables = 0, pin = 0;
+  scratch_plan(v, want, &tables, &pin);
+  uint64_t b_t = 0, b_a = 0, b_out = 0;
+  for (size_t i = 0; i < SCRATCH_BUFS; i++)
+  {
+    if (want[i].p == (void *)&v->t)
+      b_t = want[i].bytes;
+    else if (want[i].p == (void *)&v->a)
+      b_a = want[i].bytes;
+    else if (want[i].p == (void *)&v->out)
+      b_out = want[i].bytes;
+  }
+  char nerr[OSMOS_ERR] = "";
+  if (!(v->npu = npu_dense_create(v->ledger, v->npu_dir, v->max_n, v->npu_max_k, v->npu_max_w, v->npu_max_n,
+                                  v->npu_share, nerr)) ||
+      !npu_dense_register(v->npu, v->t, b_t, nerr) || !npu_dense_register(v->npu, v->a, b_a, nerr) ||
+      !npu_dense_register(v->npu, v->out, b_out, nerr))
+    return osmos_fail(err, "%s", nerr[0] ? nerr : "vision: NPU init failed");
+  return true;
+}
+
 static uint64_t calc_bytes(OsmosVision *v, const Mmproj *m)
 {
   uint64_t total = 0;
@@ -312,6 +400,7 @@ static uint64_t calc_bytes(OsmosVision *v, const Mmproj *m)
   for (size_t i = 0; i < SCRATCH_BUFS; i++)
     total += want[i].bytes + GPU_BUFS_PAD;
   total += pin + GPU_BUFS_PAD;
+  total += vision_npu_est_bytes(v);
   return total;
 }
 
@@ -356,9 +445,12 @@ static void unmaterialize(OsmosVision *v)
   if (v->stream)
   {
     (void)hipStreamSynchronize(v->stream);
+    npu_dense_destroy(v->npu), v->npu = NULL;
     (void)hipStreamDestroy(v->stream);
     v->stream = NULL;
   }
+  else
+    npu_dense_destroy(v->npu), v->npu = NULL;
   gpu_bufs_free(&v->bufs);
   free(v->img_break_h), free(v->img_end_h); /* read again with the weights: a failed load's retry doesn't leak them */
   v->img_break_h = v->img_end_h = NULL;
@@ -373,7 +465,7 @@ static bool ensure_loaded(OsmosVision *v, char *err)
     return osmos_fail(err, "vision: projector metadata unavailable");
   const bool ok = (hipStreamCreateWithFlags(&v->stream, hipStreamNonBlocking) == hipSuccess ||
                    osmos_fail(err, "vision: its stream not made")) &&
-                  weights(v, v->m, v->fds, err) && scratch(v, err) &&
+                  weights(v, v->m, v->fds, err) && scratch(v, err) && vision_npu_make(v, err) &&
                   osmos_hip(hipStreamSynchronize(NULL), err, "the load");
   if (!ok)
   {
@@ -406,7 +498,7 @@ OsmosVision *osmos_vision_create(const OsmosVisionOpts *o, OsmosLedger *ledger, 
     osmos_fail(err, "vision: out of memory");
     return NULL;
   }
-  v->o = *o, v->o.mmproj = NULL, v->s = m->s, v->ledger = ledger, v->m = m;
+  v->o = *o, v->o.mmproj = NULL, v->o.npu = NULL, v->s = m->s, v->ledger = ledger, v->m = m;
   const uint64_t per = (uint64_t)m->s.patch * m->s.patch, unit = per * m->s.merge * m->s.merge;
   v->ffp = whole(m->s.n_ff, SLAB);
   const uint64_t max_n = o->max_pixels / unit * (unit / per);
@@ -417,7 +509,7 @@ OsmosVision *osmos_vision_create(const OsmosVisionOpts *o, OsmosLedger *ledger, 
                              (unsigned long long)max_n, MM_X16_ROWS_MAX);
   v->max_n = ok ? (uint32_t)max_n : 0;
   v->max_pos = v->max_n < side ? v->max_n : side;
-  ok = ok && shapes(v, m, err) && open_fds(v, m->g, err);
+  ok = ok && shapes(v, m, err) && vision_npu_plan(v, o, err) && open_fds(v, m->g, err);
   if (ok)
     v->need_bytes = calc_bytes(v, m);
   if (ok && !o->lazy)
@@ -438,6 +530,7 @@ void osmos_vision_destroy(OsmosVision *v)
   unmaterialize(v);
   close_fds(v);
   mmproj_destroy(v->m);
+  free(v->npu_dir);
   free(v->layer);
   free(v);
 }
@@ -445,6 +538,16 @@ void osmos_vision_destroy(OsmosVision *v)
 uint32_t osmos_vision_n_embd(const OsmosVision *v) { return v ? v->s.proj_dim : 0; }
 uint64_t osmos_vision_bytes(const OsmosVision *v) { return v ? v->need_bytes : 0; }
 bool osmos_vision_loaded(const OsmosVision *v) { return v ? v->ready : false; }
+void osmos_vision_npu_stats(const OsmosVision *v, uint64_t *calls, uint64_t *dispatches, double *wait_us)
+{
+  const NpuDenseStats st = npu_dense_stats(v ? v->npu : NULL);
+  if (calls)
+    *calls = st.calls;
+  if (dispatches)
+    *dispatches = st.dispatches;
+  if (wait_us)
+    *wait_us = st.wait_us;
+}
 
 void osmos_vision_shape(const OsmosVision *v, uint32_t *patch, uint32_t *merge, uint32_t *n_embd_v, float *mean,
                         float *std)
@@ -492,6 +595,38 @@ bool vision_layer_taps(OsmosVision *v, const OsmosVisionTaps *taps, uint32_t i, 
          vision_tap(v, taps->blocks ? taps->blocks + (uint64_t)i * n * v->s.n_embd : NULL, v->h, bytes, err);
 }
 
+bool vision_mm_x16(OsmosVision *v, uint32_t type, const void *w, uint32_t rows, float *y, uint32_t cols, const void *x16,
+                   uint32_t n)
+{
+  if (!v->npu || !npu_dense_takes(v->npu, type, rows, cols, rows))
+    return mm_tokens_x16(type, w, rows, y, rows, NULL, 0, NULL, 0, cols, x16, n, v->stream);
+  const GpuMatCtx c = {.stream = v->stream,
+                       .x16 = (void *)x16,
+                       .overflow = v->overflow,
+                       .x16_tokens = v->max_n,
+                       .allow_bf16_mm = true,
+                       .npu = v->npu,
+                       .npu_y_rows = n};
+  bool ready = true;
+  return gpu_mat_on(&c, type, false, w, rows, cols, NULL, cols, n, y, rows, true, &ready);
+}
+
+bool vision_mm_pair_x16(OsmosVision *v, uint32_t type, const void *w0, uint32_t r0, float *y0, const void *w1,
+                        uint32_t r1, float *y1, uint32_t cols, const void *x16, uint32_t n)
+{
+  if (!v->npu || (!npu_dense_takes(v->npu, type, r0, cols, r0) && !npu_dense_takes(v->npu, type, r1, cols, r1)))
+    return mm_tokens_x16(type, w0, r0, y0, r0, w1, r1, y1, r1, cols, x16, n, v->stream);
+  const GpuMatCtx c = {.stream = v->stream,
+                       .x16 = (void *)x16,
+                       .overflow = v->overflow,
+                       .x16_tokens = v->max_n,
+                       .allow_bf16_mm = true,
+                       .npu = v->npu,
+                       .npu_y_rows = n};
+  bool ready = true;
+  return gpu_mat_pair(&c, type, false, w0, r0, y0, r0, type, false, w1, r1, y1, r1, cols, NULL, cols, n, true, &ready);
+}
+
 #define RUN(call, what) (ok = ok && ((call) || osmos_fail(err, "%s: not launched", what)))
 
 static bool block_pixtral(OsmosVision *v, const VitLayer *L, uint32_t n, uint32_t gw, char *err)
@@ -502,24 +637,24 @@ static bool block_pixtral(OsmosVision *v, const VitLayer *L, uint32_t n, uint32_
   const float scale = 1.0f / sqrtf((float)s->head_dim);
   bool ok = true;
   RUN(vit_rmsnorm(v->h, n, e, L->ln1_w, s->eps, NULL, v->x16, 1, v->overflow, v->stream), "ln1");
-  RUN(mm_tokens_x16(QTYPE_BF16, L->qkv_w, 3 * e, v->t, 3 * e, NULL, 0, NULL, 0, e, v->x16, n, v->stream), "qkv");
+  RUN(vision_mm_x16(v, QTYPE_BF16, L->qkv_w, 3 * e, v->t, e, v->x16, n), "qkv");
   RUN(vit_qkv_rope_2d(v->t, NULL, n, n_pad, s->n_head, s->head_dim, gw, s->merge, v->cos_t, v->sin_t,
                       v->cos_t + rstride, v->sin_t + rstride, v->q16, v->k16, v->vt16, v->overflow, v->stream),
       "rope");
   RUN(vit_attn(v->q16, v->k16, v->vt16, n, n_pad, s->n_head, s->head_dim, scale, v->x16, v->overflow, v->stream),
       "attention");
-  RUN(mm_tokens_x16(QTYPE_BF16, L->out_w, e, v->a, e, NULL, 0, NULL, 0, e, v->x16, n, v->stream), "attn_out");
+  RUN(vision_mm_x16(v, QTYPE_BF16, L->out_w, e, v->a, e, v->x16, n), "attn_out");
   RUN(vit_residual(v->h, v->a, NULL, NULL, NULL, n, e, v->stream), "residual");
 
   RUN(vit_rmsnorm(v->h, n, e, L->ln2_w, s->eps, NULL, v->x16, 1, v->overflow, v->stream), "ln2");
   float *g_ptr = v->t, *u_ptr = v->t + (uint64_t)n * ff;
-  RUN(mm_tokens_x16(QTYPE_BF16, L->gate_w, ff, g_ptr, ff, L->up_w, ff, u_ptr, ff, e, v->x16, n, v->stream), "gate_up");
+  RUN(vision_mm_pair_x16(v, QTYPE_BF16, L->gate_w, ff, g_ptr, L->up_w, ff, u_ptr, e, v->x16, n), "gate_up");
   RUN(vit_swiglu(g_ptr, u_ptr, n, ff, v->x16, v->x16_lo, v->ffp, v->row_scale, v->overflow, v->stream), "swiglu");
   if (e % VIT_TILE == 0 && v->ffp >= 2048 && v->ffp % 128 == 0)
     RUN(vit_down_residual(L->down_w, e, v->ffp, v->x16, v->x16_lo, n, NULL, v->row_scale, v->h, v->stream), "down");
   else
   {
-    RUN(mm_tokens_x16(QTYPE_BF16, L->down_w, e, v->a, e, NULL, 0, NULL, 0, v->ffp, v->x16, n, v->stream), "down");
+    RUN(vision_mm_x16(v, QTYPE_BF16, L->down_w, e, v->a, v->ffp, v->x16, n), "down");
     RUN(mm_tokens_x16(QTYPE_BF16, L->down_w, e, v->t, e, NULL, 0, NULL, 0, v->ffp, v->x16_lo, n, v->stream), "down");
     RUN(vit_residual(v->h, v->a, v->t, NULL, v->row_scale, n, e, v->stream), "residual");
   }
@@ -533,23 +668,23 @@ static bool block(OsmosVision *v, const VitLayer *L, uint32_t n, uint32_t gw, ch
   const float scale = 1.0f / sqrtf((float)s->head_dim);
   bool ok = true;
   RUN(vit_layernorm(v->h, n, e, L->ln1_w, L->ln1_b, s->eps, NULL, v->x16, 1, v->overflow, v->stream), "ln1");
-  RUN(mm_tokens_x16(QTYPE_BF16, L->qkv_w, 3 * e, v->t, 3 * e, NULL, 0, NULL, 0, e, v->x16, n, v->stream), "qkv");
+  RUN(vision_mm_x16(v, QTYPE_BF16, L->qkv_w, 3 * e, v->t, e, v->x16, n), "qkv");
   RUN(vit_qkv_rope(v->t, L->qkv_b, n, n_pad, s->n_head, s->head_dim, gw, s->merge, v->cos_t, v->sin_t, v->q16,
                    v->k16, v->vt16, v->overflow, v->stream),
       "rope");
   RUN(vit_attn(v->q16, v->k16, v->vt16, n, n_pad, s->n_head, s->head_dim, scale, v->x16, v->overflow, v->stream),
       "attention");
-  if (e < 2048 && e % 64 == 0)
+  if (!v->npu && e < 2048 && e % 64 == 0)
     RUN(vit_out_residual(L->out_w, e, e, v->x16, n, L->out_b, v->h, v->stream), "attn_out");
   else
   {
-    RUN(mm_tokens_x16(QTYPE_BF16, L->out_w, e, v->a, e, NULL, 0, NULL, 0, e, v->x16, n, v->stream), "attn_out");
+    RUN(vision_mm_x16(v, QTYPE_BF16, L->out_w, e, v->a, e, v->x16, n), "attn_out");
     RUN(vit_residual(v->h, v->a, NULL, L->out_b, NULL, n, e, v->stream), "residual");
   }
   /* up + bias + GELU fused into dual-part f16 (x16, x16_lo) when Short<kBF16> applies (zero intermediate v->t write;
      ln2 stages its tiled f16 into v->t which is strictly larger than whole(n,16)*e*2 for all n >= 4);
      down fuses both parts into one weight read + bias + residual (DESIGN.md, "the vision encoder") */
-  if (e < 2048 && e % 64 == 0 && s->n_ff % VIT_TILE == 0 &&
+  if (!v->npu && e < 2048 && e % 64 == 0 && s->n_ff % VIT_TILE == 0 &&
       (uint64_t)whole(n, VIT_TILE) * e * 2 <= (uint64_t)n * (3 * e > s->n_ff ? 3 * e : s->n_ff) * F)
   {
     RUN(vit_layernorm(v->h, n, e, L->ln2_w, L->ln2_b, s->eps, NULL, v->t, 1, v->overflow, v->stream), "ln2");
@@ -560,7 +695,7 @@ static bool block(OsmosVision *v, const VitLayer *L, uint32_t n, uint32_t gw, ch
   else
   {
     RUN(vit_layernorm(v->h, n, e, L->ln2_w, L->ln2_b, s->eps, NULL, v->x16, 1, v->overflow, v->stream), "ln2");
-    RUN(mm_tokens_x16(QTYPE_BF16, L->up_w, s->n_ff, v->t, s->n_ff, NULL, 0, NULL, 0, e, v->x16, n, v->stream), "up");
+    RUN(vision_mm_x16(v, QTYPE_BF16, L->up_w, s->n_ff, v->t, e, v->x16, n), "up");
     RUN(vit_bias_act(v->t, n, s->n_ff, s->n_ff, L->up_b, VIT_GELU_TANH, v->x16, v->x16_lo, v->ffp, v->overflow,
                      v->stream),
         "gelu");
@@ -569,7 +704,7 @@ static bool block(OsmosVision *v, const VitLayer *L, uint32_t n, uint32_t gw, ch
     RUN(vit_down_residual(L->down_w, e, v->ffp, v->x16, v->x16_lo, n, L->down_b, NULL, v->h, v->stream), "down");
   else
   {
-    RUN(mm_tokens_x16(QTYPE_BF16, L->down_w, e, v->a, e, NULL, 0, NULL, 0, v->ffp, v->x16, n, v->stream), "down");
+    RUN(vision_mm_x16(v, QTYPE_BF16, L->down_w, e, v->a, v->ffp, v->x16, n), "down");
     RUN(mm_tokens_x16(QTYPE_BF16, L->down_w, e, v->t, e, NULL, 0, NULL, 0, v->ffp, v->x16_lo, n, v->stream), "down");
     RUN(vit_residual(v->h, v->a, v->t, L->down_b, NULL, n, e, v->stream), "residual");
   }
@@ -613,17 +748,14 @@ bool osmos_vision_encode_patches(OsmosVision *v, const float *patches, uint32_t 
                     v->stream),
         "post_ln");
     ok = ok && vision_tap(v, taps ? taps->post_ln : NULL, v->a, (uint64_t)n * e * F, err);
-    RUN(mm_tokens_x16(QTYPE_BF16, v->merger_w, e, v->a, e, NULL, 0, NULL, 0, wide, v->x16, m, v->stream),
-        "patch_merger");
+    RUN(vision_mm_x16(v, QTYPE_BF16, v->merger_w, e, v->a, wide, v->x16, m), "patch_merger");
     RUN(mm_tokens(QTYPE_BF16, v->fc1_w, s->proj_dim, v->t, s->proj_dim, NULL, 0, NULL, 0, e, v->a, e, m, v->x16,
                   v->overflow, false, v->stream),
         "mm.0");
     RUN(vit_bias_act(v->t, m, s->proj_dim, s->proj_dim, NULL, VIT_GELU_TANH, v->x16, NULL, s->proj_dim, v->overflow,
                      v->stream),
         "gelu");
-    RUN(mm_tokens_x16(QTYPE_BF16, v->fc2_w, s->proj_dim, v->out, s->proj_dim, NULL, 0, NULL, 0, s->proj_dim, v->x16, m,
-                      v->stream),
-        "mm.2");
+    RUN(vision_mm_x16(v, QTYPE_BF16, v->fc2_w, s->proj_dim, v->out, s->proj_dim, v->x16, m), "mm.2");
   }
   else if (s->kind == MMPROJ_KIND_MUSE)
     ok = ok && vision_muse_encode(v, gh, gw, taps, err);
@@ -646,11 +778,9 @@ bool osmos_vision_encode_patches(OsmosVision *v, const float *patches, uint32_t 
                       v->overflow, v->stream),
         "the merger's norm");
     ok = ok && vision_tap(v, taps ? taps->post_ln : NULL, v->a, (uint64_t)n * e * F, err);
-    RUN(mm_tokens_x16(QTYPE_BF16, v->fc1_w, wide, v->t, wide, NULL, 0, NULL, 0, wide, v->x16, m, v->stream), "mm.0");
+    RUN(vision_mm_x16(v, QTYPE_BF16, v->fc1_w, wide, v->t, wide, v->x16, m), "mm.0");
     RUN(vit_bias_act(v->t, m, wide, wide, v->fc1_b, VIT_GELU_ERF, v->x16, NULL, wide, v->overflow, v->stream), "gelu");
-    RUN(mm_tokens_x16(QTYPE_BF16, v->fc2_w, s->proj_dim, v->out, s->proj_dim, NULL, 0, NULL, 0, wide, v->x16, m,
-                      v->stream),
-        "mm.2");
+    RUN(vision_mm_x16(v, QTYPE_BF16, v->fc2_w, s->proj_dim, v->out, wide, v->x16, m), "mm.2");
     RUN(vit_bias(v->out, v->fc2_b, m, s->proj_dim, v->stream), "mm.2's bias");
   }
   int32_t *flag = (int32_t *)(v->pin + (uint64_t)m * s->proj_dim * F);

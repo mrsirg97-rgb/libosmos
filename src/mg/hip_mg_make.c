@@ -48,6 +48,8 @@ static uint64_t compute_identity(const MgForward *f)
     h = fnv_file(w->model->paths[i], h);
   if (f->ad.dev_rows)
     h = fnv_u64(f->ad.identity, h);
+  if (f->npu)
+    h = fnv_u64(npu_dense_identity_tag(npu_dense_share(f->npu)), h);
   return h;
 }
 
@@ -212,6 +214,46 @@ static bool adapter_make(MgForward *f, const OsmosAdapter *ad, const OsmosAdapte
   return osmos_adapter_gpu_upload(ad, ov, f->ledger, &f->ad, err);
 }
 
+static void mg_npu_track(uint32_t rows, uint32_t cols, float share, uint32_t *max_k, uint32_t *max_n, uint64_t *max_w)
+{
+  if ((cols % NPU_DENSE_K_STEP) != 0u)
+    return;
+  const uint32_t nc = npu_dense_cols(rows, share);
+  if (!nc)
+    return;
+  if (cols > *max_k)
+    *max_k = cols;
+  if (nc > *max_n)
+    *max_n = nc;
+  const uint64_t we = (uint64_t)nc * (uint64_t)cols;
+  if (we > *max_w)
+    *max_w = we;
+}
+
+static bool mg_npu_make(MgForward *f, const MgOptions *o, char *err)
+{
+  if (o->npu_share != 0.0f && !npu_dense_share_ok(o->npu_share))
+    return osmos_fail(err, "mg: invalid npu_share %g (must be 0 or in (0, 1])", (double)o->npu_share);
+  const float share = o->npu_share == 0.0f ? NPU_DENSE_DEFAULT_SHARE : o->npu_share;
+  const MgGeometry *g = &f->w->geo;
+  const uint32_t D = (uint32_t)g->n_embd, ff = (uint32_t)g->n_ff;
+  const uint32_t qdim = (uint32_t)(g->n_heads * g->head_dim), kvdim = (uint32_t)(g->n_kv_heads * g->head_dim);
+  uint32_t max_k = 0, max_n = 0;
+  uint64_t max_w = 0;
+  mg_npu_track(qdim, D, share, &max_k, &max_n, &max_w);
+  mg_npu_track(kvdim, D, share, &max_k, &max_n, &max_w);
+  mg_npu_track(D, qdim, share, &max_k, &max_n, &max_w);
+  mg_npu_track(ff, D, share, &max_k, &max_n, &max_w);
+  mg_npu_track(D, ff, share, &max_k, &max_n, &max_w);
+  if (!max_n || !max_k || !max_w)
+    return osmos_fail(err, "mg: no eligible projections for NPU share %g", (double)share);
+  char nerr[OSMOS_ERR] = "";
+  if (!(f->npu = npu_dense_create(f->ledger, o->npu, f->max_tokens, max_k, max_w, max_n, share, nerr)) ||
+      !npu_dense_register(f->npu, f->scratch, f->scratch_bytes, nerr))
+    return osmos_fail(err, "mg: %s", nerr[0] ? nerr : "NPU init failed");
+  return true;
+}
+
 static void print_profile(const MgForward *f)
 {
   if (f->pf.on <= 0 || (!f->pf.dec_steps && !f->pf.read_steps))
@@ -250,6 +292,7 @@ void mg_forward_destroy(MgForward *f)
     return;
   if (f->st)
     (void)gpu_stream_drain(f->st);
+  npu_dense_destroy(f->npu), f->npu = NULL;
 #ifdef OSMOS_HAS_CUDA_GRAPHS
   for (uint32_t i = 0; i < f->n_graphs; i++)
     if (f->graphs[i].exec)
@@ -281,6 +324,8 @@ MgForward *mg_forward_create(const MgWeights *w, const MgOptions *o, char err[OS
     return osmos_fail(err, "mg: no weights or options, or max_tokens past max_ctx"), NULL;
   if (o->int4 && o->no_w4a8)
     return osmos_fail(err, "mg: both int4 and no_w4a8 given"), NULL;
+  if (o->int4 && o->npu)
+    return osmos_fail(err, "mg: int4 cannot be combined with NPU offload"), NULL;
   if (o->kv_type != MG_KV_Q4_1 && o->kv_type != MG_KV_Q8_0 && o->kv_type != MG_KV_F16)
     return osmos_fail(err, "mg: unknown kv_type"), NULL;
   const MgGeometry *g = &w->geo;
@@ -293,7 +338,7 @@ MgForward *mg_forward_create(const MgWeights *w, const MgOptions *o, char err[OS
   f->ledger = o->ledger, f->bufs.ledger = o->ledger, f->w = w;
   f->max_tokens = o->max_tokens, f->max_ctx = o->max_ctx;
   f->logit_rows = o->logit_rows && o->logit_rows < o->max_tokens ? o->logit_rows : o->max_tokens;
-  f->kv_type = o->kv_type, f->vision = o->vision;
+  f->kv_type = o->kv_type, f->vision = o->vision, f->want_npu = o->npu != NULL;
   f->dq_mode = o->dense_quant;
   f->has_calib = o->calib != NULL;
   f->calib_hash = o->calib ? o->calib->identity : 0;
@@ -351,6 +396,7 @@ MgForward *mg_forward_create(const MgWeights *w, const MgOptions *o, char err[OS
   ok = ok && adapter_make(f, o->adapter, &o->adapter_ov, err);
   ok = ok && mg_kv_make(f, o->kv_tokens, o->kv_bytes, err);
   ok = ok && mg_bufs_make(f, o->dflash ? &df_gw : NULL, df_scratch, err);
+  ok = ok && (!o->npu || mg_npu_make(f, o, err));
   ok = ok && mg_df_make(f, o->dflash, &df_gw, !o->no_w4a8, err);
   ok = ok && (hipDeviceSynchronize() == hipSuccess || osmos_fail(err, "mg: GPU sync failed at create"));
   if (ok)
@@ -358,7 +404,7 @@ MgForward *mg_forward_create(const MgWeights *w, const MgOptions *o, char err[OS
     f->identity = compute_identity(f);
     f->df_id = df_state_identity(f->df, f->df_window, f->df_ring);
     f->fixed_bytes = gpu_table_bytes_dq(w->model, f->dev, f->in_fq4, f->dq_m) + f->bufs.bytes + f->d.bufs.bytes +
-                     f->df_bytes + f->ad.bytes;
+                     f->df_bytes + f->ad.bytes + npu_dense_bytes(f->npu);
   }
   if (!ok)
     return mg_forward_destroy(f), (err && !*err ? osmos_fail(err, "mg: forward not created") : false), NULL;
@@ -372,6 +418,17 @@ uint32_t mg_forward_kv_used(const MgForward *f) { return f && f->kv_pool ? kv_po
 bool mg_forward_kv_full(const MgForward *f) { return f && f->kv_full; }
 bool mg_forward_w4a8(const MgForward *f) { return f && f->w4a8; }
 bool mg_forward_int4(const MgForward *f) { return f && f->int4; }
+bool mg_forward_reads_apart(const MgForward *f) { return f && f->npu != NULL; }
+void mg_forward_npu_stats(const MgForward *f, uint64_t *calls, uint64_t *dispatches, double *wait_us)
+{
+  const NpuDenseStats st = npu_dense_stats(f ? f->npu : NULL);
+  if (calls)
+    *calls = st.calls;
+  if (dispatches)
+    *dispatches = st.dispatches;
+  if (wait_us)
+    *wait_us = st.wait_us;
+}
 uint64_t mg_identity(const MgForward *f) { return f ? f->identity : 0; }
 void mg_forward_dq_note(const MgForward *f, char *out, size_t cap)
 {

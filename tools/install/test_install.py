@@ -86,13 +86,17 @@ class Manifest(unittest.TestCase):
             "gsq-rco-coder", "gsq-rco-coder-uncensored",
             "qwen38-ud-iq3_xxs", "qwen38-ud-q4_k_xl",
         })
-        for nid in ("npu-ds", "npu-lfm3"):
-            self.assertEqual(m["files"][nid]["release"], "v0.21.0", nid)
+        self.assertEqual({nid: m["files"][nid]["release"] for nid in m["files"] if nid.startswith("npu-")},
+                         {"npu-ds": "v0.21.0", "npu-atb": "v0.41.0"})
+        # 0.41.0: the one dense kernel, for every pack measured with it
+        self.assertEqual({pid for pid, p in m["packs"].items() if p.get("npu") == "npu-atb"},
+                         {"osmos1.7b-q8", "muse-glimmer-1.5", "nemochonk-nano", "nemochonk-nano-liberated",
+                          "nemochonk-nano-liberated-q1"})
         o17_settings = {"max_context": 524288, "max_tokens": 4096, "preserve_thinking": True, "temperature": 0.1,
                         "top_k": 50}  # 0.31.1: v-r20+EI2+RL1, 512K LSA, Q4_0-QAT DFlash2 drafter
         # 0.31.1: the old pack (and 0.11.1's vibes1.7b) upgrade to its Q8_0 line, its rig row's names moved with it
         q8_aliases = ["osmos-1.7b-q8", "osmos1.7b", "vibes1.7b", "vibes"]
-        for pid, shard, npu, aliases in (("osmos1.7b-q8", "osmos1.7b-q8_0", "npu-lfm3", q8_aliases),
+        for pid, shard, npu, aliases in (("osmos1.7b-q8", "osmos1.7b-q8_0", "npu-atb", q8_aliases),
                                          ("osmos1.7b-q4", "osmos1.7b-q4_0", None, ["osmos-1.7b-q4"])):
             v = m["packs"][pid]
             self.assertEqual((v["shards"], v["drafter"], v["drafter_kind"], v["lsa"], v["npu"]),
@@ -3395,15 +3399,11 @@ class Int4(unittest.TestCase):
                     osmos_install.run()
             self.assertIn("--int4 --npu", str(cm.exception))
 
-    def test_refuses_q5k_dense_with_npu_lfm3(self):
+    def test_q5k_dense_with_npu(self):
+        # 0.41.0: the dense kernel reads every weight format, and npu-ds (routed experts only) never saw the dense ones
         m = manifest.load(os.path.join(os.path.dirname(osmos_install.__file__), "packs.json"))
-        a_lfm = osmos_install.parser().parse_args(["osmos1.7b-q8", "--npu", "--q5k-dense"])
-        with self.assertRaises(SystemExit) as cm:
-            osmos_install.q5k_dense_ask(m, a_lfm)
-        self.assertIn("--q5k-dense --npu osmos1.7b-q8", str(cm.exception))
-        # npu-ds (DS4 routed experts only) remains compatible with --q5k-dense
-        a_ds = osmos_install.parser().parse_args(["osmos-evo-1214-s", "--npu", "--q5k-dense"])
-        osmos_install.q5k_dense_ask(m, a_ds)
+        for pid in ("osmos1.7b-q8", "osmos-evo-1214-s"):
+            osmos_install.q5k_dense_ask(m, osmos_install.parser().parse_args([pid, "--npu", "--q5k-dense"]))
 
 
 if __name__ == "__main__":

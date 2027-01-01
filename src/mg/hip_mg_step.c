@@ -24,7 +24,8 @@ void mg_forward_probe(MgForward *f, OsmosProbe fn, void *arg)
     f->probe = fn, f->probe_arg = arg;
 }
 
-static bool embed_and_norm0(MgForward *f, uint32_t n, const int32_t *tok_dev, const MgSpan *spans, uint32_t n_spans)
+static bool embed_and_norm0(MgForward *f, uint32_t n, const int32_t *tok_dev, const MgSpan *spans, uint32_t n_spans,
+                            bool read)
 {
   const MgGeometry *g = &f->w->geo;
   const uint32_t D = (uint32_t)g->n_embd;
@@ -60,7 +61,8 @@ static bool embed_and_norm0(MgForward *f, uint32_t n, const int32_t *tok_dev, co
   const bool l0_x16 = !f->probe && n <= f->x16_rows && any_mm;
   const bool l0_cov = (p_q || (l0_x16 && mm_q)) && (p_k || (l0_x16 && mm_k)) &&
                       (p_v || (l0_x16 && mm_v)) && (p_g || (l0_x16 && mm_g));
-  const bool l0_xn = !l0_cov || ((any_w4 || any_fq) && l0_x16) || (any_w4 && any_fq) || f->probe != NULL;
+  const bool l0_xn =
+      !l0_cov || ((any_w4 || any_fq) && l0_x16) || (any_w4 && any_fq) || f->probe != NULL || (read && f->npu != NULL);
   if (any_w4)
   {
     if (!w4a4_rms_quant(f->h, D, mg_fv(f, L0->attn_norm), g->rms_eps, n, D, l0_xn ? f->xn : NULL, D, &f->w4_d, f->st))
@@ -80,12 +82,12 @@ static bool embed_and_norm0(MgForward *f, uint32_t n, const int32_t *tok_dev, co
 }
 
 static bool launches(MgForward *f, const MgRun *run, uint32_t runs, uint32_t n, uint32_t kept, const MgSpan *spans,
-                     uint32_t n_spans, const MgGraphShape *gs)
+                     uint32_t n_spans, bool read, const MgGraphShape *gs)
 {
   const MgGeometry *g = &f->w->geo;
   const uint32_t D = (uint32_t)g->n_embd, V = (uint32_t)g->n_vocab;
   double t = f->pf.on > 1 ? osmos_now_s() : 0.0;
-  bool ok = embed_and_norm0(f, n, gs ? f->dev_ctrl->tok : f->tok, spans, n_spans) && mg_part(f, 0, &t);
+  bool ok = embed_and_norm0(f, n, gs ? f->dev_ctrl->tok : f->tok, spans, n_spans, read) && mg_part(f, 0, &t);
 
   const GgufTensor *ot = f->w->output;
   const uint32_t out_type = mg_type(f, ot);
@@ -99,7 +101,7 @@ static bool launches(MgForward *f, const MgRun *run, uint32_t runs, uint32_t n, 
   for (int l = 0; ok && l < g->n_layers; l++)
   {
     bool tap_done = false;
-    ok = mg_layer(f, run, runs, n, l, fuse_out && l + 1 == g->n_layers, head_x16, gs, &tap_done);
+    ok = mg_layer(f, run, runs, n, l, read, fuse_out && l + 1 == g->n_layers, head_x16, gs, &tap_done);
     if (ok && f->df && f->tap_of[l] >= 0 && !tap_done)
       ok = hipMemcpy2DAsync(f->taps + (uint64_t)f->tap_of[l] * D, T * MG_F, f->h, (uint64_t)D * MG_F,
                             (uint64_t)D * MG_F, n, hipMemcpyDeviceToDevice, (hipStream_t)f->st) == hipSuccess;
@@ -189,7 +191,7 @@ static bool mg_ctrl_sync(const MgForward *f)
 }
 #endif
 static bool step_impl(MgForward *f, MgSeq *const *seqs, const uint32_t *lens, uint32_t runs, const int32_t *tokens,
-                      const MgSpan *spans, uint32_t n_spans, uint32_t keep_from, char *err)
+                      const MgSpan *spans, uint32_t n_spans, uint32_t keep_from, bool read, char *err)
 {
   osmos_clear(err);
   if (!f)
@@ -249,7 +251,8 @@ static bool step_impl(MgForward *f, MgSeq *const *seqs, const uint32_t *lens, ui
   const uint32_t swa_ch = !g->n_swa ? 0u : (swa_need <= 8u ? 8u : (swa_need <= 18u ? 18u : ((swa_need + 3u) & ~3u)));
   const uint32_t glob_ch = !g->n_global ? 0u : ((glob_need + 7u) & ~7u);
   const uint64_t cap_ch = (f->attn_scratch_bytes / sizeof(float)) / ((uint64_t)g->n_heads * 130ull);
-  const bool use_graph = !f->graphs_off && !g_osmos_calib_tap && !n_spans && !f->probe && !f->tap && f->pf.on < 2 &&
+  const bool use_graph = !f->graphs_off && !(read && f->npu) && !g_osmos_calib_tap && !n_spans && !f->probe &&
+                         !f->tap && f->pf.on < 2 &&
                          n <= MG_GRAPH_MAX_TOK && max_len >= 1u && max_len <= 16u && kept == n &&
                          (!g->n_global || f->kv_type != MG_KV_Q8_0) &&
                          (!g->n_swa || (uint64_t)n * swa_ch <= cap_ch) &&
@@ -335,7 +338,7 @@ static bool step_impl(MgForward *f, MgSeq *const *seqs, const uint32_t *lens, ui
       {
         if (hipStreamBeginCapture((hipStream_t)f->st, hipStreamCaptureModeThreadLocal) == hipSuccess)
         {
-          ok = launches(f, run, runs, n, kept, NULL, 0, &gs);
+          ok = launches(f, run, runs, n, kept, NULL, 0, false, &gs);
           hipGraph_t gr = NULL;
           const hipError_t eend = hipStreamEndCapture((hipStream_t)f->st, &gr);
           hipGraphExec_t ge = NULL;
@@ -365,7 +368,7 @@ static bool step_impl(MgForward *f, MgSeq *const *seqs, const uint32_t *lens, ui
   }
 #endif
   if (!graphed)
-    ok = ok && launches(f, run, runs, n, kept, spans, n_spans, NULL);
+    ok = ok && launches(f, run, runs, n, kept, spans, n_spans, read, NULL);
   const bool drained = gpu_stream_wait(f->wait_ev, f->st, n <= MG_SPIN_WAIT_TOKENS);
   if (drained)
     f->st_busy = false;
@@ -389,8 +392,10 @@ static bool step_impl(MgForward *f, MgSeq *const *seqs, const uint32_t *lens, ui
     }
     else
       f->ovf.owed = true;
-    return osmos_fail(err, "%s", over ? "mg: activation past f16 range (step refused)"
-                                      : "mg: GPU call failed in step (sequences refused until load)");
+    const char *nerr = f->npu ? npu_dense_err(f->npu) : "";
+    return osmos_fail(err, "%s", over     ? "mg: activation past f16 range (step refused)"
+                                 : nerr[0] ? nerr
+                                           : "mg: GPU call failed in step (sequences refused until load)");
   }
   if (f->pf.on > 0)
   {
@@ -415,13 +420,19 @@ static bool step_impl(MgForward *f, MgSeq *const *seqs, const uint32_t *lens, ui
 bool mg_step_runs(MgForward *f, MgSeq *const *seqs, const uint32_t *lens, uint32_t runs, const int32_t *tokens,
                   char err[OSMOS_ERR])
 {
-  return step_impl(f, seqs, lens, runs, tokens, NULL, 0, 0, err);
+  return step_impl(f, seqs, lens, runs, tokens, NULL, 0, 0, false, err);
 }
 
 bool mg_step_spans(MgForward *f, MgSeq *const *seqs, const uint32_t *lens, uint32_t runs, const int32_t *tokens,
                    const MgSpan *spans, uint32_t n_spans, char err[OSMOS_ERR])
 {
-  return step_impl(f, seqs, lens, runs, tokens, spans, n_spans, 0, err);
+  return step_impl(f, seqs, lens, runs, tokens, spans, n_spans, 0, false, err);
+}
+
+bool mg_step_mode(MgForward *f, MgSeq *const *seqs, const uint32_t *lens, uint32_t runs, const int32_t *tokens,
+                  const MgSpan *spans, uint32_t n_spans, bool read, char err[OSMOS_ERR])
+{
+  return step_impl(f, seqs, lens, runs, tokens, spans, n_spans, 0, read, err);
 }
 
 bool mg_step(MgForward *f, MgSeq *s, const int32_t *tokens, uint32_t n, uint32_t rows, char err[OSMOS_ERR])
@@ -438,7 +449,7 @@ bool mg_step(MgForward *f, MgSeq *s, const int32_t *tokens, uint32_t n, uint32_t
   const uint32_t V = (uint32_t)f->w->geo.n_vocab;
   if (!kept_ensure_pin_logits(&f->bufs, f->ledger, &f->pin_logits, &f->fixed_bytes, f->logit_rows, V, err))
     return false;
-  if (!step_impl(f, &s, &n, 1, tokens, NULL, 0, n - rows, err))
+  if (!step_impl(f, &s, &n, 1, tokens, NULL, 0, n - rows, false, err))
     return false;
   return kept_copy_host_logits(f->pin_logits, f->logits, rows, V, err);
 }

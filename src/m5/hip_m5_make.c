@@ -313,7 +313,77 @@ static uint64_t compute_identity(const M5Forward *f)
   }
   if (f->ad.dev_rows)
     h = fnv_u64(f->ad.identity, h);
+  if (f->npu)
+    h = fnv_u64(npu_dense_identity_tag(npu_dense_share(f->npu)), h);
   return h;
+}
+
+static void m5_npu_track(uint32_t rows, uint32_t cols, float share, uint32_t *max_k, uint32_t *max_n,
+                         uint64_t *max_w)
+{
+  if ((cols % NPU_DENSE_K_STEP) != 0u)
+    return;
+  const uint32_t nc = npu_dense_cols(rows, share);
+  if (!nc)
+    return;
+  if (cols > *max_k)
+    *max_k = cols;
+  if (nc > *max_n)
+    *max_n = nc;
+  const uint64_t we = (uint64_t)nc * (uint64_t)cols;
+  if (we > *max_w)
+    *max_w = we;
+}
+
+static bool m5_npu_make(M5Forward *f, const M5Options *o, char *err)
+{
+  if (o->npu_share != 0.0f && !npu_dense_share_ok(o->npu_share))
+    return osmos_fail(err, "m5: invalid npu_share %g (must be 0 or in (0, 1])", (double)o->npu_share);
+  const float share = o->npu_share == 0.0f ? NPU_DENSE_DEFAULT_SHARE : o->npu_share;
+  const M5Geometry *g = &f->w->geo;
+  const uint32_t D = (uint32_t)g->n_embd;
+  const uint32_t HV = (uint32_t)(g->gdp_v_heads * g->gdp_v_dim);
+  const uint32_t HQD = (uint32_t)(g->n_heads * g->head_dim);
+  const uint32_t IHD = (uint32_t)(g->ix_heads * g->ix_dim);
+  const uint32_t FF = g->n_dense ? (uint32_t)g->n_ff : 0u;
+  const uint32_t sh = g->n_moe ? (uint32_t)(g->ff_exp * g->n_shared) : 0u;
+  const uint32_t lat = g->n_moe ? (uint32_t)g->latent_dim : 0u;
+  uint32_t max_k = 0, max_n = 0;
+  uint64_t max_w = 0;
+  if (g->n_gdp)
+  {
+    m5_npu_track(f->d_conv, D, share, &max_k, &max_n, &max_w);
+    m5_npu_track(HV, D, share, &max_k, &max_n, &max_w);
+    m5_npu_track(D, HV, share, &max_k, &max_n, &max_w);
+  }
+  if (g->n_dsa)
+  {
+    m5_npu_track(HQD, D, share, &max_k, &max_n, &max_w);
+    m5_npu_track(IHD, D, share, &max_k, &max_n, &max_w);
+    m5_npu_track(D, HQD, share, &max_k, &max_n, &max_w);
+  }
+  if (FF)
+  {
+    m5_npu_track(FF, D, share, &max_k, &max_n, &max_w);
+    m5_npu_track(D, FF, share, &max_k, &max_n, &max_w);
+  }
+  if (sh)
+  {
+    m5_npu_track(sh, D, share, &max_k, &max_n, &max_w);
+    m5_npu_track(D, sh, share, &max_k, &max_n, &max_w);
+  }
+  if (lat)
+  {
+    m5_npu_track(lat, D, share, &max_k, &max_n, &max_w);
+    m5_npu_track(D, lat, share, &max_k, &max_n, &max_w);
+  }
+  if (!max_n || !max_k || !max_w)
+    return osmos_fail(err, "m5: no eligible dense projections for NPU share %g", (double)share);
+  char nerr[OSMOS_ERR] = "";
+  if (!(f->npu = npu_dense_create(f->ledger, o->npu, f->max_tokens, max_k, max_w, max_n, share, nerr)) ||
+      !npu_dense_register(f->npu, f->scratch, f->scratch_bytes, nerr))
+    return osmos_fail(err, "m5: %s", nerr[0] ? nerr : "NPU init failed");
+  return true;
 }
 
 void m5_stage_destroy_body(M5Forward *f)
@@ -322,6 +392,7 @@ void m5_stage_destroy_body(M5Forward *f)
     return;
   if (f->st)
     (void)gpu_stream_drain(f->st);
+  npu_dense_destroy(f->npu), f->npu = NULL;
   cpu_lane_destroy(f->cpu);
   f->cpu = NULL;
   free(f->cpu_x), free(f->cpu_w), free(f->cpu_e), free(f->cpu_slot);
@@ -381,6 +452,10 @@ M5Forward *m5_forward_create_with(const M5Weights *w, const M5Options *o, char e
     return NULL;
   if (o->int4 && o->no_int8)
     return osmos_fail(err, "m5: --int4 cannot be combined with --no-int8"), NULL;
+  if (o->npu && o->int4)
+    return osmos_fail(err, "m5: --int4 cannot be combined with NPU offload"), NULL;
+  if (o->npu && o->n_devices >= 2u)
+    return osmos_fail(err, "m5: NPU offload requires a single GPU"), NULL;
   if (o->adapter && (o->adapter->n_embd != g->n_embd || o->adapter->n_layers != g->n_layers))
     return osmos_fail(err, "m5: an adapter made for other weights"), NULL;
 
@@ -420,12 +495,12 @@ M5Forward *m5_forward_create_with(const M5Weights *w, const M5Options *o, char e
   bool ok = (hipStreamCreateWithFlags((hipStream_t *)&f->st, 0) == hipSuccess ||
              osmos_fail(err, "m5: stream not created")) &&
             ((f->wait_ev = gpu_event_create()) != NULL || osmos_fail(err, "m5: wait event not created")) &&
-            m5_resident_load(f, err) && m5_bufs_make(f, kvt, err);
+            m5_resident_load(f, err) && m5_bufs_make(f, kvt, err) && (!o->npu || m5_npu_make(f, o, err));
   if (ok)
   {
     const uint64_t raw_fixed = gpu_table_bytes_dq(w->model, f->dev, f->in_joint, f->dq_m) +
                                (w->overlay ? gpu_table_bytes_dq(w->overlay, f->ov_dev, f->in_joint_ov, f->dq_ov) : 0) +
-                               f->repack_extra + f->bufs.bytes;
+                               f->repack_extra + f->bufs.bytes + npu_dense_bytes(f->npu);
     f->fixed_bytes = (uint64_t)((int64_t)raw_fixed + f->w4_dense_delta);
   }
   if (ok && n_stages > 1u)
@@ -712,4 +787,15 @@ void m5_forward_streamed(const M5Forward *f, uint64_t *streamed, uint64_t *guess
     *guessed = gu;
   if (guess_read)
     *guess_read = gr;
+}
+
+void m5_forward_npu_stats(const M5Forward *f, uint64_t *calls, uint64_t *dispatches, double *wait_us)
+{
+  const NpuDenseStats st = npu_dense_stats(f ? f->npu : NULL);
+  if (calls)
+    *calls = st.calls;
+  if (dispatches)
+    *dispatches = st.dispatches;
+  if (wait_us)
+    *wait_us = st.wait_us;
 }

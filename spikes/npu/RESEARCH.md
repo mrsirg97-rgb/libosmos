@@ -454,3 +454,46 @@ To evaluate whether GPU and XDNA 2 can produce literally identical IEEE-754 bits
   - Speed (`lfm3_run`, 4 interleaved rounds, 8,192 tokens, step 4,096): GPU mean `7,038 tok/s` (`1.164 s`) -> **GPU+NPU mean `7,118 tok/s` (`1.151 s`, peak `7,163.8 tok/s`, +1.1% to +2.7%)**, decode unchanged (`94.87` vs `94.38 tok/s`).
   - Quality (2,047 real tokens): GPU ppl `9.79934` vs NPU ppl `9.80190` (**dPPL +0.0262%**, **mean KL 0.000122**, **99.41% top-1 agreement**, **64/64 identical greedy tokens `f2f7e07a961d3bd0`**).
   - Live E2E `test_npu_live_gpu` + `osmos-serve --npu`: **0 differing bits** across repeatability, split `130+170`, split `37+263`, batch `S=2`, and suballocated `max_tokens=128` (`128+128+44`), with 0 ledger leaks.
+
+## 0.41.0: Universal shape-agnostic 2D-ATB XDNA 2 dense GEMM engine (`NpuDense`)
+
+### 1. Why prior NPU kernels plateaued (and how 2D-ATB breaks the ceiling)
+0.7.0 / 0.21.0 hardcoded one xclbin per `(model, shape, quant)` with on-core dequantization (`1.1 Gvalues/s/core`) and 1D column streams (`A` broadcast over 1 column), capping dense throughput at `8.73 TFLOP/s` (`+1.1%` on `osmos1.7b Q8_0` only) and `~9.5 TFLOP/s` on MoE.
+- **Single universal dynamic-shape 2D-ATB v3 `bfp16ebs8 -> bf16-acc` contiguous bf16-drain kernel (`spikes/npu/atb/atb_bfp16.{cc,py}`, `tools/npu/build.sh atb`):**
+  - 4x8 AIE2P array (32 cores) with true 2D broadcast: `A` (`M_WAVE=512 = 4x128`, `ROWS`-outer) broadcasts horizontally across all 8 columns; `B` (`N_WAVE=1024 = 8x128`) broadcasts vertically down all 4 rows; `K_STEP=64`; `aie::rounding_mode::conv_even`.
+  - **v3 silicon breakthroughs over v2 (`15.7–29.4 TF` → `27.5–33.0 TF` in normal `default` power mode):**
+    - Zero-copy `bf16` `C` drain (`C2 depth=1` → `C3 depth=2` MemTile) halves `C` output bytes (`1.0 MiB/wave` vs `2.0 MiB/wave` F32) and unlocks Strix Halo's **full-duplex `79.1 GB/s`** L3 Shim R+W path instead of `v2`'s serialized `~38 us/wave` F32 drain stall (`+75.5%` on `K=1024`, `+44–49%` on `K=2048`, `+18–19%` on `K=5120`).
+    - `nw`-outer, `mw`-inner loop with contiguous `g = nw * m_waves + mw` `C` drain keeps each `1024`-col `W` wave hot in Strix Halo's 32 MB MALL across `M`-waves while avoiding strided DRAM page misses.
+    - Eliminates `atb_zero_c` via `atb_mac_first` (`.mul()` on `k=0`), sets rounding mode once at startup (`atb_init_rnd`), and enables `AIE_LOOP_GPR_REALLOC` (`38.23 TF` pure 32-core ceiling at `K=64`).
+  - Dynamic `(m_waves, k_steps, n_waves)` BD programming emitted at runtime in pure C++17 (`src/npu/npu_atb_txn.{h,cpp}`, `src/npu/atb_bfp16_dispatch.inc`, vendored Apache-2.0 `TxnEncoding.h`) — zero Python/MLIR/LLVM runtime deps, one `139.6 KB` `atb-bfp16/final.xclbin` (`11.8 KB` gzipped tarball) serves every shape and quant format in a single contiguous NPU dispatch per matrix.
+  - **Measured silicon ceiling (`Power Mode: default`):** **`32.99 TFLOP/s`** solo (`2048x5120->18432`, `96.3%` of Strix Halo's `56.5 GB/s` 8-col read ceiling), `31.82 TF` (`4096x2048->3072`), `31.57 TF` (`4096x2048->7168`), `27.53 TF` (`4096x1024->7168` at `72.2 GB/s` full-duplex). (L2-stationary `A` `K_STEP=128` spike proved `35.24 TF` / `40.06 TF` marginal on fixed `K <= 2560`; `bfp16ebs8-C` was rejected after simulation showed `5.1–6.6%` error on heavy-tailed LLM outliers vs `1.3–1.9%` for `bf16-C`.)
+- **Format-agnostic GPU `stream-W` packer & LDS-coalesced `bf16->f32` unpacker (`kernels/npu_atb_pack.hip`):**
+  - Packs F32 or tiled `x16` activations (`ROWS`-outer) and ANY of the 29 `quant::Type`s (plus `QTYPE_F16` and native `Fq4Mat` wide/packed via `fq4_layout.h`) on GPU directly into 2D-ATB `bfp16ebs8` dma-buf scratch (`0.05–0.33 ms` at 40 CUs) — zero permanent extra weight RAM and 100% `OsmosLedger`-tracked scratch (~20–144 MiB).
+  - Unpacks contiguous `bf16` `c_buf[0..1]` into strided F32 `y` via a zero-bank-conflict 4 KiB LDS tile kernel (`16x128` tiles, 100% coalesced 4 KiB reads and 512 B/row writes, `40–250 us`), overlapping `c_buf[0]` unpack with `NPU[1]` on paired projections (`gate+up`) and eliminating external scratch dma-buf pinning.
+  - Running `pack_a` + `pack_w` on the caller stream immediately before `gpu_fn` eliminates cross-stream event latency and prevents `mm_tokens_x16` from starving the packer of CUs; `gpu_r == 0` (`share=1.0`) skips `mm_x16_whole`.
+- **Strict floor partition (`npu_dense_cols` in `include/osmos/npu/npu_dense.h`):**
+  - Static `floor((rows * share + 1e-3) / 1024) * 1024` guarantees `nc / rows <= share` (never over-assigning 50% on `rows=2048` at `share=0.40`, or 89% on `rows=1152` at `share=0.50`), pure function of `(rows, share)` independent of `n`, prompt split, or batch size.
+  - `--npu-share` extended to `(0, 1.0]` (`OSMOS_NPU_SHARE_DENSE = 0.50f`) for both peak hybrid throughput and low-wattage 100%-NPU operation (`45–70 W`).
+
+### 2. Integrated families & E2E verification
+Wired across four families/subsystems: `lfm3` (`osmos1.7b`), `mg` (`Muse-Glimmer-1.5` 30B INT4-Q4_K, keeping native W4A8 `fq4` on GPU tail + decode), `m5` (`NemoChonk-Nano 95B`), and `vision` (`OsmosVision`: Pixtral, Qwen3-VL, and Muse ViT, keeping dual-part `x16+x16_lo` `vit_down_residual` / `ffn_down_hi` on GPU for deep-ViT outlier precision).
+- **Determinism & guarantees (`test_npu_dense_gpu`, `bench_npu_410.py`):** 0-ULP repeatability, arbitrary prompt split invariance, concurrent batch invariance, `drafted == plain` (verified with DFlash2 on `lfm3-q4` and `mg`, inline MTP on `m5`), decode 100% NPU-free (0% decode regression), 0 ledger leaks, full host ASan/LSan/UBSan clean, `NPU=0` stub clean.
+- **Full-model Perplexity & KL (`ekld` on real English `calib16k-text.txt`, `READ=1`):**
+  - `osmos1.7b Q8_0` (1023 tok): GPU `NLL 2.86499` | `share=0.40` `mean KL 0.00034` (`top-1 98.92%`) | `share=1.00` `mean KL 0.00172` (`top-1 98.14%`)
+  - `osmos1.7b Q4_0` (1023 tok): GPU `NLL 3.24741` | `share=0.40` `mean KL 0.00290` (`top-1 98.14%`) | `share=1.00` `mean KL 0.00366` (`top-1 96.29%`)
+  - `Muse-Glimmer-1.5 Q4_K` (1023 tok): GPU `NLL 1.81120` | `share=0.50` `mean KL 0.00416` (`top-1 97.26%`) | `share=1.00` `mean KL 0.00571` (`top-1 95.80%`)
+  - `NemoChonk-Nano 95B --q8-dense` (511 tok): GPU `NLL 2.10379` | `share=0.40` `mean KL 0.00435` (`top-1 96.09%`) | `share=1.00` `mean KL 0.00519` (`top-1 94.13%`)
+  - Vision Pearson corr vs GPU (`share=0.40`): Pixtral `0.9975`, Qwen3-VL `0.9995`, Muse ViT-G/14 `0.99991` (real `quads.jpg`, `0.9966` on `32x32` synthetic) — identical to v2 to 6 decimal places.
+
+### 3. Real E2E Performance & Power (`v3`, `140W performance`, cold prefill `--no-slots`)
+| Model / Workload | Profile | GPU-only | Best Split (`share`) | Speedup | Energy (`mJ/t` or `J/img`) | `share=1.0` (Power Mode) |
+| --- | --- | --- | --- | --- | --- | --- |
+| `Muse-Glimmer-1.5` (30B Q4_K, 2K PP) | 140W | 687.0 t/s (130.4W) | **868.0 t/s** (`0.50`, 125.6W) | **1.26x** | `189.8 -> 144.8` (**-23.7%**) | 512.3 t/s @ **69.7W** (`136.1 mJ/t`, -28.3%) |
+| `NemoChonk-Nano` (95B `--q8-dense`, 2K PP) | 140W | 1752.5 t/s (114.9W) | **1917.9 t/s** (`0.50`, 106.1W) | **1.09x** | `65.6 -> 55.4` (**-15.5%**) | 1557.7 t/s @ **91.3W** (`58.6 mJ/t`) |
+| `osmos1.7b-Q4_0-QAT` (4K PP) | 140W | 8248.8 t/s (96.6W) | 8228.3 t/s (`0.60`, 95.2W) | 1.00x | `11.7 -> 11.6` (-0.9%) | 5739.1 t/s @ **73.1W** |
+| `osmos1.7b-Q8_0` (4K PP) | 140W | 8860.1 t/s (76.5W) | 8527.2 t/s (`0.60`, 87.1W) | 0.96x* | `8.6 -> 10.2` | 5793.5 t/s @ **67.5W** |
+| `vision:pixtral-m5` (32x32 / 48x48) | 140W | 340.1 / 696.4 ms | **257.8 / 512.8 ms** (`0.50`) | **1.32x / 1.36x** | `-28.3% / -23.4%` | **303.1 / 637.7 ms** @ **71.2 / 85.2W** (beats GPU) |
+| `vision:muse-vit` (32x32 / 48x48) | 140W | 298.8 / 619.1 ms | **267.0 / 555.6 ms** (`0.45 / 0.50`) | **1.12x / 1.11x** | `+8.2% / -6.8%` | 324.3 / 668.3 ms @ **83.1 / 95.4W** |
+| `vision:qwen3vl` (32x32 / 48x48) | 140W | 70.7 / 184.6 ms | **69.0 / 173.5 ms** (`0.45 / 0.40`) | **1.02x / 1.06x** | `-0.2% / +14.1%` | 101.9 / 220.8 ms @ **60.1 / 74.2W** |
+
+*Note on `osmos1.7b-Q8_0` at 140W (`0.96x`): GPU-only draws only 76.5W (far below the 140W PPT cap) and runs fused `mm_tokens_swiglu_x16` (zero intermediate F32 `ga`/`up` DRAM writes); splitting `gate+up` across GPU+NPU must materialize F32 `ga`/`up` (`252 MB/layer`) and run `ops_swiglu_x16`. On `Muse-Glimmer-1.5`, `140W + NPU` hits **`868.0 t/s` (`1.26x`) at `-23.7%` energy/token**.

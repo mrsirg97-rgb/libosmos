@@ -309,11 +309,6 @@ def q5k_dense_ask(m, a):
     """--q5k-dense / --q8-dense / --calib validation before anything is fetched."""
     if a.q5k_dense and a.q8_dense:
         raise SystemExit("--q5k-dense / --q8-dense: mutually exclusive - pick one")
-    if a.npu and a.q5k_dense:
-        for pid in a.packs:
-            if m["packs"][pid].get("npu") == "npu-lfm3":
-                raise SystemExit(
-                    f"--q5k-dense --npu {pid}: NPU dense kernels require Q8_0 weights - drop --q5k-dense or --npu")
     if a.calib is not None:
         if not a.calib:
             raise SystemExit("--calib: path cannot be empty")

@@ -26,6 +26,7 @@
 #include "osmos/mem/ledger_hip.h"
 #include "osmos/mg/forward.h"
 #include "osmos/model/qtype.h"
+#include "osmos/npu/npu_dense.h"
 #include "osmos/q4x/dflash.h"
 #include "osmos/run/adapter_gpu.h"
 #include "osmos/run/gpu.h"
@@ -181,6 +182,10 @@ struct MgForward
     double part_s[MG_PARTS];
   } pf;
 
+  /* Optional XDNA 2 universal dense 2D-ATB GEMM engine */
+  NpuDense *npu;
+  bool want_npu;
+
   GpuBufs bufs;
 };
 
@@ -304,17 +309,17 @@ bool mg_bufs_make(MgForward *f, const Q4xDflashGeometry *df_gw, uint64_t df_scra
 /* hip_mg_mat.c */
 bool mg_mm_takes(const MgForward *f, const GgufTensor *t, uint32_t rows, uint32_t cols);
 bool mg_mat_fq4_or_fb(MgForward *f, const GgufTensor *t, uint32_t rows, uint32_t cols, const float *x,
-                      const Fq4Act *act, const W4a4Act *w4, uint32_t n, float *y, bool *x16_ready);
+                      const Fq4Act *act, const W4a4Act *w4, uint32_t n, float *y, bool read, bool *x16_ready);
 bool mg_mat_pair_or_fb(MgForward *f, const GgufTensor *t0, uint32_t r0, float *y0, const GgufTensor *t1, uint32_t r1,
                        float *y1, uint32_t cols, const float *x, const Fq4Act *act, const W4a4Act *w4, uint32_t n,
-                       bool *x16_ready);
+                       bool read, bool *x16_ready);
 bool mg_seen(MgForward *f, const char *step, int layer, void *dev, uint64_t n, bool ints);
 
 /* hip_mg_mat.c: the adapter's direction(s) taken out of n rows a site wrote (true, nothing queued, without an adapter) */
 bool mg_adapt(MgForward *f, OsmosAdapterSite site, int layer, float *y, uint32_t n);
 
 /* hip_mg_layer.c */
-bool mg_layer(MgForward *f, const MgRun *run, uint32_t runs, uint32_t n, int l, bool fuse_out, bool head_x16,
+bool mg_layer(MgForward *f, const MgRun *run, uint32_t runs, uint32_t n, int l, bool read, bool fuse_out, bool head_x16,
               const MgGraphShape *gs, bool *tap_done);
 
 /* hip_mg_seq.c */

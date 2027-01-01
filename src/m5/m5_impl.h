@@ -29,6 +29,7 @@
 #include "osmos/mem/tier.h"
 #include "osmos/model/moe_route.h"
 #include "osmos/model/qtype.h"
+#include "osmos/npu/npu_dense.h"
 #include "osmos/run/adapter_gpu.h"
 #include "osmos/run/gpu.h"
 
@@ -300,6 +301,9 @@ struct M5Forward
   CpuLaneExpert *cpu_e;
   M5CpuGpuTab *cpu_tab_h, *cpu_tab_d;
   uint8_t *cpu_slot; /* [n_moe_slots]: true iff slot supports CPU Q8 and has >= 1 Tier-1 RAM expert */
+
+  /* Optional XDNA 2 universal dense 2D-ATB GEMM engine (primary single-GPU prompt reads only) */
+  NpuDense *npu;
 };
 
 struct M5Seq

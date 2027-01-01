@@ -1826,7 +1826,8 @@ class SlotsZero(Served, unittest.TestCase):
 
 class Npu(Served, unittest.TestCase):
     """osmos.json's npu (the NPU's kernels' directory) and npu_share: osmos-serve's --npu and --npu-share (0.7.0:
-    forward_npu); a share in (0, 1) alone, the directory a string, the share nothing without it"""
+    forward_npu, 0.41.0: universal dense ATB up to 1.0); a share in (0, 1] alone, the directory a string, the share
+    nothing without it"""
     model = MODEL
     settings = {"npu": "/opt/osmos/npu", "npu_share": 0.15}
 
@@ -1849,9 +1850,30 @@ class Npu(Served, unittest.TestCase):
 
     def test_1_refused(self):
         self.refused({"npu": "/opt/osmos/npu", "npu_share": 1.5}, "npu_share")
+        self.refused({"npu": "/opt/osmos/npu", "npu_share": 1.01}, "npu_share")
         self.refused({"npu": "/opt/osmos/npu", "npu_share": 0}, "npu_share")
         self.refused({"npu": 7}, "npu")
         self.refused({"npu_share": 0.15}, "npu_share")
+
+    @unittest.skipUnless(os.path.exists(MODEL), "no UD-IQ1_M first shard (the tokenizer's)")
+    def test_2_share_one_accepted(self):
+        d = tracked_tmpdir("osmos_npu_one_")
+        cfg = os.path.join(d, "osmos.json")
+        with open(cfg, "w") as f:
+            json.dump({"pack": "test", "model": MODEL, "max_context": 4096, "no_guess": True,
+                       "npu": "/opt/osmos/npu", "npu_share": 1.0}, f)
+        proc, _ = start_api(cfg, d)
+        try:
+            for _ in range(100):
+                if os.path.exists(os.path.join(d, "log")):
+                    break
+                time.sleep(0.02)
+            with open(os.path.join(d, "log")) as lf:
+                argv = lf.read().splitlines()[0].split()
+            self.assertEqual(argv[argv.index("--npu") + 1], "/opt/osmos/npu")
+            self.assertEqual(float(argv[argv.index("--npu-share") + 1]), 1.0)
+        finally:
+            stop_api(proc)
 
 
 class Recur(Served, unittest.TestCase):

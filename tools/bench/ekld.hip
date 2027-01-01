@@ -55,6 +55,11 @@ int main(int argc, char** argv) {
   if (const char* s = std::getenv("ADAPTER_RANK")) o.adapter_rank = (uint32_t) std::strtoul(s, nullptr, 10);
   o.adapter_layers = std::getenv("ADAPTER_LAYERS");
   o.drafter = std::getenv("DRAFTER");  // (not run: its build keeps more rows, a prompt's step past 64 tokens)
+  o.npu = std::getenv("NPU");
+  if (const char* s = std::getenv("NPU_SHARE")) o.npu_share = std::strtof(s, nullptr);
+  if (const char* s = std::getenv("DENSE_QUANT")) {
+    CHECK(osmos_dq_parse(s, &o.dense_quant));
+  }
   if (facts.streams)  // (a family resident whole takes no budget)
     o.budget = (uint64_t) (std::getenv("BUDGET_GIB") ? std::atof(std::getenv("BUDGET_GIB")) : 60.0) * (1ull << 30);
   Osmos* e = osmos_create(m, &o, err);

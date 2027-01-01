@@ -497,7 +497,8 @@ static bool shared_run(M5Forward *f, const M5MoeTensors *mt, uint32_t n, bool re
     return mv_strided_crelu2(sut, m5_dev(f, mt->sh_up), sh, D, x_ffn, D, n, g->clamp_scale, f->sh_a, sh, f->st) &&
            m5_mat(f, mt->sh_down, D, sh, f->sh_a, n, out_sh, false);
   const bool sh_dn_side = read && n <= f->x16_tokens && m5_mm_known(sdt) && mm_fits(sdt, D, sh);
-  const bool sh_fused = on_ffn && sh_dn_side && n > MM_BATCH_TOKENS && !f->probe && mm_clamped_relu2_x16_ok(sut, sh, D);
+  const bool sh_fused =
+      !f->npu && on_ffn && sh_dn_side && n > MM_BATCH_TOKENS && !f->probe && mm_clamped_relu2_x16_ok(sut, sh, D);
   if (sh_fused)
     return mm_tokens_clamped_relu2_x16(sut, m5_dev(f, mt->sh_up), sh, D, f->h_out, n, g->clamp_scale, f->sh_u,
                                        f->overflow, f->st) &&
@@ -582,10 +583,10 @@ bool m5_moe_run(M5Forward *f, const M5MoeTensors *mt, const float *router_bias, 
     ok = ok && routed_run(f, mt, router_bias, moe_slot, layer_id, n, read, f->logit_r, f->rin, apf, &sidx);
   }
   const Q4xX16 s_rn = {f->x16_moe, f->overflow, lat, 0};
+  bool up_ready = up_mm;
   return ok &&
          m5_gather_sum_rms(f->eg_y, sidx, K, n, lat, lat_norm, g->rms_eps, up_mm ? NULL : f->rnorm,
                            up_mm ? &s_rn : NULL, f->st) &&
-         (up_mm ? mm_tokens_x16(lut, m5_dev(f, mt->lat_up), D, out_moe, D, NULL, 0, NULL, 0, lat, f->x16_moe, n, f->st)
-                : m5_mat(f, mt->lat_up, D, lat, f->rnorm, n, out_moe, read)) &&
+         m5_mat_on(f, mt->lat_up, D, out_moe, f->rnorm, lat, n, read, &up_ready) &&
          m5_seen(f, "moe_out", layer_id, out_moe, (uint64_t)n * D, false);
 }

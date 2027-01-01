@@ -21,6 +21,7 @@
 #include "osmos/gpu/w4a4.h"
 #include "osmos/err.h"
 #include "osmos/mem/kv_pool.h"
+#include "osmos/npu/npu_dense.h"
 #include "osmos/run/engine.h"
 #include "osmos/run/fit.h"
 #include "osmos/run/gpu.h"
@@ -661,6 +662,8 @@ static void test_cli(void)
   assert(serve_cli_parse((int)(sizeof ok8 / sizeof *ok8), ok8, &a, err) && a.draft_widths && !a.no_draft_widths);
   char *ok9[] = {"osmos-serve", "--model", "/tmp/m.gguf", "--no-draft-widths", "--drafter", "/tmp/df.gguf", "--draft-max", "8"};
   assert(serve_cli_parse((int)(sizeof ok9 / sizeof *ok9), ok9, &a, err) && !a.draft_widths && a.no_draft_widths);
+  char *ok10[] = {"osmos-serve", "--model", "/tmp/m.gguf", "--npu", "/n", "--npu-share", "1.0"};
+  assert(serve_cli_parse((int)(sizeof ok10 / sizeof *ok10), ok10, &a, err) && a.npu_share == 1.0f);
   assert(w4a4_mat_bytes(16, 32) == W4A4_SUBTILE_BYTES && w4a4_mat_bytes(6656, 19968) == (6656ull / 16) * (19968ull / 32) * 288ull);
   assert(w4a4_mat_bytes(15, 32) == 0 && w4a4_mat_bytes(16, 48) == 0 && w4a4_mat_bytes(0, 32) == 0);
   assert(w4a4_act_q_bytes(4, 96) == 4 * 48 && w4a4_act_sx_bytes(4, 96) == 4 * 3 * sizeof(float));
@@ -671,7 +674,7 @@ static void test_cli(void)
       {"osmos-serve", "--model=", NULL},
       {"osmos-serve", "--model", "/tmp/m.gguf", "--draft-cum", "1e-50", NULL},
       {"osmos-serve", "--model", "/tmp/m.gguf", "--recur", "/r", "--recur-passes", "2", "--recur-cd=1e-50"},
-      {"osmos-serve", "--model", "/tmp/m.gguf", "--npu", "/n", "--npu-share", "0.99999999", NULL},
+      {"osmos-serve", "--model", "/tmp/m.gguf", "--npu", "/n", "--npu-share", "1.000001", NULL},
       {"osmos-serve", "--model", "/tmp/m.gguf", "--npu", "/n", "--npu-share", "1e-50", NULL},
       {"osmos-serve", "--model", "/tmp/m.gguf", "--recur", "/r", "--recur-passes", "9", NULL},
       {"osmos-serve", "--model", "/tmp/m.gguf", "--keep", "16", NULL},
@@ -832,13 +835,24 @@ static void test_fit_hint(void)
   snprintf(sym_dir_slash, sizeof sym_dir_slash, "%s/sym_cache/", root);
   assert(!serve_fit_hint_path(p2, sizeof p2, sym_dir_slash, "GPU-A|gfx1151|128G", &f1, &o, 2, NULL, 0));
   uint64_t vid = 123;
-  assert(serve_vision_id(NULL, 0, NULL, &vid) && vid == 0);
+  assert(serve_vision_id(NULL, 0, NULL, 0, &vid) && vid == 0);
+  /* the NPU's image rows are not the GPU's: a saved state made with one never loads under the other */
+  {
+    const uint64_t npu = npu_dense_identity_tag(NPU_DENSE_DEFAULT_SHARE);
+    const float alt_share = NPU_DENSE_DEFAULT_SHARE < 0.75f ? NPU_DENSE_DEFAULT_SHARE + 0.10f
+                                                            : NPU_DENSE_DEFAULT_SHARE - 0.10f;
+    uint64_t gpu_id = 0, npu_id = 0, npu_again = 0, alt_id = 0;
+    assert(serve_vision_id(model, 64, NULL, 0, &gpu_id) && serve_vision_id(model, 64, NULL, npu, &npu_id));
+    assert(serve_vision_id(model, 64, NULL, npu, &npu_again));
+    assert(serve_vision_id(model, 64, NULL, npu_dense_identity_tag(alt_share), &alt_id));
+    assert(gpu_id && npu_id != gpu_id && npu_again == npu_id && alt_id != npu_id && alt_id != gpu_id);
+  }
   if (geteuid() != 0)
   {
     char locked_dir[PATH_MAX];
     snprintf(locked_dir, sizeof locked_dir, "%s/locked_rows", root);
     assert(mkdir(locked_dir, 0700) == 0 && chmod(locked_dir, 0000) == 0);
-    assert(!serve_vision_id(NULL, 0, locked_dir, &vid));
+    assert(!serve_vision_id(NULL, 0, locked_dir, 0, &vid));
     assert(chmod(locked_dir, 0700) == 0);
   }
 

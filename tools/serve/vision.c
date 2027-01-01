@@ -12,6 +12,7 @@
 #include "osmos/err.h"
 #include "osmos/mem/ledger.h"
 #include "osmos/model/fnv.h"
+#include "osmos/npu/npu_dense.h"
 #include "osmos/vision/vision.h"
 #include "serve.h"
 
@@ -205,14 +206,14 @@ static void encoder_destroy(void *ctx)
   free(c);
 }
 
-bool images_encoder(ImageSource *src, const char *mmproj, uint32_t *tokens, uint64_t ram_kept, uint32_t embd,
-                    uint64_t *reserved, char err[OSMOS_ERR])
+bool images_encoder(ImageSource *src, const char *mmproj, const char *npu, uint32_t *tokens, uint64_t ram_kept,
+                    uint32_t embd, uint64_t *reserved, char err[OSMOS_ERR])
 {
   Encoder *c = calloc(1, sizeof *c);
   if (!c)
     return osmos_fail(err, "out of memory");
   /* Probe lazily with a safe bounded pixel budget (avoids exceeding MM_X16_ROWS_MAX on 14px projectors for large --vision-tokens) */
-  const OsmosVisionOpts o = {mmproj, 1, 1024ull * 28 * 28, IMAGE_PIXELS_MAX, true};
+  const OsmosVisionOpts o = {mmproj, 1, 1024ull * 28 * 28, IMAGE_PIXELS_MAX, true, npu, NPU_DENSE_DEFAULT_SHARE};
   if (!(c->ledger = ledger_create(ram_kept, err)) || !(c->v = osmos_vision_create(&o, c->ledger, err)))
   {
     ledger_destroy(c->ledger), free(c);

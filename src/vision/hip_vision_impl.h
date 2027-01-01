@@ -9,6 +9,7 @@
 #include "osmos/err.h"
 #include "osmos/gpu/bufs.h"
 #include "osmos/mem/ledger.h"
+#include "osmos/npu/npu_dense.h"
 #include "osmos/vision/mmproj.h"
 #include "osmos/vision/vision.h"
 
@@ -46,6 +47,12 @@ struct OsmosVision
   void *x16, *x16_lo, *q16, *k16, *vt16;
   uint8_t *pin; /* pinned: an image's inputs up, its rows down */
   uint64_t pin_bytes;
+  /* Optional XDNA 2 universal dense 2D-ATB GEMM engine */
+  char *npu_dir;
+  float npu_share;
+  uint32_t npu_max_k, npu_max_n;
+  uint64_t npu_max_w;
+  NpuDense *npu;
 };
 
 static inline uint32_t vision_whole(uint32_t n, uint32_t m) { return (n + m - 1u) / m * m; }
@@ -55,6 +62,10 @@ bool vision_upload_down(OsmosVision *v, const int *fds, const GgufTensor *t, voi
 bool vision_upload_patch(OsmosVision *v, const Mmproj *m, const int *fds, float *tmp, char *err);
 bool vision_tap(OsmosVision *v, float *host, const float *dev, uint64_t bytes, char *err);
 bool vision_layer_taps(OsmosVision *v, const OsmosVisionTaps *taps, uint32_t i, uint32_t n, char *err);
+bool vision_mm_x16(OsmosVision *v, uint32_t type, const void *w, uint32_t rows, float *y, uint32_t cols, const void *x16,
+                   uint32_t n);
+bool vision_mm_pair_x16(OsmosVision *v, uint32_t type, const void *w0, uint32_t r0, float *y0, const void *w1,
+                        uint32_t r1, float *y1, uint32_t cols, const void *x16, uint32_t n);
 
 /* Muse-Glimmer-1.5 GPU hooks (src/vision/hip_vision_muse.c) */
 bool vision_muse_shapes(const OsmosVision *v, const Mmproj *m, char *err);
