@@ -1463,6 +1463,7 @@ static void test_multi_and_round(void)
        (rid=1 has GEN 6 so it always holds k=2 -> row 1 is strictly rid=1's rejected draft while rid=2 is active) */
     Osmos eng_nan = {.apart = true,
                      .block = 2,
+                     .read_delay_us = 20000,
                      .kv_pages = 16,
                      .kv_page_tokens = 512,
                      .inject_rejected_draft_nan = true,
@@ -1837,7 +1838,8 @@ static void test_multi_and_round(void)
         char *said[2];
         for (int steps = 0; steps < 2; steps++)
         {
-          Osmos eng_w = {.apart = true, .block = 4, .next_tok = 7, .draft_toks = {7, 7, 7, 7}, .draft_cnt = 4};
+          Osmos eng_w = {.apart = true, .block = 4, .next_tok = 7,
+                         .draft_toks = {7, 7, 7, 7}, .draft_cnt = 4, .read_delay_us = 20000};
           if (steps)
             eng_w.draft_widths = (DraftWidths){.n = 1, .w = {{8, 100}}, .step = 8, .step_us = 100};
           const char *two = "GEN 40 rid=1 spec=1 5,6,7\nGEN 40 rid=2 spec=1 8,9,10\n";
@@ -1861,7 +1863,8 @@ static void test_multi_and_round(void)
       /* H9 (0.38.7): a lane's forced tokens are rows of the round too: 2 + 3 forced + 4 drafts are 9, 8 with the step */
       for (int steps = 0; steps < 2; steps++)
       {
-        Osmos eng_f = {.apart = true, .block = 4, .next_tok = 7, .draft_toks = {7, 7, 7, 7}, .draft_cnt = 4};
+        Osmos eng_f = {.apart = true, .block = 4, .next_tok = 7,
+                       .draft_toks = {7, 7, 7, 7}, .draft_cnt = 4, .read_delay_us = 20000};
         if (steps)
           eng_f.draft_widths = (DraftWidths){.n = 1, .w = {{8, 100}}, .step = 8, .step_us = 100};
         const char *two = "GEN 40 rid=1 spec=0 think_budget=3 think_close=50 think_force=50,51,52 5,6,7\n"
