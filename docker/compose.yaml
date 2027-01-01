@@ -1,0 +1,21 @@
+# osmos on Strix Halo and Gorgon Halo. settings: .env beside this file (env.example)
+services:
+  osmos:
+    image: ghcr.io/mrsirg97-rgb/osmos:${OSMOS_TAG:-strix}
+    build: {context: .., dockerfile: docker/strix.Dockerfile}
+    restart: unless-stopped
+    init: true
+    devices: [/dev/kfd, /dev/dri]
+    ports: ["${OSMOS_BIND:-127.0.0.1}:${OSMOS_PORT:-8091}:8091"]
+    # one path inside and out: an installed pack names its files by absolute path
+    volumes: ["${OSMOS_MODELS:?set it in .env}:${OSMOS_MODELS}"]
+    environment:
+      OSMOS_MODELS:
+      OSMOS_PACK:
+      OSMOS_OPTIONS:
+      OSMOS_API_KEY:
+      OSMOS_BIND: ${OSMOS_BIND:-127.0.0.1}
+      OSMOS_ALLOW_HOST: osmos ${OSMOS_ALLOW_HOST:-}
+    cap_drop: [ALL]
+    cap_add: [DAC_OVERRIDE]
+    security_opt: ["no-new-privileges:true"]

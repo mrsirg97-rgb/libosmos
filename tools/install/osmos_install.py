@@ -463,7 +463,7 @@ def run():
     if a.upgrade or a.rollback or a.versions or a.prune:
         return versions_mode(a)
     if a.doctor:
-        checks = doctor.run(a.models)
+        checks = doctor.run(a.models, build=not a.no_build)
         for level, why in checks:
             print(f"  {level:4s} {why}")
         fails = sum(level == doctor.FAIL for level, _ in checks)
@@ -513,7 +513,7 @@ def run():
     if not (check(host.gpu()) & check(host.gpu_memory(gpu_need(m, a.packs)))):
         raise SystemExit("not a machine osmos runs on as it is: the lines above say why")
     if a.npu:
-        if not check(host.npu()):
+        if not check(host.npu(build=not a.no_build)):
             raise SystemExit("--npu: no NPU osmos can use here - the line above says why (without --npu the GPU runs it)")
         for pid in a.packs:
             if not m["packs"][pid].get("npu"):

@@ -31,6 +31,8 @@ jobs:
           make -j api && python3 tests/api/test_api.py
       - name: the installer
         run: python3 tools/install/test_install.py
+      - name: the container's start
+        run: python3 docker/test_start.py
       - name: the bench drivers' pack configs
         run: python3 tools/serve/test_drive.py
       - name: the benchmarks' shipped text

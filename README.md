@@ -46,6 +46,8 @@ python3 tools/install/osmos_install.py <pack> --no-build
 ./bin/osmos-api --engine bin/cuda/osmos-serve --config ~/Models/osmos/<pack>
 ```
 
+On Strix Halo or Gorgon Halo you can skip the compiler and ROCm: [docker/](docker/README.md) has a prebuilt container with a Compose file, NPU included.
+
 ### 2. Install a model and start serving
 
 A *pack* is a model paired with the drafter, memory layout, and sampling defaults we actually tested on it. If you're not sure where to start:

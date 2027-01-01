@@ -2597,6 +2597,8 @@ class Npu(unittest.TestCase):
             ok, why = host.npu(devs, libs, h)
             self.assertFalse(ok, why)
             self.assertIn(needle, why)
+        ok, why = host.npu([accel], [lib], os.path.join(root, "none.h"), build=False)  # a prebuilt osmos: no headers
+        self.assertTrue(ok, why)
 
 
 class Gpu(unittest.TestCase):
@@ -2820,6 +2822,15 @@ class Doctor(unittest.TestCase):
         self.assertEqual(clang_lines[0][0], doctor.FAIL)
         self.assertIn((doctor.OK, "the tools: git, make, gcc, hipcc, hf"), checks)
         self.assertEqual(len(calls), 1)
+
+    def test_run_without_a_build_asks_for_no_compiler(self):
+        ok = lambda *a, **kw: (doctor.OK, "ok")  # noqa: E731
+        fakes = {n: ok for n in ("driver", "power", "memory", "tmp", "direct", "ssd", "network")}
+        with mock.patch.multiple(doctor, compiler=lambda: self.fail("asked for a compiler"), **fakes), \
+                mock.patch.object(host, "gpu", lambda: (True, "ok")), \
+                mock.patch.object(host, "gpu_memory", lambda: (True, "ok")), \
+                mock.patch.object(host.shutil, "which", lambda n: "/usr/bin/hf" if n == "hf" else None):
+            self.assertIn((doctor.OK, "the tools: hf"), doctor.run("/models", build=False))
 
 
 class Rig(unittest.TestCase):

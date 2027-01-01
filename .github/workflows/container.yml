@@ -1,0 +1,58 @@
+name: container
+
+# a tag builds and pushes <version>-strix. compose.yaml runs :strix, which moves by hand once that image has run on a
+# Halo (no GPU here): gh workflow run container -f version=<version>
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: the version whose image becomes strix
+        required: true
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE: ghcr.io/${{ github.repository_owner }}/osmos
+  VERSION: ${{ inputs.version || github.ref_name }}
+
+jobs:
+  container:
+    runs-on: ubuntu-latest
+    steps:
+      - name: the registry
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+
+      - uses: actions/checkout@v4
+        if: github.event_name == 'push'
+        with:
+          submodules: true
+
+      - name: free runner disk space
+        if: github.event_name == 'push'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: build and push the version's image
+        if: github.event_name == 'push'
+        run: |
+          set -eu
+          img="$(printf '%s' "$IMAGE" | tr '[:upper:]' '[:lower:]')"
+          v="$(sed -n 's/^#define OSMOS_VERSION "\(.*\)"$/\1/p' include/osmos/version.h)"
+          [ "$VERSION" = "v$v" ] || { echo "container: tag $VERSION is not v$v: not pushed" >&2; exit 1; }
+          docker build -f docker/strix.Dockerfile -t "$img:$v-strix" \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" .
+          docker push "$img:$v-strix"
+
+      - name: the version's image as strix
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          set -eu
+          img="$(printf '%s' "$IMAGE" | tr '[:upper:]' '[:lower:]')"
+          docker buildx imagetools create -t "$img:strix" "$img:${VERSION#v}-strix"
