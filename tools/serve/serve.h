@@ -75,9 +75,10 @@ typedef struct Images
 } Images;
 
 bool images_rows_dir(ImageSource *src, const char *dir, char err[OSMOS_ERR]);
-/* tokens: an image's merged patches at most; 0 in is the projector's own default, told back */
-bool images_encoder(ImageSource *src, const char *mmproj, uint32_t *tokens, uint64_t ram_kept, uint32_t embd,
-                    uint64_t *reserved, char err[OSMOS_ERR]);
+/* tokens: an image's merged patches at most; 0 in is the projector's own default, told back.
+   npu: the dense kernels' directory, or NULL (the GPU alone); the encoder's share is NPU_DENSE_DEFAULT_SHARE */
+bool images_encoder(ImageSource *src, const char *mmproj, const char *npu, uint32_t *tokens, uint64_t ram_kept,
+                    uint32_t embd, uint64_t *reserved, char err[OSMOS_ERR]);
 bool images_give(Images *s, long long rid, uint64_t hash, const char *path, uint32_t embd, OsmosImage *im,
                  char err[OSMOS_ERR]);
 bool images_take(Images *s, long long rid, Gen *g, char err[OSMOS_ERR]);

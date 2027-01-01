@@ -40,6 +40,7 @@ Replaces per-model, per-shape hardcoded dense NPU kernels (`8.73 TFLOP/s` on `os
 
 - **Perplexity & KL (`ekld`, real English, `READ=1`):** `osmos1.7b Q8_0` mean KL `0.00034` (`top-1 98.92%`), `osmos1.7b Q4_0` `0.00290` (`98.14%`), `Muse-Glimmer-1.5 Q4_K` `0.00488` (`97.26%`), `NemoChonk-Nano 95B --q8-dense` `0.00435` (`96.09%`); Vision Pearson corr `0.9975` (Pixtral), `0.9995` (Qwen3-VL), `0.99991` (Muse ViT on real JPEG).
 - **Guarantees & tests:** 0-ULP repeat/split/batch and `drafted == plain` (DFlash2 + inline MTP), zero decode regression, zero `OsmosLedger` leaks; `make tests`, `make asan`, `make NPU=0` stub, `make NPU=1 gpu-build`, `tools/npu/build.sh ... atb`, `test_npu_dense`, `test_npu_dense_gpu`, `test_npu_live_gpu`, `test_npu_pack_gpu`, and `tests.api.test_api.{Version,Npu}` all pass.
+- **Images through `osmos-serve`:** with `--npu`, the server's image encoder uses the NPU too, at its own share (`0.40`, whatever `--npu-share` is). A directory with expert kernels alone leaves images on the GPU and says so. Saved conversations keep GPU-encoded and NPU-encoded images apart. NemoChonk with Pixtral, a fresh image of about 3,000 tokens at 140W: first token `5.05 s` on the GPU, `4.86 s` with the NPU for text alone, `4.42 s` with both.
 
 ## [0.40.0]: Nemotron-Labs-Cascade-3-30B-A3B on AMD Strix Halo (`gfx1151`)
 

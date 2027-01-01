@@ -8,8 +8,9 @@
 #include "osmos/run/engine.h"
 #include "osmos/run/fit.h"
 
-/* vision source identity hash (0 for text-only) mixed into slot store identity; false on I/O or OOM error */
-bool serve_vision_id(const char *mmproj, uint32_t tokens, const char *rows, uint64_t *id_out);
+/* vision source identity hash (0 for text-only) mixed into slot store identity; false on I/O or OOM error.
+   npu_tag: npu_dense_identity_tag of the encoder's share, 0 when the GPU alone encodes */
+bool serve_vision_id(const char *mmproj, uint32_t tokens, const char *rows, uint64_t npu_tag, uint64_t *id_out);
 
 /* compute fit-hint file path in cache_dir (or XDG_CACHE_HOME/osmos/fit -> ~/.cache/osmos/fit);
    ensures cache dir exists (0700) and sweeps stale .tmp files (>1h); returns false if path unavailable */

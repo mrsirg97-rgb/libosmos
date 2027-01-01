@@ -119,7 +119,7 @@ static uint64_t hash_model_shards(uint64_t h, const char *first, bool *ok)
   return h;
 }
 
-bool serve_vision_id(const char *mmproj, uint32_t tokens, const char *rows, uint64_t *id_out)
+bool serve_vision_id(const char *mmproj, uint32_t tokens, const char *rows, uint64_t npu_tag, uint64_t *id_out)
 {
   if (!id_out)
     return false;
@@ -133,6 +133,8 @@ bool serve_vision_id(const char *mmproj, uint32_t tokens, const char *rows, uint
   if (!ok)
     return false;
   *id_out = mmproj ? fnv_u64(OSMOS_VISION_PIXELS_VERSION, fnv(&tokens, sizeof tokens, h)) : h;
+  if (npu_tag)
+    *id_out = fnv_u64(npu_tag, *id_out);
   return true;
 }
 

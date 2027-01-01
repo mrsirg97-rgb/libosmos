@@ -21,6 +21,7 @@
 #include "osmos/gpu/w4a4.h"
 #include "osmos/err.h"
 #include "osmos/mem/kv_pool.h"
+#include "osmos/npu/npu_dense.h"
 #include "osmos/run/engine.h"
 #include "osmos/run/fit.h"
 #include "osmos/run/gpu.h"
@@ -834,13 +835,22 @@ static void test_fit_hint(void)
   snprintf(sym_dir_slash, sizeof sym_dir_slash, "%s/sym_cache/", root);
   assert(!serve_fit_hint_path(p2, sizeof p2, sym_dir_slash, "GPU-A|gfx1151|128G", &f1, &o, 2, NULL, 0));
   uint64_t vid = 123;
-  assert(serve_vision_id(NULL, 0, NULL, &vid) && vid == 0);
+  assert(serve_vision_id(NULL, 0, NULL, 0, &vid) && vid == 0);
+  /* the NPU's image rows are not the GPU's: a saved state made with one never loads under the other */
+  {
+    const uint64_t npu = npu_dense_identity_tag(NPU_DENSE_DEFAULT_SHARE);
+    uint64_t gpu_id = 0, npu_id = 0, npu_again = 0, half_id = 0;
+    assert(serve_vision_id(model, 64, NULL, 0, &gpu_id) && serve_vision_id(model, 64, NULL, npu, &npu_id));
+    assert(serve_vision_id(model, 64, NULL, npu, &npu_again));
+    assert(serve_vision_id(model, 64, NULL, npu_dense_identity_tag(0.5f), &half_id));
+    assert(gpu_id && npu_id != gpu_id && npu_again == npu_id && half_id != npu_id && half_id != gpu_id);
+  }
   if (geteuid() != 0)
   {
     char locked_dir[PATH_MAX];
     snprintf(locked_dir, sizeof locked_dir, "%s/locked_rows", root);
     assert(mkdir(locked_dir, 0700) == 0 && chmod(locked_dir, 0000) == 0);
-    assert(!serve_vision_id(NULL, 0, locked_dir, &vid));
+    assert(!serve_vision_id(NULL, 0, locked_dir, 0, &vid));
     assert(chmod(locked_dir, 0700) == 0);
   }
 

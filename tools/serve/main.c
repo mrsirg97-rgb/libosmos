@@ -24,6 +24,7 @@
 #include "osmos/mem/kv_pool.h"
 #include "osmos/mem/tier.h"
 #include "osmos/model/fnv.h"
+#include "osmos/npu/npu_dense.h"
 #include "osmos/model/gguf.h"
 #include "osmos/run/fit.h"
 #include "osmos/run/gpu.h"
@@ -283,7 +284,9 @@ int main(int argc, char **argv)
     goto cleanup;
   }
   uint64_t enc_reserve = 0;
-  if (a.mmproj && !images_encoder(&sv.img.src, a.mmproj, &a.vision_tokens, sv.ram_kept, fx.embd, &enc_reserve, err))
+  /* an expert family's --npu directory holds no dense kernel: its images stay the GPU's (said below) */
+  const char *vision_npu = a.mmproj && a.npu && npu_dense_has_kernel(a.npu) ? a.npu : NULL;
+  if (a.mmproj && !images_encoder(&sv.img.src, a.mmproj, vision_npu, &a.vision_tokens, sv.ram_kept, fx.embd, &enc_reserve, err))
   {
     rc = die(err);
     goto cleanup;
@@ -443,10 +446,15 @@ int main(int argc, char **argv)
   if (a.mmproj)
     out("NOTE vision: the encoder from %s, rows %u wide, %u an image at most, lazy (%.2f GiB on first image)\n",
         a.mmproj, sv.embd, a.vision_tokens, (double)enc_reserve / SERVE_GIB);
+  if (vision_npu)
+    out("NOTE vision: the NPU takes %.2f of the encoder's wide projections\n", (double)NPU_DENSE_DEFAULT_SHARE);
+  else if (a.mmproj && a.npu)
+    out("NOTE vision: no dense kernel (atb-bfp16) in %s, images on the GPU alone\n", a.npu);
   if (osmos_reads_apart(sv.e))
     out("NOTE reads apart: a turn's earlier answer is read again from its prompt's point, never continued on\n");
   uint64_t vid = 0;
-  if (!serve_vision_id(a.mmproj, a.vision_tokens, a.vision_rows, &vid))
+  if (!serve_vision_id(a.mmproj, a.vision_tokens, a.vision_rows,
+                       vision_npu ? npu_dense_identity_tag(NPU_DENSE_DEFAULT_SHARE) : 0, &vid))
   {
     rc = die("vision source identity could not be read");
     goto cleanup;
