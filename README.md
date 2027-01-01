@@ -2,7 +2,7 @@
 
 **A local LLM engine for large models: fast, low power, and bit-exact.**
 
-libosmos is written from scratch in C, HIP, and CUDA for **AMD Strix Halo (128 GB)** and **NVIDIA Blackwell / CUDA GPUs**. It runs models from 1.7B up to 768B on a single machine, with up to 1M tokens of context. Models that don't fit in memory stream their experts from NVMe.
+libosmos is written from scratch in C, HIP, and CUDA for **AMD Strix Halo (128 GB)** and **NVIDIA Blackwell / CUDA GPUs**. It runs models from 1.7B up to 768B on a single machine, with up to 1M tokens of context. Models that don't fit in memory stream their experts from NVMe. On Strix Halo there is a [prebuilt container](docker/README.md), so there is nothing to compile.
 
 It serves the OpenAI and Anthropic Messages APIs, with tool calling, vision, thinking budgets, and strict JSON Schema / `tool_choice` constrained decoding. Chat UIs and coding agents, Claude Code included, can connect to it directly and share it. There is no Python, rocBLAS, or cuBLAS in the serving path.
 
@@ -16,13 +16,26 @@ It serves the OpenAI and Anthropic Messages APIs, with tool calling, vision, thi
 
 ### 1. Setup
 
-**AMD Strix Halo (128 GB, Linux, ROCm / HIP 7.15+):**
+**AMD Strix Halo (128 GB, Linux):**
 
 By default, Linux caps how much system memory the GPU can map. The larger packs need a higher TTM limit (~113 GiB here), which takes effect after a reboot:
 
 ```sh
 echo 'options ttm pages_limit=29637704' | sudo tee /etc/modprobe.d/ttm.conf
 ```
+
+**Option A: the container.** The engine and ROCm 10.1 are prebuilt. It works with Docker or rootless Podman, both with Compose:
+
+```sh
+git clone https://github.com/mrsirg97-rgb/libosmos.git
+cd libosmos/docker
+cp env.example .env     # set OSMOS_PACK and OSMOS_MODELS
+docker compose up -d    # downloads the pack, then serves on http://127.0.0.1:8091
+```
+
+[Step 2](#2-install-a-model-and-start-serving) lists the packs; then go to [step 3](#3-connect-your-client). Pack options, network access, and Gorgon Halo (untested) are in [docker/](docker/README.md).
+
+**Option B: build from source (ROCm / HIP 7.15+).**
 
 > **Known issues**
 > - **ROCm:** use AMD's packages with clang 22 or newer, and set `ROCM=<its root>` if it isn't in `/opt/rocm`. Fedora 44's own packages (clang 20) miscompile the kernels, so the build refuses them ([#193](https://github.com/mrsirg97-rgb/libosmos/issues/193)). HIP 7.2 reports false `f16` range overflows.
@@ -48,8 +61,6 @@ make -j12 cuda cuda-serve api
 python3 tools/install/osmos_install.py <pack> --no-build
 ./bin/osmos-api --engine bin/cuda/osmos-serve --config ~/Models/osmos/<pack>
 ```
-
-**Container (Strix Halo, Gorgon Halo untested):** [docker/](docker/README.md) has a prebuilt image and a Compose file, with no ROCm or compiler to install.
 
 ### 2. Install a model and start serving
 
