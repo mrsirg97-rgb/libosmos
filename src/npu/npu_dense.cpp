@@ -249,7 +249,7 @@ extern "C" NpuDense* npu_dense_create(struct OsmosLedger* ledger, const char* di
   std::string xcl = std::string(dir) + "/atb-bfp16/final.xclbin";
   if (!reg_nonempty(xcl)) xcl = std::string(dir) + "/final.xclbin";
   if (!reg_nonempty(xcl))
-    return osmos_fail(err, "npu_dense: missing atb-bfp16/final.xclbin in %s", dir), nullptr;
+    return osmos_fail(err, "npu_dense: missing atb-bfp16/final.xclbin in %s (the 0.41.0 dense kernel; osmos-install <pack> --npu fetches it)", dir), nullptr;
 
   const uint64_t m_pad = ((uint64_t)max_tokens + NPU_DENSE_M_WAVE - 1u) / NPU_DENSE_M_WAVE * NPU_DENSE_M_WAVE;
   const uint64_t a_bytes = m_pad * (uint64_t)max_k * 9u / 8u;

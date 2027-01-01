@@ -92,14 +92,14 @@ Sizes are total base downloads (`weights + Engram` noted where a large Engram ta
 | `osmos1.7b-q8` | LFM3 1.7B (`Q8_0` + DFlash2 + LSA) | 2.0 GB | 9 GiB | 512K | `--npu` |
 | `inkling-2-mini-liberated-s` | Inkling-2-Mini 26B (`Q2_0`-hybrid, liberated) | 12.5 GB | 7 GiB | 1M | — |
 | `minicpm5` | MiniCPM5-15B-A2.5B (`Q8_0` + DSpark) | 16.8 GB | 14 GiB | 512K | — |
-| `muse-glimmer-1.5` | Muse-Glimmer-1.5 30B (dense W4A8 + DFlash2) | 17.6 GB | 25 GiB | 1M | `--vision`, `--liberated` |
+| `muse-glimmer-1.5` | Muse-Glimmer-1.5 30B (dense W4A8 + DFlash2) | 17.6 GB | 25 GiB | 1M | `--vision`, `--liberated`, `--npu` |
 | `inkling-2-mini` | Inkling-2-Mini 26B (`NVFP4`/`MXFP8` + DSpark) | 20.0 GB | 10 GiB | 1M | — |
 | `inkling-2-mini-liberated` | Inkling-2-Mini 26B (liberated `s3bo2a10`) | 20.0 GB | 10 GiB | 1M | — |
-| `nemochonk-nano-liberated-q1` | NemoChonk-Nano 95B (`IQ1_M` QAT + Q4 KV, liberated) | 31.0 GB | 22 GiB | 1M | `--q5k-dense`, `--q8-dense`, `--vision` |
+| `nemochonk-nano-liberated-q1` | NemoChonk-Nano 95B (`IQ1_M` QAT + Q4 KV, liberated) | 31.0 GB | 22 GiB | 1M | `--q5k-dense`, `--q8-dense`, `--vision`, `--npu` |
 | `qwen4-35b-a3b-gsq-iq3xxs` | Qwen4-35B-A3B (`GSQ-RCO IQ3_XXS` + BF16 Engram) | 56.5 GB *(15.5 + 41E)* | 22 GiB | 1M | `--dflash2`, `--vision`, `--recur` |
 | `osmos35b` | osmos35b 35B (`Q2_0-QAT` post-trained Qwen4 + Engram) | 57.5 GB *(16.6 + 41E)* | 25 GiB | 1M | `--dflash2`, `--vision`, `--recur` |
-| `nemochonk-nano` | NemoChonk-Nano 95B (lossless `MXFP4` + `MXFP8` + `BF16`) | 58.5 GB | 22 GiB | 1M | `--q8-dense`, `--vision` |
-| `nemochonk-nano-liberated` | NemoChonk-Nano 95B (liberated lossless `MXFP4`) | 58.5 GB | 22 GiB | 1M | `--q5k-dense`, `--q8-dense`, `--vision` |
+| `nemochonk-nano` | NemoChonk-Nano 95B (lossless `MXFP4` + `MXFP8` + `BF16`) | 58.5 GB | 22 GiB | 1M | `--q8-dense`, `--vision`, `--npu` |
+| `nemochonk-nano-liberated` | NemoChonk-Nano 95B (liberated lossless `MXFP4`) | 58.5 GB | 22 GiB | 1M | `--q5k-dense`, `--q8-dense`, `--vision`, `--npu` |
 | `qwen4-35b-a3b-q4` | Qwen4-35B-A3B (`UD-Q4_K_M` + BF16 Engram) | 64.6 GB *(23.7 + 41E)* | 22 GiB | 1M | `--dflash2`, `--vision`, `--recur` |
 | `qwen4-35b-a3b-fp8` | Qwen4-35B-A3B (lossless `FP8` + BF16 Engram) | 80.8 GB *(39.8 + 41E)* | 30 GiB | 1M | `--dflash2`, `--vision`, `--recur`, `--liberated` |
 | `osmos-evo-inkling` | Inkling-2-Small (`UD-IQ1_S`/`IQ2_S` + DSpark, streamed) | 159.5 GB | 21 GiB | 512K | — |

@@ -191,10 +191,6 @@ struct MgForward
 
 struct MgSeq
 {
-  /* Optional XDNA 2 universal dense 2D-ATB GEMM engine */
-  NpuDense *npu;
-  bool want_npu;
-
   GpuBufs bufs;
   MgForward *f;
   KvSeqPages kv;            /* global paged KV page table (n_global layers) */
