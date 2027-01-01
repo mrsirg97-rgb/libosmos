@@ -212,7 +212,7 @@ bool images_encoder(ImageSource *src, const char *mmproj, uint32_t *tokens, uint
   if (!c)
     return osmos_fail(err, "out of memory");
   /* Probe lazily with a safe bounded pixel budget (avoids exceeding MM_X16_ROWS_MAX on 14px projectors for large --vision-tokens) */
-  const OsmosVisionOpts o = {mmproj, 1, 1024ull * 28 * 28, IMAGE_PIXELS_MAX, true};
+  const OsmosVisionOpts o = {mmproj, 1, 1024ull * 28 * 28, IMAGE_PIXELS_MAX, true, NULL, 0.0f};
   if (!(c->ledger = ledger_create(ram_kept, err)) || !(c->v = osmos_vision_create(&o, c->ledger, err)))
   {
     ledger_destroy(c->ledger), free(c);

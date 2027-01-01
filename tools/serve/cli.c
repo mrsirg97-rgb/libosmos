@@ -203,7 +203,7 @@ void serve_cli_print_help(FILE *out)
         "  --recur-cd-ref prev|first  LoopCD reference state (default prev)\n"
         "  --recur-prompt-split       Enable Prompt-Split recurrence\n"
         "  --npu <dir>                NPU kernels directory\n"
-        "  --npu-share F              NPU share of layer pairs in (0, 1)\n\n"
+        "  --npu-share F              NPU share of layer projections in (0, 1]\n\n"
         "Conversation slots & diagnostics:\n"
         "  --no-slots                 Disable RAM/disk conversation prefix cache\n"
         "  --no-cache-prompt          Disable in-lane and slot prompt prefix reuse\n"
@@ -437,8 +437,8 @@ bool serve_cli_parse(int argc, char **argv, ServeArgs *a, char err[OSMOS_ERR])
     return osmos_fail(err, "--eos '%s': 1..%d comma-separated non-negative token IDs", eos_s ? eos_s : "",
                       SERVE_MAX_EOS);
   double share_d = 0.0;
-  if (share_s && (!serve_parse_num(share_s, 0.0, 0.0, 1.0, &share_d) || !((float)share_d > 0.0f && (float)share_d < 1.0f)))
-    return osmos_fail(err, "--npu-share '%s': share strictly in (0, 1)", share_s);
+  if (share_s && (!serve_parse_num(share_s, 0.0, 0.0, 1.0, &share_d) || !((float)share_d > 0.0f && (float)share_d <= 1.0f)))
+    return osmos_fail(err, "--npu-share '%s': share in (0, 1]", share_s);
   if (share_s && !a->npu)
     return osmos_fail(err, "--npu-share requires --npu");
   a->npu_share = (float)share_d;

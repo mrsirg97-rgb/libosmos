@@ -127,6 +127,8 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
       .calib = calib,
       .adapter = m->ad,
       .adapter_ov = {o->adapter_strength, o->adapter_rank, o->adapter_layers},
+      .npu = o->npu,
+      .npu_share = o->npu_share,
   };
   e->f = mg_forward_create(m->w, &mo, err);
   osmos_calib_destroy(calib);
@@ -158,14 +160,12 @@ static void e_stats(const void *p, OsmosStats *s)
 static bool e_step(void *p, void *const *run, const uint32_t *len, uint32_t runs, const int32_t *tokens, bool read,
                    char err[OSMOS_ERR])
 {
-  (void)read;
-  return mg_step_runs(fwd(p), (MgSeq *const *)run, len, runs, tokens, err);
+  return mg_step_mode(fwd(p), (MgSeq *const *)run, len, runs, tokens, NULL, 0, read, err);
 }
 
 static bool e_step_spans(void *p, void *const *run, const uint32_t *len, uint32_t runs, const int32_t *tokens,
                          bool read, const OsmosSpan *spans, uint32_t n_spans, char err[OSMOS_ERR])
 {
-  (void)read;
   MgSpan ms_buf[64];
   MgSpan *ms = n_spans <= 64 ? ms_buf : malloc((size_t)n_spans * sizeof *ms);
   if (!ms)
@@ -175,7 +175,7 @@ static bool e_step_spans(void *p, void *const *run, const uint32_t *len, uint32_
     const OsmosImage *im = spans[k].image;
     ms[k] = (MgSpan){spans[k].at, spans[k].n, im->data + (uint64_t)spans[k].from * im->embd};
   }
-  const bool ok = mg_step_spans(fwd(p), (MgSeq *const *)run, len, runs, tokens, n_spans ? ms : NULL, n_spans, err);
+  const bool ok = mg_step_mode(fwd(p), (MgSeq *const *)run, len, runs, tokens, n_spans ? ms : NULL, n_spans, read, err);
   if (ms != ms_buf)
     free(ms);
   return ok;
@@ -193,6 +193,7 @@ static uint32_t e_block(const void *p)
 }
 
 static bool e_whole(const void *p) { (void)p; return true; }
+static bool e_apart(const void *p) { return mg_forward_reads_apart(fwd(p)); }
 static uint32_t e_round_tokens(const void *p) { return ((const Eng *)p)->round_tokens; }
 static uint32_t e_seed_window(const void *p) { return ((const Eng *)p)->seed_window; }
 static bool e_kv_full(const void *p) { return mg_forward_kv_full(fwd(p)); }
@@ -252,7 +253,7 @@ static uint32_t s_draft_lost(const void *s, uint32_t n) { return mg_seq_draft_lo
 
 const OsmosFamily osmos_mg = {
     "muse-glimmer",
-    OSMOS_TAKES_DRAFTER | OSMOS_TAKES_KV_Q8 | OSMOS_TAKES_VISION | OSMOS_TAKES_INT4,
+    OSMOS_TAKES_DRAFTER | OSMOS_TAKES_KV_Q8 | OSMOS_TAKES_VISION | OSMOS_TAKES_INT4 | OSMOS_TAKES_NPU,
     OSMOS_FILES_ADAPTER,
     m_open,
     m_close,
@@ -275,11 +276,11 @@ const OsmosFamily osmos_mg = {
     s_load_from,
     s_seed,
     s_draft_all,
-    false, /* one unified 0-ULP math for prefill and decode */
+    false, /* one unified 0-ULP math without NPU; reads apart via e_apart when NPU active on prompt reads */
     s_mark_bytes,
     s_mark_save,
     s_mark_load,
-    NULL,
+    e_apart,
     e_whole,
     e_round_tokens,
     e_kv_full,

@@ -58,6 +58,8 @@ typedef struct MgOptions
   uint32_t dflash_window;        /* drafter SWA context ring override (0: file's sliding_window) */
   OsmosDenseQuant dense_quant;   /* optional on-the-fly GPU dense quantization (OSMOS_DQ_NONE = source precision) */
   const OsmosCalib *calib;       /* optional borrowed imatrix calibration for dense_quant (NULL = uncalibrated) */
+  const char *npu;               /* optional XDNA 2 universal dense kernels directory (atb-bfp16/), or NULL */
+  float npu_share;               /* static column share in (0, 1.0] (0: NPU_DENSE_DEFAULT_SHARE when npu != NULL) */
 } MgOptions;
 
 MgForward *mg_forward_create(const MgWeights *w, const MgOptions *o, char err[OSMOS_ERR]);
@@ -71,6 +73,8 @@ uint32_t mg_forward_kv_used(const MgForward *f);
 bool mg_forward_kv_full(const MgForward *f);
 bool mg_forward_w4a8(const MgForward *f);
 bool mg_forward_int4(const MgForward *f);
+bool mg_forward_reads_apart(const MgForward *f);
+void mg_forward_npu_stats(const MgForward *f, uint64_t *calls, uint64_t *dispatches, double *wait_us);
 uint64_t mg_identity(const MgForward *f);
 /* the verify steps' times as measured, n 0 where they were not (a discrete GPU, --int4, a matrix not FQ4) */
 DraftWidths mg_draft_widths(const MgForward *f);
@@ -95,6 +99,8 @@ bool mg_step_runs(MgForward *f, MgSeq *const *seqs, const uint32_t *lens, uint32
                   char err[OSMOS_ERR]);
 bool mg_step_spans(MgForward *f, MgSeq *const *seqs, const uint32_t *lens, uint32_t runs, const int32_t *tokens,
                    const MgSpan *spans, uint32_t n_spans, char err[OSMOS_ERR]);
+bool mg_step_mode(MgForward *f, MgSeq *const *seqs, const uint32_t *lens, uint32_t runs, const int32_t *tokens,
+                  const MgSpan *spans, uint32_t n_spans, bool read, char err[OSMOS_ERR]);
 bool mg_step(MgForward *f, MgSeq *s, const int32_t *tokens, uint32_t n, uint32_t rows, char err[OSMOS_ERR]);
 
 const float *mg_logits(const MgForward *f);

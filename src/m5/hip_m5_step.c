@@ -352,10 +352,14 @@ static bool step_impl(M5Forward *f, M5Seq *const *seqs, const uint32_t *lens, ui
       run[r].s->broken = true;
     }
     if (!err || !*err)
+    {
+      const char *nerr = f->npu ? npu_dense_err(f->npu) : "";
       osmos_fail(err, "%s",
-                 over    ? "m5: activation overflowed f16 range (step refused)"
-                 : fault ? "m5: router fault (step refused)"
-                         : "m5: GPU call failed during step");
+                 over     ? "m5: activation overflowed f16 range (step refused)"
+                 : fault  ? "m5: router fault (step refused)"
+                 : nerr[0] ? nerr
+                           : "m5: GPU call failed during step");
+    }
     return false;
   }
 

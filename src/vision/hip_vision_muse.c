@@ -116,13 +116,13 @@ static bool block_muse(OsmosVision *v, const VitLayer *L, uint32_t layer_idx, ui
 
   RUN(vit_layernorm(v->h, n, e, L->ln1_w, L->ln1_b, s->eps, NULL, v->x16, 1, v->overflow, v->stream), "ln1");
   if (L->q_type == L->k_type)
-    RUN(mm_tokens_x16(L->q_type, L->q_w, e, q_buf, e, L->k_w, e, k_buf, e, e, v->x16, n, v->stream), "attn_qk");
+    RUN(vision_mm_pair_x16(v, L->q_type, L->q_w, e, q_buf, L->k_w, e, k_buf, e, v->x16, n), "attn_qk");
   else
   {
-    RUN(mm_tokens_x16(L->q_type, L->q_w, e, q_buf, e, NULL, 0, NULL, 0, e, v->x16, n, v->stream), "attn_q");
-    RUN(mm_tokens_x16(L->k_type, L->k_w, e, k_buf, e, NULL, 0, NULL, 0, e, v->x16, n, v->stream), "attn_k");
+    RUN(vision_mm_x16(v, L->q_type, L->q_w, e, q_buf, e, v->x16, n), "attn_q");
+    RUN(vision_mm_x16(v, L->k_type, L->k_w, e, k_buf, e, v->x16, n), "attn_k");
   }
-  RUN(mm_tokens_x16(L->v_type, L->v_w, e, v_buf, e, NULL, 0, NULL, 0, e, v->x16, n, v->stream), "attn_v");
+  RUN(vision_mm_x16(v, L->v_type, L->v_w, e, v_buf, e, v->x16, n), "attn_v");
   RUN(vit_qkv_rope_muse(q_buf, k_buf, v_buf, L->q_b, L->k_b, L->v_b, n, n_pad, s->n_head, s->head_dim, rpos_w, rpos_h,
                         v->cos_t, v->sin_t, v->q16, v->k16, v->vt16, v->overflow, v->stream),
       "rope_muse");
@@ -134,13 +134,15 @@ static bool block_muse(OsmosVision *v, const VitLayer *L, uint32_t layer_idx, ui
     RUN(vit_attn_windows(v->q16, v->k16, v->vt16, n, n_pad, s->n_head, s->head_dim, scale, win_lo, win_hi, v->x16,
                          v->overflow, v->stream),
         "attn_window");
-  RUN(mm_tokens_x16(L->out_type, L->out_w, e, v->a, e, NULL, 0, NULL, 0, e, v->x16, n, v->stream), "attn_out");
+  RUN(vision_mm_x16(v, L->out_type, L->out_w, e, v->a, e, v->x16, n), "attn_out");
   RUN(vit_residual(v->h, v->a, NULL, L->out_b, NULL, n, e, v->stream), "attn_residual");
 
   RUN(vit_layernorm(v->h, n, e, L->ln2_w, L->ln2_b, s->eps, NULL, v->x16, 1, v->overflow, v->stream), "ln2");
-  RUN(mm_tokens_x16(L->up_type, L->up_w, ff, v->t, ff, NULL, 0, NULL, 0, e, v->x16, n, v->stream), "ffn_up");
+  RUN(vision_mm_x16(v, L->up_type, L->up_w, ff, v->t, e, v->x16, n), "ffn_up");
   RUN(vit_bias_act(v->t, n, ff, ff, L->up_b, VIT_GELU_ERF, v->x16, v->x16_lo, L->down_cols, v->overflow, v->stream),
       "ffn_gelu");
+  /* Keep dual-part (x16, x16_lo) down projection on GPU (matching hip_vision.c vit_down_residual) to preserve
+     50-layer outlier cancellation precision. */
   RUN(mm_tokens_x16(L->down_type, L->down_w, e, v->a, e, NULL, 0, NULL, 0, L->down_cols, v->x16, n, v->stream),
       "ffn_down_hi");
   RUN(mm_tokens_x16(L->down_type, L->down_w, e, v->t, e, NULL, 0, NULL, 0, L->down_cols, v->x16_lo, n, v->stream),
@@ -183,12 +185,10 @@ bool vision_muse_encode(OsmosVision *v, uint32_t gh, uint32_t gw, const OsmosVis
 
   const int32_t *inv_perm = v->muse_idx + 4ull * n;
   RUN(vit_muse_shuffle(v->a, inv_perm, gh, gw, mg, e, v->x16, v->overflow, v->stream), "pixel_shuffle");
-  RUN(mm_tokens_x16(v->fc1_type, v->fc1_w, mid, v->t, mid, NULL, 0, NULL, 0, wide, v->x16, m, v->stream), "mm.0");
+  RUN(vision_mm_x16(v, v->fc1_type, v->fc1_w, mid, v->t, wide, v->x16, m), "mm.0");
   RUN(vit_bias_act(v->t, m, mid, mid, NULL, VIT_GELU_ERF, v->x16, NULL, mid, v->overflow, v->stream), "mm.0_gelu");
-  RUN(mm_tokens_x16(v->fc1b_type, v->fc1b_w, mid, v->t, mid, NULL, 0, NULL, 0, mid, v->x16, m, v->stream), "mm.1");
+  RUN(vision_mm_x16(v, v->fc1b_type, v->fc1b_w, mid, v->t, mid, v->x16, m), "mm.1");
   RUN(vit_bias_act(v->t, m, mid, mid, NULL, VIT_GELU_ERF, v->x16, NULL, mid, v->overflow, v->stream), "mm.1_gelu");
-  RUN(mm_tokens_x16(v->fc2_type, v->fc2_w, s->proj_dim, v->out, s->proj_dim, NULL, 0, NULL, 0, mid, v->x16, m,
-                    v->stream),
-      "mm.2");
+  RUN(vision_mm_x16(v, v->fc2_type, v->fc2_w, s->proj_dim, v->out, mid, v->x16, m), "mm.2");
   return ok;
 }

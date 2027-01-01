@@ -41,6 +41,8 @@ typedef struct OsmosVisionOpts
   uint64_t max_pixels;         /* ... at most: the scratch is sized to it at create */
   uint64_t max_source_pixels;  /* an image's own pixels at most: one past them refused before it is decoded */
   bool lazy;                   /* true: check mmproj & shapes at create; upload GPU weights/scratch on first encode */
+  const char *npu;             /* optional XDNA 2 universal dense kernels directory (atb-bfp16/), or NULL */
+  float npu_share;             /* static column share in (0, 1.0] (0: NPU_DENSE_DEFAULT_SHARE when npu != NULL) */
 } OsmosVisionOpts;
 
 typedef struct OsmosVisionEmbeds
@@ -63,6 +65,7 @@ uint32_t osmos_vision_n_embd(const OsmosVision *v);
 uint64_t osmos_vision_bytes(const OsmosVision *v);
 /* true once GPU weights and scratch are resident */
 bool osmos_vision_loaded(const OsmosVision *v);
+void osmos_vision_npu_stats(const OsmosVision *v, uint64_t *calls, uint64_t *dispatches, double *wait_us);
 
 /* an image (PNG or JPEG bytes) to its rows (out's rows malloc'd: osmos_vision_embeds_free). false, why said: the
    format, the size, a corrupt file, an activation past f16's range (a refusal, never rows without the picture) */

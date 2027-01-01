@@ -363,7 +363,8 @@ bool m5_layer(M5Forward *f, uint32_t n_seqs, uint32_t n, uint32_t min_pos, uint3
     const bool in_side = read && m5_side_fits_d(f, n) && m5_mm_known(upt) && mm_fits(upt, FF, D);
     const Q4xX16 s_in = {(void *)f->h_out, f->overflow, D, 0};
     const bool dn_side = read && n <= f->x16_tokens && m5_mm_known(dnt) && mm_fits(dnt, D, FF);
-    const bool fused_dn = in_side && dn_side && n > MM_BATCH_TOKENS && !f->probe && mm_clamped_relu2_x16_ok(upt, FF, D);
+    const bool fused_dn =
+        !f->npu && in_side && dn_side && n > MM_BATCH_TOKENS && !f->probe && mm_clamped_relu2_x16_ok(upt, FF, D);
     const bool fused_w4 = f->int4 && !f->probe && m5_is_w4a4(f, L->ffn_up) && m5_is_w4a4(f, L->ffn_down) &&
                           (FF % W4A4_GROUP) == 0u && (D % W4A4_GROUP) == 0u;
     const Q4xX16 s_act = {f->x16_dense, f->overflow, FF, 0};

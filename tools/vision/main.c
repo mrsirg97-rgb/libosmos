@@ -181,7 +181,7 @@ static int image(OsmosVision *v, const Args *a, int i, const char *path)
 
 int main(int argc, char **argv)
 {
-  Args a = {{NULL, 0, 0, 0, false}, 3, 0, NULL, NULL, 0, 0, 0};
+  Args a = {{NULL, 0, 0, 0, false, NULL, 0.0f}, 3, 0, NULL, NULL, 0, 0, 0};
   int first = argc;
   for (int i = 1; i < argc; i++)
   {
@@ -206,6 +206,10 @@ int main(int argc, char **argv)
       a.taps = 1;
     else if (!strcmp(k, "--taps-all") && val)
       a.taps = 2, a.layers = (uint32_t)atoi(val), i++;
+    else if (!strcmp(k, "--npu") && val)
+      a.o.npu = val, i++;
+    else if (!strcmp(k, "--npu-share") && val)
+      a.o.npu_share = strtof(val, NULL), i++;
     else if (k[0] == '-')
       return fprintf(stderr, "osmos-vision: %s: not an option (see tools/vision/main.c)\n", k), 2;
     else
@@ -223,7 +227,7 @@ int main(int argc, char **argv)
   if (!a.o.min_pixels || !a.o.max_pixels)
   {
     /* Probe projector header lazily so non-Qwen patch sizes (e.g. Muse/Pixtral 14*2=28) get valid native pixel bounds */
-    const OsmosVisionOpts probe = {a.o.mmproj, 1, 1024ull * 28 * 28, a.o.max_source_pixels, true};
+    const OsmosVisionOpts probe = {a.o.mmproj, 1, 1024ull * 28 * 28, a.o.max_source_pixels, true, NULL, 0.0f};
     OsmosVision *pv = l ? osmos_vision_create(&probe, l, err) : NULL;
     if (!pv)
       return fprintf(stderr, "osmos-vision: %s\n", err), ledger_destroy(l), 1;

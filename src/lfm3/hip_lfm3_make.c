@@ -18,7 +18,6 @@
 #include "osmos/model/qtype.h"
 #include "osmos/run/gpu.h"
 
-#define LFM3_ID_NPU_TAG 0x4e50553200000000ull  /* "NPU2" identity salt */
 #define LFM3_ID_W4A4_TAG 0x5734413400000001ull /* "W4A4" identity salt */
 
 static bool lfm3_w4_will_take(const Lfm3Forward *f, const GgufTensor *t)
@@ -316,7 +315,7 @@ static uint64_t compute_identity(const Lfm3Forward *f)
   for (int i = 0; i < f->w->model->n_files; i++)
     h = fnv_file(f->w->model->paths[i], h);
   if (f->npu)
-    h = fnv_u64(LFM3_ID_NPU_TAG | NPU_DENSE_LFM3_COLS, h);
+    h = fnv_u64(npu_dense_identity_tag(npu_dense_share(f->npu)), h);
   if (f->int4)
     h = fnv_u64(LFM3_ID_W4A4_TAG, h);
   if (f->dq_mode != OSMOS_DQ_NONE && (f->dq_stats.n_q5k || f->dq_stats.n_q8))
@@ -342,45 +341,47 @@ static bool stages_ok(const Lfm3Stage *t, uint32_t n)
   return true;
 }
 
+static void npu_track_shape(uint32_t rows, uint32_t cols, float share, uint32_t *max_k, uint32_t *max_n,
+                            uint64_t *max_w)
+{
+  if ((cols % NPU_DENSE_K_STEP) != 0u)
+    return;
+  const uint32_t nc = npu_dense_cols(rows, share);
+  if (!nc)
+    return;
+  if (cols > *max_k)
+    *max_k = cols;
+  if (nc > *max_n)
+    *max_n = nc;
+  const uint64_t we = (uint64_t)nc * (uint64_t)cols;
+  if (we > *max_w)
+    *max_w = we;
+}
+
 static bool npu_make(Lfm3Forward *f, const Lfm3Options *o, char *err)
 {
   const Lfm3Geometry *g = &f->w->geo;
-  if (!isfinite(o->npu_share) || o->npu_share < 0.0f || o->npu_share >= 1.0f)
-    return osmos_fail(err, "the NPU: invalid npu_share (must be 0 or in (0, 1))");
-  if (g->n_embd != LFM3_NPU_D || g->n_ff != LFM3_NPU_FF)
-    return osmos_fail(err, "the NPU: dense Q8_0 kernels are osmos1.7b's (2048 -> 7680)");
-  if (!f->w->layer[0].ffn_gate || lfm3_type(f, f->w->layer[0].ffn_gate) != QTYPE_Q8_0)
-    return osmos_fail(err, "the NPU: dense Q8_0 kernels require Q8_0 model weights");
-  const uint64_t n_ga = ((uint64_t)f->max_tokens + NPU_DENSE_TOKENS - 1) / NPU_DENSE_TOKENS * NPU_DENSE_TOKENS;
-  const uint32_t slices = (uint32_t)(n_ga / NPU_DENSE_TOKENS);
-  const uint64_t D = (uint64_t)g->n_embd, ff = (uint64_t)g->n_ff;
+  if (o->npu_share != 0.0f && !npu_dense_share_ok(o->npu_share))
+    return osmos_fail(err, "the NPU: invalid npu_share %g (must be 0 or in (0, 1])", (double)o->npu_share);
+  const float share = o->npu_share == 0.0f ? NPU_DENSE_DEFAULT_SHARE : o->npu_share;
+  const uint32_t D = (uint32_t)g->n_embd, ff = (uint32_t)g->n_ff;
+  const uint32_t q = (uint32_t)(g->n_heads * g->head_dim), kv = (uint32_t)(g->n_kv_heads * g->head_dim);
+  uint32_t max_k = 0, max_n = 0;
+  uint64_t max_w = 0;
+  npu_track_shape(3 * D, D, share, &max_k, &max_n, &max_w);
+  npu_track_shape(D, D, share, &max_k, &max_n, &max_w);
+  npu_track_shape(q, D, share, &max_k, &max_n, &max_w);
+  npu_track_shape(kv, D, share, &max_k, &max_n, &max_w);
+  npu_track_shape(D, q, share, &max_k, &max_n, &max_w);
+  npu_track_shape(ff, D, share, &max_k, &max_n, &max_w);
+  npu_track_shape(D, ff, share, &max_k, &max_n, &max_w);
+  if (!max_n || !max_k || !max_w)
+    return osmos_fail(err, "the NPU: no eligible LFM3 projections for share %g (need rows >= %u, K %% %u == 0)",
+                      (double)share, NPU_DENSE_N_WAVE, NPU_DENSE_K_STEP);
   char nerr[OSMOS_ERR] = "";
-  if (!(f->npu = npu_open(f->ledger, o->npu, (uint32_t)D, (uint32_t)ff, slices, nerr)) ||
-      !npu_has(f->npu, NPU_DENSE_GU, QTYPE_Q8_0) ||
-      !npu_device(f->npu, f->ga, n_ga * ff * F, nerr) ||
-      !npu_device(f->npu, f->up, n_ga * ff * F, nerr))
-    return osmos_fail(err, "%s", nerr[0] ? nerr : "the NPU: no q8-dense-gu kernel found");
-  for (int l = 0; l < g->n_layers; l++)
-  {
-    const Lfm3Layer *L = &f->w->layer[l];
-    const uint64_t gb = gpu_tensor_bytes_dq(L->ffn_gate, lfm3_dq_type(f, L->ffn_gate));
-    const uint64_t ub = gpu_tensor_bytes_dq(L->ffn_up, lfm3_dq_type(f, L->ffn_up));
-    if (f->j_ffn[l])
-    {
-      if (!npu_device(f->npu, (void *)f->j_ffn[l], gb + ub, nerr))
-        return osmos_fail(err, "%s", nerr);
-    }
-    else if (!npu_device(f->npu, (void *)lfm3_dev(f, L->ffn_gate), gb, nerr) ||
-             !npu_device(f->npu, (void *)lfm3_dev(f, L->ffn_up), ub, nerr))
-      return osmos_fail(err, "%s", nerr);
-  }
-  f->npu_slices = slices;
-  if (!(f->npu_wg = malloc(slices * sizeof *f->npu_wg)) || !(f->npu_wu = malloc(slices * sizeof *f->npu_wu)) ||
-      !(f->npu_c0 = malloc(slices * sizeof *f->npu_c0)) || !(f->npu_c1 = malloc(slices * sizeof *f->npu_c1)) ||
-      hipStreamCreateWithFlags(&f->npu_st, hipStreamNonBlocking) != hipSuccess ||
-      hipEventCreateWithFlags(&f->npu_ready, hipEventDisableTiming) != hipSuccess ||
-      hipEventCreateWithFlags(&f->npu_packed, hipEventDisableTiming) != hipSuccess)
-    return osmos_fail(err, "the NPU: out of memory");
+  if (!(f->npu = npu_dense_create(f->ledger, o->npu, f->max_tokens, max_k, max_w, max_n, share, nerr)) ||
+      !npu_dense_register(f->npu, f->scratch, f->scratch_bytes, nerr))
+    return osmos_fail(err, "%s", nerr[0] ? nerr : "the NPU: dense init failed");
   return true;
 }
 
@@ -412,8 +413,6 @@ void lfm3_forward_destroy(Lfm3Forward *f)
     return;
   prof_dump(f);
   /* SCOPE.md teardown order: drain ALL streams & background workers FIRST, before destroying events or buffers */
-  if (f->npu_st)
-    (void)gpu_stream_drain(f->npu_st);
   if (f->st)
     (void)gpu_stream_drain((void *)f->st);
   f->st_busy = false;
@@ -421,14 +420,7 @@ void lfm3_forward_destroy(Lfm3Forward *f)
   for (uint32_t i = 0; f->lsa_work && i < f->close_max; i++)
     lsa_work_destroy(f->lsa_work[i]);
   free(f->lsa_work);
-  if (f->npu_st)
-    (void)hipStreamDestroy(f->npu_st), f->npu_st = NULL;
-  npu_close(f->npu), f->npu = NULL;
-  if (f->npu_ready)
-    (void)hipEventDestroy(f->npu_ready), f->npu_ready = NULL;
-  if (f->npu_packed)
-    (void)hipEventDestroy(f->npu_packed), f->npu_packed = NULL;
-  free(f->npu_wg), free(f->npu_wu), free(f->npu_c0), free(f->npu_c1);
+  npu_dense_destroy(f->npu), f->npu = NULL;
   if (f->wait_ev)
     gpu_event_destroy(f->wait_ev);
   if (f->st)
@@ -537,9 +529,9 @@ void lfm3_forward_adapter_note(const Lfm3Forward *f, char *out, size_t cap)
 
 void lfm3_forward_npu_stats(const Lfm3Forward *f, uint64_t *calls, uint64_t *parts, double *wait_us)
 {
-  const NpuStats st = npu_stats(f ? f->npu : NULL);
+  const NpuDenseStats st = npu_dense_stats(f ? f->npu : NULL);
   if (calls) *calls = st.calls;
-  if (parts) *parts = st.parts;
+  if (parts) *parts = st.dispatches;
   if (wait_us) *wait_us = st.wait_us;
 }
 

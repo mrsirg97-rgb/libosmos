@@ -15,6 +15,16 @@ void osmos_vision_destroy(OsmosVision *v) { (void)v; }
 uint32_t osmos_vision_n_embd(const OsmosVision *v) { return (void)v, 0u; }
 uint64_t osmos_vision_bytes(const OsmosVision *v) { return (void)v, 0ull; }
 bool osmos_vision_loaded(const OsmosVision *v) { return (void)v, false; }
+void osmos_vision_npu_stats(const OsmosVision *v, uint64_t *calls, uint64_t *dispatches, double *wait_us)
+{
+  (void)v;
+  if (calls)
+    *calls = 0;
+  if (dispatches)
+    *dispatches = 0;
+  if (wait_us)
+    *wait_us = 0.0;
+}
 
 bool osmos_vision_encode(OsmosVision *v, const uint8_t *bytes, size_t len, OsmosVisionEmbeds *out, char err[OSMOS_ERR])
 {

@@ -133,14 +133,13 @@ static bool step(Lfm3Forward *f, Lfm3Seq *const *seqs, const uint32_t *lens, uin
   if (!ok || over)
   {
     lfm3_join_closer(f);
-    const bool npu_drained = !f->npu_st || gpu_stream_drain(f->npu_st);
     const bool st_drained = gpu_stream_drain((void *)f->st);
     if (st_drained)
       f->st_busy = false, f->tok_busy = false;
     for (uint32_t r = 0; r < runs; r++)
     {
       run[r].s->stage = prev_stage[r];
-      if (st_drained && npu_drained)
+      if (st_drained)
         kv_pool_trim(f->kv_pool, &run[r].s->kv, (uint64_t)run[r].s->pos);
       run[r].s->broken = true;
     }
@@ -156,6 +155,8 @@ static bool step(Lfm3Forward *f, Lfm3Seq *const *seqs, const uint32_t *lens, uin
     }
     if (err && err[0])
       return false;
+    if (!over && f->npu && npu_dense_err(f->npu)[0])
+      return osmos_fail(err, "%s", npu_dense_err(f->npu));
     return osmos_fail(err, "%s",
                       over ? "an activation past f16's range in a read (the step refused)"
                            : "a GPU call failed in the step (its sequences refused until a load)");

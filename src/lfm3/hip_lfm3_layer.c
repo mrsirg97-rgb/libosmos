@@ -91,7 +91,7 @@ static bool attention(Lfm3Forward *f, const Lfm3Run *run, uint32_t runs, int l, 
   {
     const bool xn16 = !joint && (have16 || lfm3_x16_once(f, L->q, q, D, f->xn, n, read));
     const uint32_t qt = lfm3_type(f, L->q);
-    const bool batch4 = !joint && read && xn16 && n <= MM_BATCH_TOKENS && lfm3_type(f, L->k) == qt &&
+    const bool batch4 = !f->npu && !joint && read && xn16 && n <= MM_BATCH_TOKENS && lfm3_type(f, L->k) == qt &&
                         lfm3_type(f, L->v) == qt && lfm3_type(f, L->gate) == qt && lfm3_mm_takes(f, L->q, q, D) &&
                         lfm3_mm_takes(f, L->k, kv, D) && lfm3_mm_takes(f, L->v, kv, D) &&
                         lfm3_mm_takes(f, L->gate, H, D);
@@ -266,7 +266,7 @@ bool lfm3_layer(Lfm3Forward *f, const Lfm3Run *run, uint32_t runs, int l, uint32
                                              lfm3_fv(f, L->ffn_norm), g->rms_eps, n, D, ffn_all_w4 ? NULL : f->xn,
                                              &f->w4_d, NULL, NULL, NULL, 0, f->st)
               : ffn16    ? ops_rms_add_rms_x16(f->h, f->y, lfm3_fv(f, L->post_attn_norm), lfm3_fv(f, L->ffn_norm),
-                                               g->rms_eps, D, n, f->npu ? f->xn : NULL, f->x16, f->overflow, f->st)
+                                               g->rms_eps, D, n, NULL, f->x16, f->overflow, f->st)
                          : ops_rms_add_rms(f->h, f->y, lfm3_fv(f, L->post_attn_norm), lfm3_fv(f, L->ffn_norm),
                                            g->rms_eps, D, n, f->xn, f->st));
   prof_mark(f, &f->prof.t_norm, &t0);
@@ -307,7 +307,7 @@ bool lfm3_layer(Lfm3Forward *f, const Lfm3Run *run, uint32_t runs, int l, uint32
           : joint ? mv_joint(gt, f->j_ffn[l], D, f->xn, D, n, fout, 2, f->st)
                   : lfm3_ffn_in(f, L, ff, D, n, ga, up, read, ffn16, err)) &&
          (dn16 ? ops_swiglu_x16(ga, up, ff, INFINITY, NULL, n, NULL, f->x16, f->overflow, f->st) &&
-                     mm_tokens_x16(dt, lfm3_dev(f, L->ffn_down), D, f->y, D, NULL, 0, NULL, 0, ff, f->x16, n, f->st)
+                     lfm3_mat16(f, L->ffn_down, D, ff, ga, n, f->y, read, true)
                : ops_swiglu(ga, up, ff, INFINITY, NULL, n, ga, f->st) && lfm3_mat(f, L->ffn_down, D, ff, ga, n, f->y, read));
   }
   prof_mark(f, &f->prof.t_ffn, &t0);

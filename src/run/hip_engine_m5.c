@@ -227,6 +227,8 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
       .calib = calib,
       .adapter = m->ad,
       .adapter_ov = {o->adapter_strength, o->adapter_rank, o->adapter_layers},
+      .npu = o->npu,
+      .npu_share = o->npu_share,
   };
   if (!osmos_resolve_devices(o->devices, m5_total_need_est(m->w, o, inline_mtp), mo.devices, &mo.n_devices, err))
     return osmos_calib_destroy(calib), e_destroy(e), NULL;
@@ -334,7 +336,7 @@ static bool s_mark_save_back(const void *s, uint32_t back, void *out, uint64_t b
 const OsmosFamily osmos_m5 = {
     "mistral5",
     OSMOS_TAKES_BUDGET | OSMOS_TAKES_PICKS | OSMOS_TAKES_DRAFTER | OSMOS_TAKES_DRAFT_DEPTH | OSMOS_TAKES_VISION |
-        OSMOS_TAKES_INT4 | OSMOS_TAKES_KV_Q4 | OSMOS_TAKES_DEVICES | OSMOS_TAKES_CPU_THREADS,
+        OSMOS_TAKES_INT4 | OSMOS_TAKES_KV_Q4 | OSMOS_TAKES_DEVICES | OSMOS_TAKES_CPU_THREADS | OSMOS_TAKES_NPU,
     OSMOS_FILES_OVERLAY | OSMOS_FILES_ADAPTER,
     m_open,
     m_close,

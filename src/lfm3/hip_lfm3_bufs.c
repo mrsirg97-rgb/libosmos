@@ -145,9 +145,8 @@ bool lfm3_bufs_make(Lfm3Forward *f, const Q4xDflashGeometry *df_gw, uint64_t df_
   const bool need_w4_q = f->int4 && !(q % W4A4_GROUP);
   const bool need_w4_ff = f->int4 && !(ff % W4A4_GROUP);
 
-  /* 1. Persistent step buffers (live across sublayers or after step).
-        When NPU is enabled, ga/up are dedicated hipMalloc slabs for XRT registration; otherwise phase-aliased. */
-  const uint64_t n_ga = has_npu ? (n + NPU_DENSE_TOKENS - 1) / NPU_DENSE_TOKENS * NPU_DENSE_TOKENS : 0;
+  /* 1. Persistent step buffers (live across sublayers or after step). */
+  (void)has_npu;
   const GpuWant persist[] = {
       {&f->h, n * D * F},
       {&f->xn, n * D * F},
@@ -162,7 +161,6 @@ bool lfm3_bufs_make(Lfm3Forward *f, const Q4xDflashGeometry *df_gw, uint64_t df_
   };
   if (!gpu_bufs_alloc(&f->bufs, f->ledger, persist, sizeof persist / sizeof *persist) ||
       (f->int4 && !gpu_bufs_alloc(&f->bufs, f->ledger, w4_d, sizeof w4_d / sizeof *w4_d)) ||
-      (has_npu && (!lfm3_alloc(&f->bufs, &f->ga, n_ga * ff * F) || !lfm3_alloc(&f->bufs, &f->up, n_ga * ff * F))) ||
       !lfm3_pinned(&f->bufs, &f->pin_ids, lr * 4))
     return gpu_fail_alloc(f->ledger, err, "GPU memory refused (a step's persistent buffers)");
   if (f->int4)
@@ -214,8 +212,8 @@ bool lfm3_bufs_make(Lfm3Forward *f, const Q4xDflashGeometry *df_gw, uint64_t df_
   const GpuArenaSlice s_ffn[] = {
       {(void **)&f->w4_ff.q, need_w4_ff ? w4a4_act_q_bytes((uint32_t)n, (uint32_t)ff) : 0},
       {(void **)&f->w4_ff.sx, need_w4_ff ? w4a4_act_sx_bytes((uint32_t)n, (uint32_t)ff) : 0},
-      {(void **)&f->ga, (has_npu || f->all_ffn_w4a4) ? 0 : n * ff * F},
-      {(void **)&f->up, (has_npu || f->all_ffn_w4a4) ? 0 : n * ff * F},
+      {(void **)&f->ga, f->all_ffn_w4a4 ? 0 : n * ff * F},
+      {(void **)&f->up, f->all_ffn_w4a4 ? 0 : n * ff * F},
   };
   const GpuArenaSlice s_head[] = {
       {(void **)&f->hk, lr * D * F},
@@ -237,8 +235,7 @@ bool lfm3_bufs_make(Lfm3Forward *f, const Q4xDflashGeometry *df_gw, uint64_t df_
   gpu_arena_carve(f->scratch, 0, s_base, sizeof s_base / sizeof *s_base);
   gpu_arena_carve(f->scratch, b_base, s_conv, sizeof s_conv / sizeof *s_conv);
   gpu_arena_carve(f->scratch, b_base, s_attn, sizeof s_attn / sizeof *s_attn);
-  if (!has_npu)
-    gpu_arena_carve(f->scratch, b_base, s_ffn, sizeof s_ffn / sizeof *s_ffn);
+  gpu_arena_carve(f->scratch, b_base, s_ffn, sizeof s_ffn / sizeof *s_ffn);
   gpu_arena_carve(f->scratch, b_base, s_head, sizeof s_head / sizeof *s_head);
   f->w4_q.cols = (uint32_t)q, f->w4_q.cap_rows = (uint32_t)n;
   f->w4_ff.cols = (uint32_t)ff, f->w4_ff.cap_rows = (uint32_t)n;
