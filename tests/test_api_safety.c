@@ -3261,9 +3261,25 @@ static void test_cascade3_api_integration(void)
   Json *tj = json_parse(tools_json, strlen(tools_json), err);
   CHECK(tj != NULL);
   CHECK(!dialect_tools_have_name(dc, tj, "get_weather", strlen("get_weather")));
-  DialectConstraint dc_con = {.tools = tj, .tool_choice = TC_REQUIRED, .rf_kind = RF_NONE};
-  CHECK(dialect_grammar_build(dc, NULL, &dc_con, err) == NULL && strstr(err, "unsupported dialect") != NULL);
-  json_free(tj);
+  const char *strict_json = "[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"strict\":true,\"parameters\":{\"type\":\"object\"}}}]";
+  Json *sj = json_parse(strict_json, strlen(strict_json), err);
+  CHECK(sj != NULL);
+  const struct
+  {
+    DialectConstraint c;
+    const char *says;
+  } unheld[] = {
+      {{.tools = tj, .tool_choice = TC_REQUIRED}, "tool_choice: 'required' is not supported by Cascade 3"},
+      {{.tools = tj, .tool_choice = TC_NONE}, "tool_choice: 'none' is not supported by Cascade 3"},
+      {{.tools = tj, .disable_parallel_tools = true}, "parallel_tool_calls: false is not supported by Cascade 3"},
+      {{.rf_kind = RF_JSON_OBJECT}, "response_format: not supported by Cascade 3"},
+      {{.tools = sj}, "tools: strict is not supported by Cascade 3"},
+  };
+  for (size_t i = 0; i < sizeof unheld / sizeof *unheld; i++)
+    CHECK(!dialect_grammar_build(dc, NULL, &unheld[i].c, err) && !strcmp(err, unheld[i].says));
+  const DialectConstraint no_tools = {.tool_choice = TC_NONE, .disable_parallel_tools = true};
+  CHECK(!dialect_constraint_active(&no_tools)); /* (nothing to hold: answered) */
+  json_free(tj), json_free(sj);
 
   const char *named_tc =
       "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],"

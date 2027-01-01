@@ -533,6 +533,19 @@ static int32_t root(BuildCtx *bc, const Parts *p)
 
 /* ---- Main Builder Entry Point ---- */
 
+/* a family without a grammar: the request's field that needs one, named */
+static bool unheld(const Dialect *d, const DialectConstraint *c, char err[OSMOS_ERR])
+{
+  const char *family = !d->arch ? "this model" : !strcmp(d->arch, "nemotron_h_moe") ? "Cascade 3" : d->arch;
+  const char *field = c->rf_kind != RF_NONE             ? "response_format:"
+                      : c->tool_choice == TC_REQUIRED   ? "tool_choice: 'required' is"
+                      : c->tool_choice == TC_NAMED      ? "tool_choice: a named tool is"
+                      : c->tool_choice == TC_NONE       ? "tool_choice: 'none' is"
+                      : c->disable_parallel_tools       ? "parallel_tool_calls: false is"
+                                                        : "tools: strict is";
+  return osmos_fail(err, "%s not supported by %s", field, family);
+}
+
 GrammarIr *dialect_grammar_build(const Dialect *d, const Tokenizer *tok, const DialectConstraint *c,
                                  char err[OSMOS_ERR])
 {
@@ -544,7 +557,7 @@ GrammarIr *dialect_grammar_build(const Dialect *d, const Tokenizer *tok, const D
 
   FamilyKind fam;
   if (!family_of(d, &fam))
-    return osmos_fail(err, "grammar: unsupported dialect '%s'", d->arch ? d->arch : ""), NULL;
+    return unheld(d, c, err), NULL;
 
   /* Validate tool_choice against tools before building */
   ToolList tl = {0};
