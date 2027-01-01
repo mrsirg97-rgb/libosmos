@@ -10680,3 +10680,97 @@ Follow-up hardening and Strix Halo (`gfx1151`) optimization pass on top of PR #1
   - **Prompt purity, KV reuse & thinking-phase safety:** Non-`has_format` dialects leave prompts untouched for `response_format`; `tool_choice: "none"` preserves `tools` in the prompt for 100% KV prefix cache reuse across `auto → none` turns and bans call openers via `GRAM_MODE_BAN` (or Muse/Inkling2/Mistral5 CFG); prompt-opened thinking families wait on `GRAM_TRIG_AFTER_SEQ(think_end)` while clearing parser-refused `ban_tokens[]` (`O(1)` bit clears); non-prompt-opened families (`mistral5`, `inkling2`) wrap optional thinking blocks in the CFG (enforcing `ban_tokens[]` in `GRAM_UNTIL_TOK`) and omit them when `CHAT_PLAIN` (`forbid_thinking = true`) so `reasoning_effort: "none"` cannot slip into thinking under structured constraints.
   - **0-ULP speculative decoding & GPU bitmask sampling:** `kernels/ops_sample.hip` (`ops_argmax_masked`, `ops_sample_masked_batch`, CUDA-portable `sm_120` + HIP `gfx1151`) applies the 1-bit/token `allow_mask` inside the existing 2-pass argmax/softmax reductions and bypasses the unconstrained LM-head screen (`kept_need(..., INFINITY)`) for masked rows. `tools/serve/round.c` trims speculative draft tokens against a cloned `GrammarState` before `osmos_batch` verification and masks both accepted and rejected-draft rescore rows, preserving 100% 0-ULP `plain == drafted` and `S=1 == S=4` parity across DFly2.1, DFlash2, inline MTP, and DSpark.
 - **Verification (Strix Halo `gfx1151`):** `make tests`, `make asan` (0 leaks / 0 UB), `make tsan` (0 data races), `bin/gpu/test_argmax_gpu`, `bin/gpu/test_sample_mask_gpu`, `make api-test` (296 run, 28 skipped for shards not installed), and live GPU E2E across `Hy4.1-Flash-INT4` (`DFly2.1` + plain, `S=1 == S=4`, KV reuse `283/284`), `Muse-Glimmer-1.5-30B-INT4` (`DFlash2` + plain), `Qwen4-35B-A3B-Q4_K_M` (`MTP` + plain), and `NemoChonk-Nano-95B` (`MTP` + plain) all pass with 0-ULP bit-exact parity.
+
+## Nemotron-Labs-Cascade-3-30B-A3B on gfx1151 (`tools/cascade3`, experimental)
+
+NVIDIA's [configuration](https://huggingface.co/nvidia/Nemotron-Labs-Cascade-3-30B-A3B/blob/69f8b672dd1512d2c3025183798d2276ef400c52/config.json):
+2,688 channels, a vocabulary of 131,072, 52 blocks, each a residual of its own, in this order:
+
+    MEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEMEME
+
+- `M` (23), Mamba-2: 64 heads of 64 channels, 8 B/C groups, 128 states a channel, a 4-tap causal convolution, the gate
+  before the grouped RMS norm. It carries 23 x 4,096 x 128 states and three convolution inputs a channel.
+- `E` (23): 6 of 128 experts by sigmoid score plus a correction; the scores themselves, normalized and scaled by 2.5,
+  weigh them. A shared expert is added. Both use squared ReLU, 1,856 and 3,712 wide.
+- `*` (6): 32 query heads over 2 key/value heads of 128, no rotary embedding (`rope_theta` in the file is not used).
+
+**Decision: its own process.** Every family in `src/` runs mixer and feed-forward in one layer; this model has blocks of
+one or the other. `osmos-serve-cascade3` holds the forward and speaks `osmos-serve`'s protocol, so `osmos-api`, the
+templates, the tokenizer, `gen_parse`, the sampler and, since the port below, the matrix and attention kernels are
+the ones other families use. `osmos-serve` does not change. The cost: one conversation, no drafter, no kept state on disk. Should it earn a place in `src/`, the
+kernels and tests move with it.
+
+**Arithmetic.** The matrices are osmos's (`mm_tokens_x16`, `mm_group`): F16 inputs, the file's weights unpacked to F16,
+sums in FP32. The router (`mv_strided`), the norms, Mamba's scan and its state are FP32. Attention is Muse-Glimmer's
+(`attn_core`, 16 query heads a key head), its keys and values F16; the gate it multiplies by is held at 1, this model
+having none. A lane sums the same elements in the same order however many rows are read together, and attention's chunks
+of keys start at fixed positions, so a prompt's logits have the same bits read 1, 7, 512 or 2,048 tokens at a time, and decode's are a prompt's. An input past
+F16's range refuses the request: an FP32 rerun of its chunk would give the rows beside it other bits.
+
+**What F16 costs.** Against the NumPy forward, 279 rows of a tool prompt: mean KL 0.011, median 0.0004, 271 top tokens the
+same. The FP32 kernels before the port: 5e-11. Nearly all of it is at a few rows with several
+likely next tokens. The FP32 kernels with their matrices' inputs cut to 11 bits and no limit on range drift as far (0.011),
+so it is F16's precision; scaling the inputs would not help. On 512 rows of code after 1,536: KL 0.0004, perplexity
+2.2510 -> 2.2474. Attention's F16 keys and values alone, over 32,000 tokens of code, a row every 128: median KL 0.0002 in
+the first 8K and 0.00006 after, 248 of 250 top tokens the same, perplexity up 0.4 % (to 8K), 0.9 % (to 16K) and 1.2 % (to
+32K). Longer prompts were not compared.
+
+**Before the port: where a prompt's time went.** The first version read 73 tok/s. Timed kernel by kernel on three real blocks (`M`, `E`,
+`*`), scaled to the model, ms a token:
+
+| | first version, 128-token chunks | FP32 kernels, 512-token chunks |
+|---|---:|---:|
+| experts | 6.68 | 0.81 |
+| Mamba in and out | 3.96 | 0.51 |
+| shared expert | 2.09 | 0.27 |
+| attention's matrices | 0.65 | 0.08 |
+| attention, 32,768 tokens before | 3.41 | 0.63 |
+
+- *Matrices.* A wave summed one output row for eight prompt rows, so each input was loaded again for every output row.
+  Now a wave holds 4 output rows by 8 prompt rows: an input's load serves four. The bits do not change. 16 prompt rows
+  read the wide matrices 13 % faster and the experts no faster; 2 output rows by 16 were slower on the experts and the wide matrices.
+- *Chunks.* At 128 tokens an expert has 6 rows on average and its weights are still read whole. At 512 it has 24. 1,024
+  gained nothing more.
+- *Attention* went one position at a time, a lane a dimension, with a reduction across the wave for every score. Keys
+  are now stored by dimension, 32 positions together, so a lane scores a position and needs no reduction. A span of 128
+  positions is scored, weighed and summed, and the spans are joined in order. Four prompt rows a wave; eight spill
+  registers and take 2.5 times as long.
+- *Decode's attention* was one wave a head walking the whole conversation, waiting on each load: 94 ms a token at 32,768
+  tokens. Its spans now run side by side and are joined after: 2.8 ms, the same bits as a prompt's.
+
+This changed the logits' last bits (attention's order of sums).
+
+**The port onto osmos's kernels** (0.40.0, ROCm 10.1, 140 W, tok/s; a commit a row):
+
+| | 2K prompt | 8K prompt | decode |
+|---|---:|---:|---:|
+| FP32 kernels | 610 | 579 | 52.5 |
+| the matrices outside the experts | 987 | 928 | 58.4 |
+| the experts, sorted into 16-row tiles | 1,752 | 1,562 | 58.6 |
+| the router | 1,825 | 1,649 | 60.1 |
+| 2,048-token chunks, the scan four channels a wave | 2,564 | 2,254 | 60.2 |
+| norms that add the residual and write F16 | 2,714 | 2,360 | 61.3 |
+| attention | 2,800 | 2,802 | 62.5 |
+
+- *Chunks.* 1,024 gained nothing on the FP32 kernels; on these, 8K reads at 1,650 / 1,870 / 1,980 tok/s with 512 / 1,024 /
+  2,048. 2,048 is `MM_MAX_TOKENS`. A STOP is seen between chunks.
+- *Scan.* Each channel read its group's B and C again. Four neighbours a wave read them once: 2.2x on 2,048 rows, the same
+  bits. Two and eight were slower at every size from 8 rows.
+- *Attention.* A 2,048-row chunk, ms, before and after: 5.5 / 2.3 with 2,048 keys, 41 / 13 with 8,192, 334 / 41 with
+  32,768, 1,261 / 146 with 131,072. A cold prompt of 131,084 tokens: 301.5 -> 69.6 s. It is still dense: a token's cost
+  grows with the tokens before it.
+- *Decode* is 90 % matrices, read near the memory's speed; 470 launches a token, 400 before the port and 650 at its most.
+
+**What is kept.** The prompt's state (Mamba's, the convolution's, keys and values, the last row) is copied apart after
+the read; the reply never touches it. Two such copies are kept. A read a client cancels keeps what it had read, and the
+same prompt goes on from there. Mamba's state cannot be rolled back, so a prompt that leaves a kept one is read from the
+start. A client that drops earlier reasoning at the next user message leaves the kept prompt too.
+Memory is checked before the weights are loaded: 6 KiB a token for each copy, the working one included.
+
+**Template.** NVIDIA's `chat_template.jinja`, byte for byte (`cchat_render`), against its own rendering of 32 chats. It
+writes a scalar as Python's `str` (`True`, `None`) and a schema's extra keys one by one, unlike Qwen's; completions are
+Qwen's format. Digits are split one by one (pre `tekken`).
+
+**Checked** by `tools/cascade3/engine_test.py`: every row's logits of a 28- and a 279-token prompt against a NumPy
+forward written from NVIDIA's `modeling_nemotron_h.py`; chunk sizes; kept prompts extended, replayed, evicted and left; a cancelled read;
+sampling; refusals. No other engine's logits were compared, and no quality evaluation was run.

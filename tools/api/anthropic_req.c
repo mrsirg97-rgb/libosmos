@@ -606,7 +606,7 @@ static const char *map_effort_for_dialect(const Dialect *d, const char *eff)
     return d->hy4 && d->hy4->efforts[0][0] ? eff : NULL; /* request_hy4 maps it to a level the template names */
   if (!strcmp(d->arch, "mistral5"))
     return !strcmp(eff, "xhigh") ? "max" : eff;
-  if (!strcmp(d->arch, "lfm3") || !strcmp(d->arch, "minicpm5_moe"))
+  if (!strcmp(d->arch, "lfm3") || !strcmp(d->arch, "minicpm5_moe") || !strcmp(d->arch, "nemotron_h_moe"))
     return "high";
   return eff; /* deepseek41, inkling2, inkling2_loop accept low/medium/high/xhigh/max */
 }

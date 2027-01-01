@@ -2,6 +2,7 @@ CC := gcc
 # -MMD -MP: each object's headers recorded (build/*.d), so a changed header rebuilds what includes it
 DEPFLAGS = -MMD -MP
 CFLAGS = -Wall -Wextra -Werror -Iinclude -Isrc/model -Isrc/mem -O2 -g
+CXXFLAGS = -Wall -Wextra -Werror -std=c++17 -Iinclude -O2 -g
 LDLIBS := -lpthread -lm
 
 AR := ar
@@ -50,7 +51,7 @@ HIPCC := $(ROCM)/bin/hipcc
 HIP_RUNPATH := -Wl,-rpath,$(ROCM)/lib -Wl,--enable-new-dtags -no-pie
 HIP_ARCH ?= gfx1151
 OBJS := $(patsubst $(SRC_DIR)/%.c,$(OBJ_DIR)/%.o,$(SRCS))
-TESTS := $(patsubst $(TEST_DIR)/%.c, $(BIN_DIR)/%, $(wildcard $(TEST_DIR)/*.c))
+TESTS := $(patsubst $(TEST_DIR)/%.c, $(BIN_DIR)/%, $(wildcard $(TEST_DIR)/*.c)) $(BIN_DIR)/test_cascade3
 
 LIB := $(LIB_DIR)/libosmos.a
 HIP_LIB := $(LIB_DIR)/libosmos_hip.a
@@ -177,6 +178,27 @@ $(API): $(API_OBJS) $(LIB)
 	$(CC) $(API_OBJS) -L$(LIB_DIR) -losmos $(LDLIBS) -o $@
 api: $(API)
 
+# Cascade 3 (tools/cascade3): its own engine process beside osmos-serve, speaking the same protocol to osmos-api
+CASCADE := $(BIN_DIR)/osmos-serve-cascade3
+CASCADE_OBJS := $(OBJ_DIR)/tools/cascade3/main.o $(OBJ_DIR)/tools/cascade3/validate_hip.o
+$(OBJ_DIR)/tools/cascade3/main.o: tools/cascade3/main.hip
+	@mkdir -p $(dir $@)
+	$(HIPCC) -O3 -ffp-contract=off -std=c++17 -Wall -Wextra -Werror $(DEPFLAGS) -Iinclude -I$(KERNEL_DIR) --offload-arch=$(HIP_ARCH) -c $< -o $@
+$(OBJ_DIR)/tools/cascade3/validate_hip.o: tools/cascade3/validate.cc
+	@mkdir -p $(dir $@)
+	$(HIPCC) -O2 -std=c++17 -Wall -Wextra -Werror $(DEPFLAGS) -Iinclude -c $< -o $@
+$(OBJ_DIR)/tools/cascade3/validate.o: tools/cascade3/validate.cc
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) $(DEPFLAGS) -c $< -o $@
+$(CASCADE): $(CASCADE_OBJS) $(LIB) $(HIP_LIB) | $(BIN_DIR)
+	$(HIPCC) $(CASCADE_OBJS) -L$(LIB_DIR) -losmos_hip -losmos -lhsa-runtime64 $(NPU_LIBS) $(LDLIBS) $(HIP_RUNPATH) -o $@
+$(BIN_DIR)/test_cascade3_file: tools/cascade3/file_test.cc $(OBJ_DIR)/tools/cascade3/validate.o $(LIB) | $(BIN_DIR)
+	@mkdir -p $(OBJ_DIR)/tools/cascade3
+	$(CXX) $(CXXFLAGS) $(DEPFLAGS) -MF $(OBJ_DIR)/tools/cascade3/file_test.d $(filter %.cc %.o,$^) -L$(LIB_DIR) -losmos $(LDLIBS) -o $@
+$(BIN_DIR)/test_cascade3: $(TEST_DIR)/test_cascade3.cc $(OBJ_DIR)/tools/cascade3/validate.o $(LIB) | $(BIN_DIR) $(OBJ_DIR)/tests
+	$(CXX) $(CXXFLAGS) $(DEPFLAGS) -Itools/cascade3 -MF $(OBJ_DIR)/tests/test_cascade3.d $(filter %.cc %.o,$^) -L$(LIB_DIR) -losmos $(LDLIBS) -o $@
+cascade3: $(API) $(CASCADE) $(BIN_DIR)/test_cascade3_file
+
 $(BIN_DIR)/test_api_safety: $(TEST_DIR)/test_api_safety.c $(API_LIB_OBJS) $(LIB) | $(BIN_DIR)
 	$(CC) $(CFLAGS) $(DEPFLAGS) -Itools/api -Isrc/text -MF $(OBJ_DIR)/tests/test_api_safety.d $< $(API_LIB_OBJS) -L$(LIB_DIR) -losmos $(LDLIBS) -o $@
 
@@ -208,7 +230,7 @@ $(REQUANT_INK2_MTP): tools/requant/requant_ink2_mtp.c $(GGML)/build-ggml/ggml/sr
 requant: $(REQUANT) $(REQUANT_INK2) $(REQUANT_INK2_MTP)
 
 # the GPU's tests built, not run (CI: no gfx1151 there)
-gpu-build: $(GPU_TESTS) $(BENCH) $(SERVE) $(VISION)
+gpu-build: $(GPU_TESTS) $(BENCH) $(SERVE) $(VISION) $(CASCADE)
 
 # the GPU's tests (a gfx1151 and the model): exit 77 is a skip
 gpu-tests: $(GPU_TESTS)
@@ -247,10 +269,10 @@ tests: $(TESTS)
 # ThreadSanitizer
 asan:
 	$(MAKE) clean
-	$(MAKE) CFLAGS="-Wall -Wextra -Werror -Iinclude -Isrc/model -Isrc/mem -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all" LDLIBS="-lpthread -lm -fsanitize=address,undefined" tests
+	$(MAKE) CFLAGS="-Wall -Wextra -Werror -Iinclude -Isrc/model -Isrc/mem -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all" CXXFLAGS="-Wall -Wextra -Werror -std=c++17 -Iinclude -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all" LDLIBS="-lpthread -lm -fsanitize=address,undefined" tests
 
 tsan:
 	$(MAKE) clean
-	$(MAKE) CFLAGS="-Wall -Wextra -Werror -Iinclude -Isrc/model -Isrc/mem -O1 -g -fsanitize=thread" LDLIBS="-lpthread -lm -fsanitize=thread" tests
+	$(MAKE) CFLAGS="-Wall -Wextra -Werror -Iinclude -Isrc/model -Isrc/mem -O1 -g -fsanitize=thread" CXXFLAGS="-Wall -Wextra -Werror -std=c++17 -Iinclude -O1 -g -fsanitize=thread" LDLIBS="-lpthread -lm -fsanitize=thread" tests
 
-.PHONY: all clean tests asan tsan gpu-tests gpu-build serve requant api api-test vision bench calibrate-dense
+.PHONY: all clean tests asan tsan gpu-tests gpu-build serve requant api api-test vision bench calibrate-dense cascade3

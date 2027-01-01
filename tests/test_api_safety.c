@@ -23,6 +23,7 @@
 #include "cli.h"
 #include "config.h"
 #include "dialect.h"
+#include "dialect_grammar.h"
 #include "image.h"
 #include "loop.h"
 #include "osmos/model/gguf.h"
@@ -3204,6 +3205,156 @@ static void test_0387_prefill_step_and_draft_metrics(void)
   printf("  0.38.7 prefill_step config alias & spec-decode /metrics counters ok\n");
 }
 
+static void test_cascade3_api_integration(void)
+{
+  char err[OSMOS_ERR] = "";
+  const Dialect *dc = dialect_of("nemotron_h_moe", "tekken", NULL);
+  CHECK(dc != NULL && !strcmp(dc->arch, "nemotron_h_moe"));
+  CHECK(dc->answer_after == NULL);
+  CHECK(!strcmp(dc->eos, "<|im_end|>"));
+
+  /* 1. Thinking budget must fail closed at request-parse time (HTTP 400, incl. Anthropic & count_tokens) */
+  const char *tb_body =
+      "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":128}}";
+  Json *jb = json_parse(tb_body, strlen(tb_body), err);
+  CHECK(jb != NULL);
+  Request rq;
+  osmos_clear(err);
+  CHECK(!request_read_with(jb, dc, false, false, false, 0.0, 1.0, 0, 0.0, API_TREE_MAX, NULL, NULL, &rq, err));
+  CHECK(strstr(err, "Cascade 3") != NULL);
+  json_free(jb);
+
+  const char *anth_tb = "{\"model\":\"osmos-cascade3\",\"max_tokens\":256,"
+                        "\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":128},"
+                        "\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+  jb = json_parse(anth_tb, strlen(anth_tb), err);
+  CHECK(jb != NULL);
+  for (int co = 0; co < 2; co++)
+  {
+    osmos_clear(err);
+    CHECK(!anthropic_request_read_with(jb, dc, false, false, false, 0.0, 1.0, 0, 0.0, API_TREE_MAX, co != 0, &rq, err));
+    CHECK(strstr(err, "Cascade 3") != NULL);
+  }
+  json_free(jb);
+
+  /* Defense in depth: dialect_think_budget() also rejects if invoked directly */
+  memset(&rq, 0, sizeof rq);
+  rq.reasoning_budget_tokens = 128u;
+  GenThink tb;
+  osmos_clear(err);
+  CHECK(!dialect_think_budget(dc, NULL, &rq, &tb, err));
+  CHECK(strstr(err, "Cascade 3") != NULL);
+
+  /* 2. Anthropic Messages API adaptive thinking effort maps cleanly to Cascade 3 */
+  const char *anth_body = "{\"model\":\"osmos-cascade3\",\"max_tokens\":64,\"thinking\":{\"type\":\"adaptive\"},"
+                          "\"output_config\":{\"effort\":\"medium\"},"
+                          "\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+  jb = json_parse(anth_body, strlen(anth_body), err);
+  CHECK(jb != NULL);
+  osmos_clear(err);
+  CHECK(anthropic_request_read_with(jb, dc, false, false, false, 0.0, 1.0, 0, 0.0, API_TREE_MAX, false, &rq, err));
+  CHECK(rq.mode == CHAT_THINKING);
+  request_free(&rq), json_free(jb);
+
+  /* 3. Structured output, named tool_choice, and Cascade 3 Tekken refused-token parser */
+  const char *tools_json = "[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"parameters\":{\"type\":\"object\"}}}]";
+  Json *tj = json_parse(tools_json, strlen(tools_json), err);
+  CHECK(tj != NULL);
+  CHECK(!dialect_tools_have_name(dc, tj, "get_weather", strlen("get_weather")));
+  const char *strict_json = "[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"strict\":true,\"parameters\":{\"type\":\"object\"}}}]";
+  Json *sj = json_parse(strict_json, strlen(strict_json), err);
+  CHECK(sj != NULL);
+  const struct
+  {
+    DialectConstraint c;
+    const char *says;
+  } unheld[] = {
+      {{.tools = tj, .tool_choice = TC_REQUIRED}, "tool_choice: 'required' is not supported by Cascade 3"},
+      {{.tools = tj, .tool_choice = TC_NONE}, "tool_choice: 'none' is not supported by Cascade 3"},
+      {{.tools = tj, .disable_parallel_tools = true}, "parallel_tool_calls: false is not supported by Cascade 3"},
+      {{.rf_kind = RF_JSON_OBJECT}, "response_format: not supported by Cascade 3"},
+      {{.tools = sj}, "tools: strict is not supported by Cascade 3"},
+  };
+  for (size_t i = 0; i < sizeof unheld / sizeof *unheld; i++)
+    CHECK(!dialect_grammar_build(dc, NULL, &unheld[i].c, err) && !strcmp(err, unheld[i].says));
+  const DialectConstraint no_tools = {.tool_choice = TC_NONE, .disable_parallel_tools = true};
+  CHECK(!dialect_constraint_active(&no_tools)); /* (nothing to hold: answered) */
+  json_free(tj), json_free(sj);
+
+  const char *named_tc =
+      "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],"
+      "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"parameters\":{\"type\":\"object\"}}}],"
+      "\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"get_weather\"}}}";
+  jb = json_parse(named_tc, strlen(named_tc), err);
+  CHECK(jb != NULL);
+  osmos_clear(err);
+  CHECK(!request_read_with(jb, dc, false, false, false, 0.0, 1.0, 0, 0.0, API_TREE_MAX, NULL, NULL, &rq, err));
+  CHECK(strstr(err, "Cascade 3") != NULL && strstr(err, "unknown tool") == NULL);
+  json_free(jb);
+
+  /* Cascade 3 uses its own Tekken refused list: Qwen multimodal tokens pass as ordinary text; Tekken control tokens refused */
+  {
+    Request pr = {.mode = CHAT_PLAIN};
+    JsonBuf out = {0};
+    const char *qwen_lit = "mention <|endoftext|> and <|image_pad|> safely<|im_end|>";
+    osmos_clear(err);
+    CHECK(dc->parse(dc, &pr, qwen_lit, qwen_lit, strlen(qwen_lit), &out, err));
+    CHECK(out.p && strstr(out.p, "<|endoftext|>") != NULL && strstr(out.p, "<|image_pad|>") != NULL);
+    free(out.p);
+    const char *tekken_bad[] = {"bad <s> token<|im_end|>", "bad [INST] token<|im_end|>",
+                                "bad <|im_start|> token<|im_end|>", "bad <tool_response> token<|im_end|>"};
+    for (size_t i = 0; i < sizeof tekken_bad / sizeof *tekken_bad; i++)
+    {
+      JsonBuf bo = {0};
+      osmos_clear(err);
+      CHECK(!dc->parse(dc, &pr, tekken_bad[i], tekken_bad[i], strlen(tekken_bad[i]), &bo, err));
+      CHECK(strstr(err, "special token") != NULL);
+      free(bo.p);
+    }
+  }
+
+  /* 4. /v1/models honestly reports Cascade 3 capabilities (no CFG, no reasoning_budget, tool_choice auto only) */
+  Api a;
+  memset(&a, 0, sizeof a);
+  a.d = dc;
+  a.parallel = 1;
+  a.started = 1700000000;
+  snprintf(a.model, sizeof a.model, "osmos-cascade3");
+  snprintf(a.pack, sizeof a.pack, "cascade3");
+  pthread_mutex_init(&a.engine.mu, NULL);
+  pthread_mutex_init(&a.engine.wmu, NULL);
+  a.engine.in_fd = a.engine.out_fd = -1;
+  a.engine.ready = true, a.engine.max_ctx = 16384;
+
+  int sv[2];
+  CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+  Http h = {0};
+  h.fd = sv[0];
+  api_models(&a, &h, false);
+  shutdown(sv[0], SHUT_WR);
+  char body[8192];
+  size_t got = 0;
+  for (;;)
+  {
+    const ssize_t n = recv(sv[1], body + got, sizeof body - 1 - got, 0);
+    if (n <= 0)
+      break;
+    got += (size_t)n;
+  }
+  body[got] = '\0';
+  close(sv[0]), close(sv[1]);
+  CHECK(strstr(body, "\"structured_outputs\": false") != NULL);
+  CHECK(strstr(body, "\"json_object\": false") != NULL);
+  CHECK(strstr(body, "\"json_schema\": false") != NULL);
+  CHECK(strstr(body, "\"tool_choice\": [\"auto\"]") != NULL);
+  CHECK(strstr(body, "\"parallel_tool_calls\": false") != NULL);
+  CHECK(strstr(body, "\"strict_tools\": false") != NULL);
+  CHECK(strstr(body, "\"reasoning\": true") != NULL);
+  CHECK(strstr(body, "\"reasoning_budget\": false") != NULL);
+  engine_destroy(&a.engine);
+  printf("  Cascade 3 API integration (Anthropic effort, think_budget refusal, CFG fail-closed, /v1/models) ok\n");
+}
+
 int main(void)
 {
   printf("[test_api_safety] start\n");
@@ -3232,6 +3383,7 @@ int main(void)
   test_thinking_budget_request();
   test_anthropic_api();
   test_0387_prefill_step_and_draft_metrics();
+  test_cascade3_api_integration();
   printf("[test_api_safety] ok\n");
   return 0;
 }
