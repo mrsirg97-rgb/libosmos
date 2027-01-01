@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.41.1]: A Server Test That Failed by Chance
+
+The engine, the server and the kernels are 0.41.0's. `--npu` still fetches 0.41.0's kernel.
+
+- **The test (`tests/test_serve_safety.c`, from 0.38.7):** CI failed on `main` after 0.41.0 merged, on code that had passed on its branch. Three checks send the mock engine two requests and expect them to run together. The reader posts requests one at a time, and on a busy machine it could be paused between the two, so the mock answered the first alone. With the cores kept busy, 20 of 384 runs failed.
+- **The fix:** those mocks now take 20 ms to read a prompt, as others in the file already do. 0 of 576 runs failed, and the file also passes with a 3 ms pause forced between the two requests.
+
 ## [0.41.0]: Universal Shape-Agnostic XDNA 2 Dense GEMM Engine (`NpuDense`)
 
 Replaces per-model, per-shape hardcoded dense NPU kernels (`8.73 TFLOP/s` on `osmos1.7b` `Q8_0` only) with a single universal **2D-ATB v3 `bfp16ebs8 -> bf16-acc` contiguous bf16-drain** XDNA 2 dense GEMM engine (`33.0 TFLOP/s` solo ceiling in normal `default` power mode) that works across arbitrary projection widths, all 29 `quant::Type`s plus native `Fq4Mat` (W4A8), tunable `--npu-share` in `(0, 1.0]` (including 100% NPU low-wattage operation), and four families/subsystems: **Muse-Glimmer-1.5** (`mg`), **OsmosVision** (`Pixtral`, `Qwen3-VL`, `Muse ViT`), **NemoChonk-Nano 95B** (`m5`), and **LFM3** (`osmos1.7b`).
