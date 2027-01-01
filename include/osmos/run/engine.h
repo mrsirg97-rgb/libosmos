@@ -72,8 +72,8 @@ typedef struct OsmosOptions
   uint64_t fill;        /* the system's RAM a sizing leaves free, bytes (osmos-serve's --fill; 0: all of it the cache's) */
   bool stream_ngram;    /* Qwen's n-gram table read from its file a step at a time, not held in GPU memory (DeepSeek's
                            Engram always is) */
-  const char *npu;      /* the NPU's kernels' directory (forward_npu), or NULL: the GPU alone */
-  float npu_share;      /* its share of a prompt step's layer's pairs: 0 the model's default (OSMOS_NPU_SHARE_*) */
+  const char *npu;      /* the NPU's kernels' directory (forward_npu / atb-bfp16), or NULL: the GPU alone */
+  float npu_share;      /* static NPU offload share in (0, 1.0] for dense or (0, 1.0) for MoE (0: family default) */
   bool kv_q8;           /* Inkling's full layers' cached values Q8, not Q5 (osmos-serve's --kv-q8; the others refuse it) */
   bool profile;         /* a measurement's build: a step's sections timed, said at its destroy (osmos-serve's --profile;
                            Inkling's - the others refuse it) */
@@ -182,6 +182,7 @@ vision - image input, every family's one contract
 /* the NPU's default shares: each model's best measured */
 #define OSMOS_NPU_SHARE_DS 0.08f
 #define OSMOS_NPU_SHARE_QWEN 0.06f
+#define OSMOS_NPU_SHARE_DENSE 0.40f
 
 /* the counters a bench and the server's stats read: zeros where a family has none */
 typedef struct OsmosStats

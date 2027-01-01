@@ -29,8 +29,8 @@ HIP_SRCS := $(shell find $(SRC_DIR) -name 'hip_*.c')
 # library and links XRT into its binaries; else its stub (hip_npu_none.c), and no XRT anywhere
 NPU ?= 0
 ifeq ($(NPU),1)
-HIP_SRCS := $(filter-out $(SRC_DIR)/npu/hip_npu_none.c,$(HIP_SRCS))
-NPU_OBJS := $(OBJ_DIR)/npu/npu_xrt.o
+HIP_SRCS := $(filter-out $(SRC_DIR)/npu/hip_npu_none.c $(SRC_DIR)/npu/hip_npu_dense_none.c,$(HIP_SRCS))
+NPU_OBJS := $(OBJ_DIR)/npu/npu_xrt.o $(OBJ_DIR)/npu/npu_dense.o $(OBJ_DIR)/npu/npu_atb_txn.o
 NPU_LIBS := -lxrt_coreutil
 endif
 HIP_OBJS := $(patsubst $(SRC_DIR)/%.c,$(OBJ_DIR)/%.o,$(HIP_SRCS))
@@ -79,6 +79,14 @@ $(OBJ_DIR)/npu.$(NPU):
 $(OBJ_DIR)/npu/npu_xrt.o: $(SRC_DIR)/npu/npu_xrt.cpp
 	@mkdir -p $(dir $@)
 	$(HIPCC) -O2 -Wall -Werror $(DEPFLAGS) -Iinclude -I$(SRC_DIR)/npu/include -c $< -o $@
+
+$(OBJ_DIR)/npu/npu_dense.o: $(SRC_DIR)/npu/npu_dense.cpp $(SRC_DIR)/npu/npu_atb_txn.h
+	@mkdir -p $(dir $@)
+	$(HIPCC) -O2 -std=c++17 -Wall -Werror $(DEPFLAGS) -Iinclude -I$(SRC_DIR)/npu/include -c $< -o $@
+
+$(OBJ_DIR)/npu/npu_atb_txn.o: $(SRC_DIR)/npu/npu_atb_txn.cpp $(SRC_DIR)/npu/atb_bfp16_dispatch.inc $(SRC_DIR)/npu/npu_atb_txn.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) $(DEPFLAGS) -I$(SRC_DIR)/npu/include -c $< -o $@
 
 # the CPU lane (src/cpu) and LSA reference (src/lsa/lsa.c): no contraction but the fmaf they write (as the kernels')
 $(OBJ_DIR)/cpu/%.o: override CFLAGS += -ffp-contract=off -mavx2 -mfma -mf16c -I$(KERNEL_DIR)

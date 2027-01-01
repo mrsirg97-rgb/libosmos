@@ -14,6 +14,8 @@
 extern "C" {
 #endif
 
+struct NpuDense;
+
 typedef struct GpuMatCtx
 {
   void *stream;
@@ -24,6 +26,8 @@ typedef struct GpuMatCtx
   bool bf16_split;     /* true: that BF16 as MM_BF16_SPLIT (its bits) */
   bool prefer_mm_tile; /* true (MC5/MG): use mm_tokens directly when !*ready && n <= MM_MAX_TOKENS */
   W4a4Act w4_act;      /* q == NULL when W4A4 disabled */
+  struct NpuDense *npu; /* optional XDNA 2 dense GEMM engine (active only on read == true; NULL disables) */
+  uint32_t npu_y_rows;  /* writable row capacity of y (0: conservative n rows, stages <512 tail safely) */
 } GpuMatCtx;
 
 bool gpu_mat_mm_ok(const GpuMatCtx *c, uint32_t type, uint32_t rows, uint32_t cols);

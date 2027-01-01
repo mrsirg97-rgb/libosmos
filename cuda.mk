@@ -22,7 +22,7 @@ CUDA_LINK = -L$(CUDA)/lib64 -lcudart -Wl,-rpath,$(CUDA)/lib64 -lpthread -lm
 # the vision encoder (src/vision/hip_vision.c, kernels/vit.hip) out: its attention's softmax rows are RDNA's WMMA
 # lane layout (a lane's 8 rows, port.h's osmos_slots); CUDA's when vision comes to it
 CUDA_HOST_SRCS := $(filter-out $(SRC_DIR)/vision/%,$(filter-out $(SRC_DIR)/mem/hip_slots.c,$(filter-out $(SRC_DIR)/npu/%,$(shell find $(SRC_DIR) -name 'hip_*.c')))) \
-	$(SRC_DIR)/npu/hip_npu_none.c $(SRC_DIR)/vision/cuda_vision_none.c $(SRC_DIR)/mem/cuda_slots.c \
+	$(SRC_DIR)/npu/hip_npu_none.c $(SRC_DIR)/npu/hip_npu_dense_none.c $(SRC_DIR)/vision/cuda_vision_none.c $(SRC_DIR)/mem/cuda_slots.c \
 	$(SRC_DIR)/hy4/cuda_hy4_cpu_q4_128.c
 CUDA_HOST_OBJS := $(patsubst $(SRC_DIR)/%.c,$(CUDA_OBJ)/%.o,$(CUDA_HOST_SRCS))
 # -Wno-pass-failed: an unroll clang's CUDA pipeline declines (the MoE routers') is a speed, not a result
