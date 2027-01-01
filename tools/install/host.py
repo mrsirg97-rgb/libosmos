@@ -167,6 +167,37 @@ def tools(download, build=True, which=None, exists=None, rocm_dir=None, versions
     return True, "the tools: " + (", ".join(need) or "none needed")
 
 
+# npu_firmware.h's NPU_PMFW_MIN: the first power firmware with AMD's fix for GPU and NPU work at once (ROCm/TheRock#8709)
+PMFW_MIN = 0x0a640800
+
+
+def _hex(*path):
+    """the hex number a sysfs file holds, or None"""
+    try:
+        with open(os.path.join(*path)) as f:
+            return int(f.read(), 16)
+    except (OSError, ValueError):
+        return None
+
+
+def npu_firmware(sys_root="/sys", env=None):
+    """(ok, why): Strix Halo's power firmware against PMFW_MIN, as the engine asks it before it opens the NPU"""
+    env = os.environ if env is None else env
+    for dev in glob.glob(os.path.join(sys_root, "bus", "pci", "devices", "*")):
+        if _hex(dev, "vendor") != AMD or _hex(dev, "device") not in STRIX_HALO:
+            continue
+        v = _hex(dev, "fw_version", "smc_fw_version")
+        name = "unreadable" if v is None else ".".join(str(v >> s & 255) for s in (24, 16, 8, 0))
+        if v is not None and v >= PMFW_MIN:
+            return True, f"power firmware {name}"
+        if env.get("OSMOS_NPU_OLD_FIRMWARE") == "1":
+            return True, f"power firmware {name}: OSMOS_NPU_OLD_FIRMWARE=1 takes its risk of hangs"
+        return False, (f"power firmware {name}: before 10.100.8.0 the GPU and NPU both busy can hang or reset the machine "
+                       "(https://github.com/ROCm/TheRock/issues/8709) - update the BIOS, or run without --npu "
+                       "(OSMOS_NPU_OLD_FIRMWARE=1 takes the risk)")
+    return True, ""  # not a Strix Halo
+
+
 def npu(devices=None, libs=None, header="/usr/include/xrt/xrt_kernel.h", build=True):
     """(ok, why): an AMD NPU osmos can use (0.7.0's --npu) - its device (the amdxdna driver's /dev/accel/accel*),
     XRT's runtime library and, to build, its headers (libxrt-dev)"""

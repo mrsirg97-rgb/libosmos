@@ -515,6 +515,9 @@ def run():
     if a.npu:
         if not check(host.npu(build=not a.no_build)):
             raise SystemExit("--npu: no NPU osmos can use here - the line above says why (without --npu the GPU runs it)")
+        fw = host.npu_firmware()
+        if fw[1] and not check(fw):
+            raise SystemExit("--npu: not safe on this firmware - the line above says why")
         for pid in a.packs:
             if not m["packs"][pid].get("npu"):
                 raise SystemExit(f"--npu: pack {pid} has no NPU kernels (the GPU alone runs it)")
