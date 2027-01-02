@@ -359,6 +359,44 @@ static void check_quant_pack_q4_0() {
   std::printf("  quant_pack_q4_0 refusals + round-trip (%u blocks): ok\n", kBlocks);
 }
 
+static void check_bf16r_roundtrip() {
+  constexpr uint32_t kRows = 32;
+  for (uint32_t cols : {2048u, 3072u, 4096u, 12288u}) {
+    const uint64_t n = (uint64_t) kRows * cols;
+    std::vector<uint16_t> h(n);
+    uint32_t s = 0x12345678u ^ cols;
+    for (uint64_t i = 0; i < n; i++) {
+      s = s * 1664525u + 1013904223u;
+      uint16_t b = (uint16_t) (s >> 16);
+      if ((b & 0x7F80u) == 0x7F80u) b &= 0x7F7Fu;
+      h[i] = b;
+    }
+    uint16_t *dw = nullptr, *dr = nullptr, *dip = nullptr;
+    float *df1 = nullptr, *df2 = nullptr;
+    CHECK(hipMalloc(&dw, n * 2) == hipSuccess && hipMalloc(&dr, n * 2) == hipSuccess &&
+          hipMalloc(&dip, n * 2) == hipSuccess && hipMalloc(&df1, n * 4) == hipSuccess &&
+          hipMalloc(&df2, n * 4) == hipSuccess);
+    CHECK(hipMemcpy(dw, h.data(), n * 2, hipMemcpyHostToDevice) == hipSuccess &&
+          hipMemcpy(dip, h.data(), n * 2, hipMemcpyHostToDevice) == hipSuccess);
+    CHECK(quant_repack_bf16r(dw, kRows, cols, dr, nullptr) && quant_repack_bf16r(dip, kRows, cols, dip, nullptr));
+    CHECK(quant_dequant(QTYPE_BF16, dw, n, df1, nullptr) && quant_dequant_bf16r(dr, kRows, cols, df2, nullptr));
+    CHECK(hipDeviceSynchronize() == hipSuccess);
+    std::vector<uint16_t> hr(n), hip_v(n);
+    std::vector<uint32_t> f1(n), f2(n);
+    CHECK(hipMemcpy(hr.data(), dr, n * 2, hipMemcpyDeviceToHost) == hipSuccess &&
+          hipMemcpy(hip_v.data(), dip, n * 2, hipMemcpyDeviceToHost) == hipSuccess && hr == hip_v);
+    CHECK(hipMemcpy(f1.data(), df1, n * 4, hipMemcpyDeviceToHost) == hipSuccess &&
+          hipMemcpy(f2.data(), df2, n * 4, hipMemcpyDeviceToHost) == hipSuccess && f1 == f2);
+    CHECK(!quant_repack_bf16r(dw, 15, cols, dr, nullptr) && !quant_repack_bf16r(dw, kRows, 1024, dr, nullptr) &&
+          !quant_repack_bf16r(dw, kRows, 2304, dr, nullptr) && !quant_repack_bf16r(dw, kRows, 9216, dr, nullptr) &&
+          !quant_repack_bf16r(dw, kRows, 17408, dr, nullptr) && !quant_dequant_bf16r(dr, kRows, 1024, df2, nullptr) &&
+          !quant_dequant_bf16r(dr, kRows, 9216, df2, nullptr));
+    CHECK(hipFree(dw) == hipSuccess && hipFree(dr) == hipSuccess && hipFree(dip) == hipSuccess &&
+          hipFree(df1) == hipSuccess && hipFree(df2) == hipSuccess);
+  }
+  std::printf("  QUANT_BF16R repack/dequant round-trip (2048/3072/4096/12288) + refusals (incl. 9216): 0-ULP ok\n");
+}
+
 int main() {
   std::printf("[test_quant_gpu] start\n");
   const char* home = std::getenv("HOME");
@@ -374,6 +412,7 @@ int main() {
   std::printf("  refusals: F32 and unknown types, values not whole blocks\n");
   check_q4_0_f16_exhaustive();
   check_quant_pack_q4_0();
+  check_bf16r_roundtrip();
   check_q2_0_f16_exhaustive();
   check_mxfp4_f16_exhaustive();
   check_mxfp8_f16_exhaustive();

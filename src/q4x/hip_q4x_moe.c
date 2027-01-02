@@ -436,8 +436,9 @@ bool q4x_moe_shared(Q4xForward *f, const Q4xLayer *L, uint32_t n)
   const Q4xX16 *sw_side = sh_down_mm ? (side_stream ? &side_b : q4x_side(f, n, sff, &sd)) : NULL;
   const bool need_shg = !sh_down_mm || (!side_stream && n > MM_MAX_TOKENS) ||
                         (f->recur && f->visit && recur_lora_on(f->recur, f->visit, Q4X_SITE_SH_DOWN));
-  const bool ok = q4x_mat2(f, L->sh_gate, sff, b->shg, sff, L->sh_up, sff, b->shu, sff, D, b->mixed, D, n,
-                           n <= MM_MAX_TOKENS) &&
+  const bool sh_ready = n <= MM_MAX_TOKENS &&
+                        (q4x_mm_takes(f, L->sh_gate, sff, D, D, sff) || q4x_mm_takes(f, L->sh_up, sff, D, D, sff));
+  const bool ok = q4x_mat2(f, L->sh_gate, sff, b->shg, sff, L->sh_up, sff, b->shu, sff, D, b->mixed, D, n, sh_ready) &&
                   q4x_lora(f, Q4X_SITE_SH_GATE, b->mixed, D, n, b->shg, sff) &&
                   q4x_lora(f, Q4X_SITE_SH_UP, b->mixed, D, n, b->shu, sff) &&
                   q4x_swiglu(b->shg, b->shu, (uint64_t)n * sff, need_shg ? b->shg : NULL, sw_side, f->st) &&

@@ -401,6 +401,7 @@ static void pack_w_bf16r_case(uint32_t rows, uint32_t K) {
         npu_atb_pack_w(QUANT_BF16R, dr, rows, K, b, nullptr) && hipDeviceSynchronize() == hipSuccess);
   CHECK(host_of(dr, w.size()) != w);
   CHECK(host_of(a, out_bytes) == host_of(b, out_bytes));
+  CHECK(!npu_atb_pack_w(QUANT_BF16R, dr, rows, 9216, b, nullptr));
   std::printf("pack_w_bf16r rows=%u K=%u: BF16's bytes\n", rows, K);
   (void) hipFree(dw), (void) hipFree(dr), (void) hipFree(a), (void) hipFree(b);
 }

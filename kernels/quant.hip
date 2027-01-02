@@ -163,8 +163,8 @@ extern "C" bool quant_pack_q4_0(const float* src, uint64_t values, void* dst, vo
 }
 
 extern "C" bool quant_repack_bf16r(const void* src, uint32_t rows, uint32_t cols, void* dst, void* stream) {
-  if (!src || !dst || (uintptr_t) src % 16 || (uintptr_t) dst % 16 || !rows || rows % 16 || cols < 2048 ||
-      cols > 16384 || cols % 1024u != 0u)
+  if (!src || !dst || (uintptr_t) src % 16 || (uintptr_t) dst % 16 || !rows || rows % 16 ||
+      !quant_bf16r_cols_ok(cols))
     return false;
   const uint32_t cpr = cols / quant::kChunk;
   const uint32_t blocks = rows < kMaxBlocks ? rows : (uint32_t) kMaxBlocks;
@@ -174,7 +174,7 @@ extern "C" bool quant_repack_bf16r(const void* src, uint32_t rows, uint32_t cols
 }
 
 extern "C" bool quant_dequant_bf16r(const void* src, uint32_t rows, uint32_t cols, float* dst, void* stream) {
-  if (!src || !dst || (uintptr_t) src % 16 || !rows || cols < 2048 || cols > 16384 || cols % 1024u != 0u) return false;
+  if (!src || !dst || (uintptr_t) src % 16 || !rows || !quant_bf16r_cols_ok(cols)) return false;
   const uint64_t chunks = (uint64_t) rows * (cols / quant::kChunk);
   const uint64_t blocks = (chunks + kThreads - 1) / kThreads;
   dequant_bf16r_kernel<<<(unsigned) (blocks < kMaxBlocks ? blocks : kMaxBlocks), kThreads, 0, (hipStream_t) stream>>>(

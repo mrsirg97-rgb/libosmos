@@ -4,6 +4,7 @@
 extern "C" {
 #include "osmos/gpu/calib_tap.h"
 #include "osmos/gpu/mv.h"
+#include "osmos/gpu/quant.h"
 }
 
 namespace {
@@ -59,7 +60,14 @@ extern "C" bool mv_slabs_ok(const MvSlab* s, uint32_t n, uint32_t n_tok) {
   for (uint32_t i = 1; i < n; i++)
     if (s[i].type != QTYPE_BF16) return false;
   if (s[0].type == QTYPE_FP8_128) return n_tok <= 4u && s[0].cols % quant::Block<quant::kFP8_128>::values == 0u;
-  if (s[0].type == quant::kBF16R) return s[0].cols >= 2048u && s[0].cols <= 16384u && s[0].cols % 1024u == 0u;
+  if (s[0].type == quant::kBF16R) {
+    if (!quant_bf16r_cols_ok(s[0].cols)) return false;
+    if (s[0].out && s[0].n_out > 1u && s[0].n_out <= MV_JOINT_MAX) {
+      for (uint32_t j = 0; j + 1u < s[0].n_out; j++)
+        if ((s[0].out[j].rows % 16u) != 0u) return false;
+    }
+    return true;
+  }
   return s[0].type == QTYPE_Q8_0 || s[0].type == QTYPE_MXFP8 || s[0].type == QTYPE_BF16;
 }
 

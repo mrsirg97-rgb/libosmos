@@ -31,6 +31,13 @@ bool quant_calib_accum_x16(const void *x16, uint32_t n, uint32_t cols, float *su
 #define QUANT_BF16 QTYPE_BF16
 #define QUANT_BF16R (0x100 | QUANT_BF16)    /* BF16 row-rotated (quant_repack_bf16r): mm's type, same byte size */
 
+/* Widths supported by QUANT_BF16R across quant, mm, mv, and NpuDense: multiples of 1024 in [2048, 16384],
+   excluding 9216 (multiple of 1152, where QTYPE_BF16 uses 9-wave Bf16Nine). */
+static inline bool quant_bf16r_cols_ok(uint32_t cols)
+{
+  return cols >= 2048u && cols <= 16384u && cols % 1024u == 0u && cols % 1152u != 0u;
+}
+
 #endif
 
 /*
@@ -67,6 +74,6 @@ quant_repack_bf16r
   size, same values; mm_* gives QUANT_BF16R BF16's bits where both take one shape (4,096 and 8,192 columns), not at
   2,048 (BF16 its 4-wave shape, QUANT_BF16R the tuned 8-wave one and the gemm: another K split) - its own bits at every
   token count either way. a row's rotation counted from the matrix's first row: a slice of one read as QUANT_BF16R
-  must start at a row multiple of 16. false, nothing queued, for rows not a multiple of 16 or cols not a multiple of
-  1024 in [2048, 16384]. QUANT_BF16R is not a quant_dequant type.
+  must start at a row multiple of 16. false, nothing queued, for rows not a multiple of 16 or cols not accepted by
+  quant_bf16r_cols_ok (multiples of 1024 in [2048, 16384], excluding 9216). QUANT_BF16R is not a quant_dequant type.
 */

@@ -27,6 +27,7 @@ inline bool slab_of(const MvSlab& s, uint32_t n_tok, Slab* o) {
   for (uint32_t i = 0; i < s.n_out; i++) {
     const MvOut& y = s.out[i];
     if (!y.y || !y.rows || y.ys < y.rows || total + y.rows > UINT32_MAX) return false;
+    if (s.type == quant::kBF16R && i + 1u < s.n_out && (y.rows % 16u) != 0u) return false;
     o->out.y[i] = y.y, o->out.ys[i] = y.ys, o->out.off[i] = (uint32_t) total;
     total += y.rows, o->out.end[i] = (uint32_t) total;
   }

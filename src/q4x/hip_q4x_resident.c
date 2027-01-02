@@ -144,7 +144,7 @@ static bool repack_one_bf16r(Q4xForward *f, const GgufTensor *t)
   if (!t || t->type != QTYPE_BF16 || t->n_dims != 2 || q4x_is_w4a4(f, t) || q4x_dq_type(f, t))
     return true;
   const uint64_t cols = t->dims[0], rows = t->dims[1];
-  if (!rows || rows % MM_TILE || cols < 2048 || cols > 16384 || (cols & (cols - 1)))
+  if (!rows || rows % MM_TILE || cols > UINT32_MAX || !quant_bf16r_cols_ok((uint32_t)cols))
     return true;
   uint8_t *flag = NULL;
   const Gguf *m = f->w->model, *o = f->w->overlay;
@@ -185,8 +185,8 @@ static bool repack_layer_bf16r(Q4xForward *f, const Q4xLayer *L)
   return true;
 }
 
-/* repack power-of-2-wide resident BF16 mm matrices in place to QUANT_BF16R (0 extra VRAM; BF16's bits at 4,096+
-   columns, its own at 2,048: quant.h): eliminates 4/8/16 KB DRAM-channel camping on dense layers while leaving lookup
+/* repack quant_bf16r_cols_ok-wide resident BF16 mm matrices in place to QUANT_BF16R (0 extra VRAM; BF16's bits at
+   3,072+ columns, its own at 2,048: quant.h): eliminates DRAM-channel camping on dense layers while leaving lookup
    tables and mv-only tensors untouched */
 bool q4x_repack_bf16r(Q4xForward *f, char *err)
 {

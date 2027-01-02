@@ -15,6 +15,7 @@
 
 extern "C" {
 #include "osmos/gpu/mv.h"
+#include "osmos/gpu/quant.h"
 #include "osmos/gpu/upload.h"
 #include "osmos/model/qtype.h"
 }
@@ -127,6 +128,90 @@ static void narrowed(uint32_t rows, uint32_t cols) {
   CHECK(hipFree(w) == hipSuccess && hipFree(held[0]) == hipSuccess);
 }
 
+// QUANT_BF16R matvec parity vs QTYPE_BF16 across mv_strided, mv_joint, mv_slabs, mv_strided_crelu2, and
+// mv_gate_up_swiglu at pow2 and non-pow2 widths (2048/3072/12288), plus fail-closed slice-alignment & 9216 refusals.
+static void check_bf16r_mv() {
+  constexpr uint32_t kR0 = 32, kR1 = 48, kRows = kR0 + kR1, kSideR = 32;
+  for (uint32_t cols : {2048u, 3072u, 12288u}) {
+    auto mk_bf16 = [&](uint32_t rows) {
+      std::vector<uint16_t> h((size_t) rows * cols);
+      for (auto& v : h) {
+        const float f = 0.25f * uniform();
+        uint32_t u = 0;
+        std::memcpy(&u, &f, 4);
+        v = (uint16_t) (u >> 16);
+      }
+      uint16_t* d = nullptr;
+      CHECK(hipMalloc(&d, h.size() * 2) == hipSuccess &&
+            hipMemcpy(d, h.data(), h.size() * 2, hipMemcpyHostToDevice) == hipSuccess);
+      return d;
+    };
+    uint16_t *w = mk_bf16(kRows), *wu = mk_bf16(kRows), *ws = mk_bf16(kSideR);
+    uint16_t *wr = nullptr, *wur = nullptr;
+    CHECK(hipMalloc(&wr, (size_t) kRows * cols * 2) == hipSuccess &&
+          hipMalloc(&wur, (size_t) kRows * cols * 2) == hipSuccess);
+    CHECK(quant_repack_bf16r(w, kRows, cols, wr, nullptr) && quant_repack_bf16r(wu, kRows, cols, wur, nullptr));
+    auto eq = [](const float* da, const float* db, size_t n) {
+      std::vector<uint32_t> a(n), b(n);
+      CHECK(hipMemcpy(a.data(), da, n * 4, hipMemcpyDeviceToHost) == hipSuccess &&
+            hipMemcpy(b.data(), db, n * 4, hipMemcpyDeviceToHost) == hipSuccess && a == b);
+    };
+    for (uint32_t n : {1u, 4u, 8u, 17u}) {
+      float *x = dev((size_t) n * cols, 2.0f), *ya = nullptr, *yb = nullptr;
+      float *ya0 = nullptr, *ya1 = nullptr, *yb0 = nullptr, *yb1 = nullptr, *ysa = nullptr, *ysb = nullptr;
+      const size_t yn = (size_t) n * kRows;
+      CHECK(hipMalloc(&ya, yn * 4) == hipSuccess && hipMalloc(&yb, yn * 4) == hipSuccess &&
+            hipMalloc(&ya0, (size_t) n * kR0 * 4) == hipSuccess && hipMalloc(&ya1, (size_t) n * kR1 * 4) == hipSuccess &&
+            hipMalloc(&yb0, (size_t) n * kR0 * 4) == hipSuccess && hipMalloc(&yb1, (size_t) n * kR1 * 4) == hipSuccess &&
+            hipMalloc(&ysa, (size_t) n * kSideR * 4) == hipSuccess &&
+            hipMalloc(&ysb, (size_t) n * kSideR * 4) == hipSuccess);
+      CHECK(mv_strided(QTYPE_BF16, w, kRows, cols, x, cols, n, ya, kRows, nullptr) &&
+            mv_strided(QUANT_BF16R, wr, kRows, cols, x, cols, n, yb, kRows, nullptr));
+      CHECK(hipDeviceSynchronize() == hipSuccess);
+      eq(ya, yb, yn);
+      CHECK(mv_strided_crelu2(QTYPE_BF16, w, kRows, cols, x, cols, n, 1.5f, ya, kRows, nullptr) &&
+            mv_strided_crelu2(QUANT_BF16R, wr, kRows, cols, x, cols, n, 1.5f, yb, kRows, nullptr));
+      CHECK(hipDeviceSynchronize() == hipSuccess);
+      eq(ya, yb, yn);
+      CHECK(mv_gate_up_swiglu(QTYPE_BF16, w, wu, kRows, cols, x, cols, n, ya, kRows, nullptr) &&
+            mv_gate_up_swiglu(QUANT_BF16R, wr, wur, kRows, cols, x, cols, n, yb, kRows, nullptr));
+      CHECK(hipDeviceSynchronize() == hipSuccess);
+      eq(ya, yb, yn);
+      const MvOut oa[2] = {{ya0, kR0, kR0}, {ya1, kR1, kR1}}, ob[2] = {{yb0, kR0, kR0}, {yb1, kR1, kR1}};
+      CHECK(mv_joint(QTYPE_BF16, w, cols, x, cols, n, oa, 2, nullptr) &&
+            mv_joint(QUANT_BF16R, wr, cols, x, cols, n, ob, 2, nullptr));
+      CHECK(hipDeviceSynchronize() == hipSuccess);
+      eq(ya0, yb0, (size_t) n * kR0), eq(ya1, yb1, (size_t) n * kR1);
+      // Fail closed on unaligned non-final slice (rows % 16 != 0) and rejected 9216 width
+      const MvOut bad_o[2] = {{yb0, 17, 17}, {yb1, kRows - 17, kRows - 17}};
+      CHECK(!mv_joint(QUANT_BF16R, wr, cols, x, cols, n, bad_o, 2, nullptr));
+      CHECK(!mv_strided(QUANT_BF16R, wr, kRows, 9216, x, 9216, n, yb, kRows, nullptr));
+      CHECK(!mv_strided_crelu2(QUANT_BF16R, wr, kRows, 9216, x, 9216, n, 1.5f, yb, kRows, nullptr));
+      CHECK(!mv_gate_up_swiglu(QUANT_BF16R, wr, wur, kRows, 9216, x, 9216, n, yb, kRows, nullptr));
+      if (n <= MV_MAX_TOKENS) {
+        const MvOut osa = {ysa, kSideR, kSideR}, osb = {ysb, kSideR, kSideR};
+        const MvSlab sa[2] = {{QTYPE_BF16, cols, w, x, cols, 2, oa}, {QTYPE_BF16, cols, ws, x, cols, 1, &osa}};
+        const MvSlab sb[2] = {{QUANT_BF16R, cols, wr, x, cols, 2, ob}, {QTYPE_BF16, cols, ws, x, cols, 1, &osb}};
+        CHECK(mv_slabs_ok(sa, 2, n) && mv_slabs(sa, 2, n, nullptr));
+        CHECK(mv_slabs_ok(sb, 2, n) && mv_slabs(sb, 2, n, nullptr));
+        CHECK(hipDeviceSynchronize() == hipSuccess);
+        eq(ya0, yb0, (size_t) n * kR0), eq(ya1, yb1, (size_t) n * kR1), eq(ysa, ysb, (size_t) n * kSideR);
+        MvSlab bad_sl[2] = {sb[0], sb[1]};
+        bad_sl[0].out = bad_o;
+        CHECK(!mv_slabs_ok(bad_sl, 2, n) && !mv_slabs(bad_sl, 2, n, nullptr));
+        bad_sl[0] = sb[0], bad_sl[0].cols = 9216;
+        CHECK(!mv_slabs_ok(bad_sl, 2, n) && !mv_slabs(bad_sl, 2, n, nullptr));
+      }
+      CHECK(hipFree(x) == hipSuccess && hipFree(ya) == hipSuccess && hipFree(yb) == hipSuccess &&
+            hipFree(ya0) == hipSuccess && hipFree(ya1) == hipSuccess && hipFree(yb0) == hipSuccess &&
+            hipFree(yb1) == hipSuccess && hipFree(ysa) == hipSuccess && hipFree(ysb) == hipSuccess);
+    }
+    CHECK(hipFree(w) == hipSuccess && hipFree(wu) == hipSuccess && hipFree(ws) == hipSuccess &&
+          hipFree(wr) == hipSuccess && hipFree(wur) == hipSuccess);
+  }
+  std::printf("  QUANT_BF16R mv_strided/joint/slabs/crelu2/swiglu (2048/3072/12288) + alignment/9216 refusals: 0-ULP ok\n");
+}
+
 int main() {
   std::printf("[test_mv_f32_wide_gpu] start\n");
   int ndev = 0;
@@ -146,6 +231,7 @@ int main() {
   run_few<8>("sink", 48, 6144);
   narrowed(512, 3072);                    // Hy4.1's routers
   narrowed(7, 512);
+  check_bf16r_mv();
   std::printf("[test_mv_f32_wide_gpu] ok\n");
   return 0;
 }

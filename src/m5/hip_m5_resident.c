@@ -515,7 +515,7 @@ static bool repack_one_bf16r(M5Forward *f, const GgufTensor *t)
   const uint64_t cols = t->dims[0], rows = t->dims[1];
   /* Only repack cols >= 3072 (multiples of 1024, excluding bf16_nine 1152-multiples): Tuned<kBF16> and Tuned<kBF16R>
      both use Shape<128,8,8>, so prefill mm and decode mv stay 0-ULP bit-exact to QTYPE_BF16 with 0 extra VRAM. */
-  if (!rows || rows % MM_TILE || cols < 3072 || cols > 16384 || cols % 1024 || cols % 1152 == 0)
+  if (!rows || rows % MM_TILE || cols < 3072 || cols > UINT32_MAX || !quant_bf16r_cols_ok((uint32_t)cols))
     return true;
   const bool ov = in_gguf(f->w->overlay, t);
   const Gguf *g = ov ? f->w->overlay : f->w->model;

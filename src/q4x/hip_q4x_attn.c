@@ -247,16 +247,16 @@ bool q4x_attention(Q4xForward *f, const Q4xLayer *L, const Q4xCache *c, uint32_t
       TY(L->ix_k) == TY(L->ix_q) && q4x_mm_takes(f, L->ix_k, Q4X_IX_DIM, D, D, Q4X_IX_DIM) &&
       q4x_mm_takes(f, L->ix_q, ixq, D, D, ixq))
   {
-    ok = q4x_mat2(f, L->ix_k, Q4X_IX_DIM, b->ikr, Q4X_IX_DIM, L->ix_q, ixq, b->iqr, ixq, D, b->mixed, D, n, ready);
+    ok = q4x_mat2(f, L->ix_k, Q4X_IX_DIM, b->ikr, Q4X_IX_DIM, L->ix_q, ixq, b->iqr, ixq, D, b->mixed, D, n, q_ready);
     ixk_batched = ixq_batched = true;
   }
   ok = ok && q4x_lora(f, Q4X_SITE_ATTN_Q, b->mixed, D, n, b->qf, 2 * q) &&
        q4x_lora(f, Q4X_SITE_ATTN_K, b->mixed, D, n, b->kr, kv) &&
        q4x_lora(f, Q4X_SITE_ATTN_V, b->mixed, D, n, b->vr, kv);
   ok = ok && runs_kv(f, L, c, runs, heads) &&
-       (side_ix || (runs_ix_keys(f, L, c, runs, n, ready, ixk_batched) &&
+       (side_ix || (runs_ix_keys(f, L, c, runs, n, q_ready, ixk_batched) &&
                     (!any_sparse || runs_ix_pick(f, L, pick_c, pick_runs, pick_n, pick_mixed, pick_proj_t0,
-                                                 ready && pick_full, ixq_batched)))) &&
+                                                 q_ready && pick_full, ixq_batched)))) &&
        (!side_ix || hipStreamWaitEvent(f->s0, f->e_ix, 0) == hipSuccess); /* the picks done */
   const bool drop_ao = all && (!f->recur || !f->visit) && q4x_mm_takes(f, L->out, D, q, q, D);
   if (f->gs)

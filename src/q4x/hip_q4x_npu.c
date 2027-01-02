@@ -289,12 +289,16 @@ bool q4x_npu_dense_make(Q4xForward *f, const char *dir, float share, char err[OS
   const uint32_t q = (uint32_t)g->n_heads * (uint32_t)g->head_dim;
   const uint32_t kv = (uint32_t)g->n_kv_heads * (uint32_t)g->head_dim;
   const uint32_t ixq = (uint32_t)g->ix_heads * Q4X_IX_DIM;
-  const uint32_t sff = (uint32_t)g->ff_shexp;
+  const uint32_t sff = (uint32_t)g->ff_shexp, hcr = (uint32_t)g->hc_rank;
   uint32_t max_k = 0, max_n = 0;
   uint64_t max_w = 0;
   for (int l = f->layer_lo; l < f->layer_hi; l++)
   {
     const Q4xLayer *L = &f->w->layer[l];
+    if (!q4x_mm_takes(f, L->hc_attn_up, hd, hcr, hcr, hd))
+      q4x_npu_track(f, L->hc_attn_up, hd, hcr, sh, &max_k, &max_n, &max_w);
+    if (!q4x_mm_takes(f, L->hc_ffn_up, hd, hcr, hcr, hd))
+      q4x_npu_track(f, L->hc_ffn_up, hd, hcr, sh, &max_k, &max_n, &max_w);
     if (l == g->ple_layer)
     {
       q4x_npu_track(f, L->ple_key, hd, D, sh, &max_k, &max_n, &max_w);

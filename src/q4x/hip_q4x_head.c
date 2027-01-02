@@ -47,8 +47,10 @@ bool q4x_head_screens(const Q4xForward *f)
       ledger_is_discrete(f->ledger))
     return false;
   const uint32_t ty = q4x_raw_out_type(f);
-  return m5_head_mm_shape(ty == QTYPE_BF16 && f->w->output != f->w->embed ? QUANT_BF16R : ty,
-                          (uint32_t)f->w->geo.n_vocab, (uint32_t)f->w->geo.n_embd);
+  const uint32_t V = (uint32_t)f->w->geo.n_vocab, D = (uint32_t)f->w->geo.n_embd;
+  const bool repacks = ty == QTYPE_BF16 && f->bf16_mm && f->w->output != f->w->embed && (V % MM_TILE) == 0u &&
+                       quant_bf16r_cols_ok(D);
+  return m5_head_mm_shape(repacks ? QUANT_BF16R : ty, V, D);
 #else
   return q4x_head_wants_raw_output(f);
 #endif
@@ -63,8 +65,13 @@ bool q4x_head_make(Q4xForward *f, uint64_t budget, char *err)
   const uint32_t ty = q4x_type(f, t);
   const void *w_dev = q4x_dev(f, t);
   const bool mm = m5_head_mm_shape(ty, V, D);
+#ifdef __HIP_PLATFORM_AMD__
+  if (!w_dev || !mm)
+    return true;
+#else
   if (!w_dev || !(mm || (ty == QTYPE_BF16 && m5_head_shape(ty, V, D))))
     return true;
+#endif
 
   const uint64_t q4 = (uint64_t)V * (D / QTYPE_Q4_0_VALUES) * QTYPE_Q4_0_BYTES;
   const uint64_t bounds = m5_head_bound_bytes(V, D);

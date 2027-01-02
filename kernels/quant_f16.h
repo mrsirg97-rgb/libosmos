@@ -1529,7 +1529,7 @@ __device__ __attribute__((always_inline)) inline void decode_hn(const uint8_t* b
     static_assert(N == 2 || N == 4, "contiguous BF16/BF16R run within one aligned 128-val slab");
     uint4 raw[N];
 #pragma unroll
-    for (int i = 0; i < N; i++) raw[i] = *(const uint4*) (b + 16 * i);
+    for (int i = 0; i < N; i++) raw[i] = *(const uint4*) (b + 16 * (k + i));
 #pragma unroll
     for (int i = 0; i < N; i++) out[i] = decode_h<kBF16>((const uint8_t*) &raw[i], 0);
   } else {

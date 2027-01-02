@@ -8,6 +8,7 @@
 extern "C" {
 #include "osmos/gpu/calib_tap.h"
 #include "osmos/gpu/mv.h"
+#include "osmos/gpu/quant.h"
 }
 
 namespace {
@@ -165,7 +166,7 @@ bool by_tokens(const void* w, uint32_t rows, uint32_t cols, const float* x, uint
   if (n_tok > 1 && out.ys < rows) return false;
   if (cols % quant::Block<T>::values || cols % quant::kChunk) return false;
   if constexpr (T == quant::kBF16R)
-    if (cols < 2048u || cols > 16384u || cols % 1024u != 0u) return false;
+    if (!quant_bf16r_cols_ok(cols)) return false;
   if ((n_tok > 1 && xs < cols) || xs % quant::kChunk) return false;
   if (n_tok > MV_MAX_TOKENS) {
     if constexpr (T == quant::kQ8_0 || T == quant::kBF16 || T == quant::kBF16R || T == quant::kMXFP8) {

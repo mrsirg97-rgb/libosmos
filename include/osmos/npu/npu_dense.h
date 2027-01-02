@@ -60,10 +60,10 @@ static inline uint32_t npu_dense_cols(uint32_t rows, float share)
   return waves * NPU_DENSE_N_WAVE;
 }
 
-/* The widths QUANT_BF16R comes in (quant_repack_bf16r, npu_atb_pack_w). */
+/* The widths QUANT_BF16R comes in (quant_bf16r_cols_ok: multiples of 1024 in [2048, 16384], excluding 9216). */
 static inline bool npu_dense_bf16r_cols_ok(uint32_t cols)
 {
-  return cols >= 2048u && cols <= 16384u && cols % 1024u == 0u;
+  return cols >= 2048u && cols <= 16384u && cols % 1024u == 0u && cols % 1152u != 0u;
 }
 
 /* Deterministic hash tag mixing ABI and exact share bits into a family's state identity. */

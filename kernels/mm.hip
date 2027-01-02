@@ -11,6 +11,7 @@
 extern "C" {
 #include "osmos/gpu/calib_tap.h"
 #include "osmos/gpu/mm.h"
+#include "osmos/gpu/quant.h"
 }
 
 namespace {
@@ -563,7 +564,7 @@ bool with_shape(uint32_t cols, Fn&& fn) {
     if (cols == 1536) return fn(Bf161536{}, std::true_type{});
   }
   if constexpr (T == quant::kBF16R)
-    if (cols < 2048 || cols > 16384 || cols % 1024u != 0u || bf16_nine(cols)) return false;
+    if (!quant_bf16r_cols_ok(cols)) return false;
   if constexpr (T == quant::kBF16) {
     if (bf16_four(cols)) return fn(Bf16Four{}, std::false_type{});
     if (bf16_nine(cols)) return fn(Bf16Nine{}, std::true_type{});

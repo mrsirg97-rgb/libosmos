@@ -6,6 +6,7 @@
 extern "C" {
 #include "osmos/gpu/calib_tap.h"
 #include "osmos/gpu/mv.h"
+#include "osmos/gpu/quant.h"
 }
 
 namespace {
@@ -416,7 +417,7 @@ bool by_tokens(const void* w, uint32_t rows, uint32_t cols, const float* x, uint
     if (!out.y || (n_tok > 1 && out.ys < rows)) return false;
   if (cols % quant::Block<T>::values || cols % quant::kChunk) return false;
   if constexpr (T == quant::kBF16R)
-    if (cols < 2048u || cols > 16384u || cols % 1024u != 0u) return false;
+    if (!quant_bf16r_cols_ok(cols)) return false;
   if ((n_tok > 1 && xs < cols) || xs % quant::kChunk) return false;  // tokens apart; x's float4s whole
 #if !defined(__CUDACC__)
   if constexpr (std::is_same_v<Out, SingleOut> &&
@@ -716,6 +717,7 @@ extern "C" bool mv_joint(uint32_t type, const void* w, uint32_t cols, const floa
   uint64_t total = 0;
   for (uint32_t i = 0; i < n_out; i++) {
     if (!out[i].y || !out[i].rows || out[i].ys < out[i].rows || total + out[i].rows > UINT32_MAX) return false;
+    if (type == quant::kBF16R && i + 1u < n_out && (out[i].rows % 16u) != 0u) return false;
     jo.y[i] = out[i].y;
     jo.off[i] = (uint32_t) total;
     total += out[i].rows;
@@ -792,7 +794,7 @@ bool swiglu_by_tokens(const void* wg, const void* wu, uint32_t rows, uint32_t co
   }
   if (cols % quant::Block<T>::values || cols % quant::kChunk) return false;
   if constexpr (T == quant::kBF16R)
-    if (cols < 2048u || cols > 16384u || cols % 1024u != 0u) return false;
+    if (!quant_bf16r_cols_ok(cols)) return false;
   if ((n_tok > 1 && xs < cols) || xs % quant::kChunk) return false;
   if (n_tok > MV_MAX_TOKENS) {
     if constexpr (T == quant::kQ8_0 || T == quant::kQ4_0) {
