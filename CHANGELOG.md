@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.42.3]: Moving `strix` Waits for Approval
+
+No engine, server or kernel changes.
+
+- **Publishing (`.github/workflows/container.yml`):** a tag still builds and pushes `<version>-strix`. The same run then waits for approval before it moves `strix`, which Compose runs, so the step can't be forgotten. Approve after that image has run on a Halo; reject, and `strix` stays where it was. `gh workflow run container -f version=<version>` still moves it to any published version, now with the same approval.
+
 ## [0.42.2]: RDNA 3.5 Pure-GPU Prefill Overhaul & Experimental `q4x` `NpuDense`
 
 Closes Strix Halo (`gfx1151`) pure-GPU prefill gaps across Qwen4 (`FP8` and `Q4`) and NemoChonk-Nano (`Q8` and `BF16`) with strict 0-ULP determinism (identical FNV-1a token hashes across all packs, zero CUDA `sm_120` changes), plus experimental opt-in `NpuDense` support on `q4x`.
