@@ -324,10 +324,7 @@ extern "C" bool npu_dense_takes(const NpuDense* d, uint32_t type, uint32_t rows,
   if (!npu_atb_type_ok(type)) return false;
   const uint32_t bv = type_block_values(type);
   if (!bv || (cols % bv) != 0u) return false;
-  if (type == QUANT_BF16R) {
-    const uint32_t cpr = cols >> 3;
-    if (!cpr || (cpr & (cpr - 1u)) != 0u) return false;
-  }
+  if (type == QUANT_BF16R && !npu_dense_bf16r_cols_ok(cols)) return false;
   const uint32_t nc = npu_dense_cols(rows, d->share);
   if (!nc || nc > d->max_n_npu) return false;
   if ((uint64_t)nc * cols > d->max_w_elems) return false;

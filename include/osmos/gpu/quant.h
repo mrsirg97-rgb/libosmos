@@ -67,6 +67,6 @@ quant_repack_bf16r
   size, same values; mm_* gives QUANT_BF16R BF16's bits where both take one shape (4,096 and 8,192 columns), not at
   2,048 (BF16 its 4-wave shape, QUANT_BF16R the tuned 8-wave one and the gemm: another K split) - its own bits at every
   token count either way. a row's rotation counted from the matrix's first row: a slice of one read as QUANT_BF16R
-  must start at a row multiple of 16. false, nothing queued, for rows not a multiple of 16 or cols not a power of 2 in
-  [2048, 16384]. QUANT_BF16R is not a quant_dequant type.
+  must start at a row multiple of 16. false, nothing queued, for rows not a multiple of 16 or cols not a multiple of
+  1024 in [2048, 16384]. QUANT_BF16R is not a quant_dequant type.
 */

@@ -263,12 +263,8 @@ static void q4x_npu_track(const Q4xForward *f, const GgufTensor *t, uint32_t row
   const uint32_t bv = q4x_npu_block_values(ty);
   if (!bv || (cols % bv) != 0u)
     return;
-  if (ty == QUANT_BF16R)
-  {
-    const uint32_t cpr = cols >> 3;
-    if (!cpr || (cpr & (cpr - 1u)) != 0u)
-      return;
-  }
+  if (ty == QUANT_BF16R && !npu_dense_bf16r_cols_ok(cols))
+    return;
   const uint32_t nc = npu_dense_cols(rows, share);
   if (!nc)
     return;

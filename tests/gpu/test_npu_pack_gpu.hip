@@ -16,7 +16,9 @@
 #include "x16.h"  // kernels/: mm::x16_at, the experts' f16 layout
 
 extern "C" {
+#include "osmos/gpu/npu_atb_pack.h"
 #include "osmos/gpu/npu_pack.h"
+#include "osmos/gpu/quant.h"
 #include "osmos/npu/npu.h"
 }
 
@@ -387,6 +389,22 @@ static void pack_inf_clamp_case() {
   (void) hipFree(dx), (void) hipFree(dt), (void) hipFree(da), (void) hipFree(dd);
 }
 
+// a repacked matrix packs to the bytes its BF16 gives: the rotation undone at every width the repack takes
+static void pack_w_bf16r_case(uint32_t rows, uint32_t K) {
+  std::vector<uint16_t> w((size_t) rows * K);
+  for (auto& v : w) v = (uint16_t) (bits(uniform() * std::ldexp(1.0f, (int) (next() % 20) - 10)) >> 16);
+  const uint64_t out_bytes = (uint64_t) rows * K * 9u / 8u;
+  uint16_t *dw = dev_of(w), *dr = dev_of(w);
+  uint8_t *a = nullptr, *b = nullptr;
+  CHECK(hipMalloc(&a, out_bytes) == hipSuccess && hipMalloc(&b, out_bytes) == hipSuccess);
+  CHECK(quant_repack_bf16r(dr, rows, K, dr, nullptr) && npu_atb_pack_w(QUANT_BF16, dw, rows, K, a, nullptr) &&
+        npu_atb_pack_w(QUANT_BF16R, dr, rows, K, b, nullptr) && hipDeviceSynchronize() == hipSuccess);
+  CHECK(host_of(dr, w.size()) != w);
+  CHECK(host_of(a, out_bytes) == host_of(b, out_bytes));
+  std::printf("pack_w_bf16r rows=%u K=%u: BF16's bytes\n", rows, K);
+  (void) hipFree(dw), (void) hipFree(dr), (void) hipFree(a), (void) hipFree(b);
+}
+
 int main() {
   int n = 0;
   if (hipGetDeviceCount(&n) != hipSuccess || n == 0) return std::printf("no GPU: skipped\n"), 77;
@@ -397,6 +415,9 @@ int main() {
   pack_dense_case(300, 2048, 16);  // LFM3 dense Q8_0 (1 full 256 + 44 partial padded!)
   pack_dense_case(256, 2048, 32);  // exact 1 slice
   pack_inf_clamp_case();
+  pack_w_bf16r_case(8192, 3072);  // NemoChonk-Nano's gdp_qkv: the NPU's half of 16896 rows
+  pack_w_bf16r_case(1024, 4096);
+  pack_w_bf16r_case(1024, 12288);
   copy_tail_case(640, true);
   copy_tail_case(2560, false);
   copy_tail_case(13, true);
