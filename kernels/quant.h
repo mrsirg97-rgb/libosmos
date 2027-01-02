@@ -313,14 +313,21 @@ __device__ inline const uint8_t* row_base(const uint8_t* w, uint32_t row, uint32
 }
 
 template <Type T>
-__device__ inline const uint8_t* chunk_at(const uint8_t* base, uint32_t row, uint32_t c, int* k) {
+__device__ inline const uint8_t* chunk_at(const uint8_t* base, uint32_t row, uint32_t c, int* k, uint32_t cpr = 0) {
   using B = Block<T>;
   constexpr int per = B::values / kChunk;
   if constexpr (T == kQ5_KR) {
+    (void) cpr;
     *k = (int) (row % kQ5rRows) * per + (int) (c % per);
     return base + (uint64_t) (c / per) * kQ5rTile;
+  } else if constexpr (T == kBF16R) {
+    *k = 0;
+    const uint32_t s = c + ((row & 15u) << 4);
+    const uint32_t c_rot = s >= cpr ? s - cpr : s;
+    return base + (uint64_t) c_rot * B::bytes;
   } else {
     (void) row;
+    (void) cpr;
     *k = (int) (c % per);
     return base + (uint64_t) (c / per) * B::bytes;
   }
@@ -331,7 +338,8 @@ __device__ inline const uint8_t* at(const uint8_t* w, uint32_t row, uint32_t col
   if constexpr (T == kBF16R) {
     *k = 0;
     const uint32_t cpr = cols / kChunk;
-    const uint32_t c_rot = (c + ((row & 15u) << 4)) & (cpr - 1u);
+    const uint32_t s = c + ((row & 15u) << 4);
+    const uint32_t c_rot = s >= cpr ? s - cpr : s;
     return w + ((uint64_t) row * cpr + c_rot) * Block<kBF16R>::bytes;
   }
   return chunk_at<T>(row_base<T>(w, row, cols), row, c, k);

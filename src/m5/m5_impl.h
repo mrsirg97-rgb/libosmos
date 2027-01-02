@@ -116,6 +116,7 @@ struct M5Forward
   M5KvFmt kv_fmt, mtp_kv_fmt;
   bool int4, int4_dense, w4a4_experts;
   uint8_t *w4_m, *w4_ov;
+  uint8_t *bf16r_m, *bf16r_ov; /* 1 per resident BF16 trunk tensor repacked in place to QUANT_BF16R (HIP) */
   int64_t w4_dense_delta;
   OsmosDenseQuant dq_mode;
   const OsmosCalib *dq_calib; /* borrowed only during resident upload */
@@ -539,6 +540,10 @@ static inline bool m5_graph_exec(struct M5GraphEntry *cache, uint32_t *n_cache, 
   return ok;
 }
 #endif
+static inline bool m5_is_bf16r(const M5Forward *f, const GgufTensor *t)
+{
+  return gpu_tensor_flagged(f->w->overlay, f->bf16r_ov, t) || gpu_tensor_flagged(f->w->model, f->bf16r_m, t);
+}
 static inline uint32_t m5_type(const M5Forward *f, const GgufTensor *t)
 {
   if (m5_is_w4a4(f, t))
@@ -546,6 +551,8 @@ static inline uint32_t m5_type(const M5Forward *f, const GgufTensor *t)
   const uint32_t dqt = m5_dq_type(f, t);
   if (dqt)
     return dqt;
+  if (m5_is_bf16r(f, t))
+    return QUANT_BF16R;
   return m5_repacks_q5k(f, t) ? QUANT_Q5_KR : t->type;
 }
 static inline bool m5_side_fits_d(const M5Forward *f, uint32_t n)

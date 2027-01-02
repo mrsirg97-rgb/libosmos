@@ -507,13 +507,69 @@ static bool repack_w4a4_dense(M5Forward *f, char *err)
   return true;
 }
 
+#if defined(__HIP_PLATFORM_AMD__)
+static bool repack_one_bf16r(M5Forward *f, const GgufTensor *t)
+{
+  if (!t || t->type != QTYPE_BF16 || t->n_dims != 2 || m5_is_w4a4(f, t) || m5_dq_type(f, t))
+    return true;
+  const uint64_t cols = t->dims[0], rows = t->dims[1];
+  /* Only repack cols >= 3072 (multiples of 1024, excluding bf16_nine 1152-multiples): Tuned<kBF16> and Tuned<kBF16R>
+     both use Shape<128,8,8>, so prefill mm and decode mv stay 0-ULP bit-exact to QTYPE_BF16 with 0 extra VRAM. */
+  if (!rows || rows % MM_TILE || cols < 3072 || cols > 16384 || cols % 1024 || cols % 1152 == 0)
+    return true;
+  const bool ov = in_gguf(f->w->overlay, t);
+  const Gguf *g = ov ? f->w->overlay : f->w->model;
+  uint8_t *flags = ov ? f->bf16r_ov : f->bf16r_m;
+  if (!flags)
+    return true;
+  const size_t idx = (size_t)(t - g->tensors);
+  if (flags[idx])
+    return true;
+  void *dev = (void *)m5_dev(f, t);
+  if (!dev || !quant_repack_bf16r(dev, (uint32_t)rows, (uint32_t)cols, dev, f->st))
+    return false;
+  flags[idx] = 1;
+  return true;
+}
+
+static bool repack_bf16r_dense(M5Forward *f, char *err)
+{
+  const M5Weights *w = f->w;
+  const M5Geometry *g = &w->geo;
+  if (!(f->bf16r_m = calloc(w->model->n_tensors ? w->model->n_tensors : 1, 1)) ||
+      (w->overlay && !(f->bf16r_ov = calloc(w->overlay->n_tensors ? w->overlay->n_tensors : 1, 1))))
+    return osmos_fail(err, "out of memory (m5 bf16r table)");
+  bool ok = true;
+  for (int l = f->layer_lo; ok && l < f->layer_hi; l++)
+  {
+    const M5Layer *L = &w->layer[l];
+    /* Repack large trunk BF16 projections in place before build_joints; keep gdp_decay/beta, moe router/lat_down,
+       ix_k/w, and output as QTYPE_BF16 so mv_slabs secondary slabs and head/mtp checks remain untouched. */
+    if (g->is_gdp[l])
+      ok = repack_one_bf16r(f, L->gdp_qkv) && repack_one_bf16r(f, L->gdp_o_gate);
+    else
+      ok = repack_one_bf16r(f, L->dsa.q) && repack_one_bf16r(f, L->dsa.k) && repack_one_bf16r(f, L->dsa.v) &&
+           repack_one_bf16r(f, L->dsa.out);
+    if (ok && g->ffn_kind[l] == M5_FFN_DENSE)
+      ok = repack_one_bf16r(f, L->ffn_up) && repack_one_bf16r(f, L->ffn_down);
+    else if (ok && g->ffn_kind[l] == M5_FFN_MOE)
+      ok = repack_one_bf16r(f, L->moe.sh_up) && repack_one_bf16r(f, L->moe.sh_down);
+  }
+  if (!ok || !gpu_stream_drain(f->st))
+    return osmos_fail(err, "a GPU call failed (m5 bf16r repack)");
+  return true;
+}
+#else
+static bool repack_bf16r_dense(M5Forward *f, char *err) { return (void)f, (void)err, true; }
+#endif
+
 bool m5_resident_load(M5Forward *f, char *err)
 {
   const M5Weights *w = f->w;
   const gpu_dq_policy pol = f->dq_mode != OSMOS_DQ_NONE ? m5_dq_policy : NULL;
   GpuDqStats ov_stats = {0};
-  /* repack_w4a4_dense runs BEFORE build_joints so joints never pack W4H32 tensors; build_mtp_head runs before
-     repack_q5k_table because gpu_q4_rows dequants row-major output.weight */
+  /* repack_w4a4_dense and repack_bf16r_dense run BEFORE build_joints so joints match final types; build_mtp_head runs
+     before repack_q5k_table because gpu_q4_rows dequants row-major output.weight */
   bool ok = gpu_upload_table_dq(f->ledger, w->model, GPU_READ_PIECE, not_resident_model, f, pol, f, f->dq_calib, f->st,
                                 &f->dev, &f->dq_m, &f->dq_stats, err) &&
             (!w->overlay ||
@@ -527,7 +583,8 @@ bool m5_resident_load(M5Forward *f, char *err)
     f->dq_stats.delta_bytes += ov_stats.delta_bytes;
   }
   f->dq_calib = NULL;
-  return ok && convert_f32_params(f, err) && repack_w4a4_dense(f, err) && build_joints(f, err) &&
-         build_mtp_head(f, err) && repack_q5k_table(f, w->model, f->dev, f->in_joint, err) &&
+  return ok && convert_f32_params(f, err) && repack_w4a4_dense(f, err) && repack_bf16r_dense(f, err) &&
+         build_joints(f, err) && build_mtp_head(f, err) &&
+         repack_q5k_table(f, w->model, f->dev, f->in_joint, err) &&
          repack_q5k_table(f, w->overlay, f->ov_dev, f->in_joint_ov, err);
 }

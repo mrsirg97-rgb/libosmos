@@ -32,7 +32,8 @@ constexpr Tune tune(quant::Type t, int nt) {
     // an F32 router and its guess's BF16 copy: one token 4 chunks in flight a lane, 2 to 4 tokens 2; BF16 past 4
     // tokens drops to U=1 (mv_sweep_ru: -8% to -25% on gfx1151, halved x/w live set with mv::step's split load)
     case quant::kF32: return nt == 1 ? Tune{1, 4} : (!osmos_cuda && nt > 4) ? Tune{1, 1} : Tune{1, 2};
-    case quant::kBF16: return nt == 1 ? Tune{1, 4} : nt <= 4 ? Tune{1, 2} : Tune{1, 1};
+    case quant::kBF16:
+    case quant::kBF16R: return nt == 1 ? Tune{1, 4} : nt <= 4 ? Tune{1, 2} : Tune{1, 1};
     // Qwen3.8's expert types read for several tokens (an expert two or more of a step's tokens picked). one token:
     // tune_group1's
     case quant::kIQ4_NL:
@@ -202,7 +203,7 @@ bool launch(const void* w, uint32_t rows, uint32_t cols, const float* x, uint32_
   // BF16 on gfx1151 (cold-DRAM sweep across 1536..18432-col shapes, 0-ULP exact):
   // NT=1 U=8 (>=1536 cols, >=4M elems); NT=2..4 U=4; NT=5..7 U=2 for cols <= 4096 (else wide_launch >= 16M);
   // NT=8 U=2 for cols <= 4096 && rows <= 16384, wide_launch for cols > 4096 && >= 16M, else U=1.
-  if constexpr (T == quant::kBF16) {
+  if constexpr (T == quant::kBF16 || T == quant::kBF16R) {
     if (rows <= 128u) return call_nt<T, NT, 1, k.u, 1>(w, rows, cols, x, xs, out, s);
     if constexpr (!osmos_cuda) {
       const uint64_t elems = (uint64_t) rows * cols;
@@ -414,9 +415,12 @@ bool by_tokens(const void* w, uint32_t rows, uint32_t cols, const float* x, uint
   if constexpr (std::is_same_v<Out, SingleOut>)
     if (!out.y || (n_tok > 1 && out.ys < rows)) return false;
   if (cols % quant::Block<T>::values || cols % quant::kChunk) return false;
+  if constexpr (T == quant::kBF16R)
+    if (cols < 2048u || cols > 16384u || cols % 1024u != 0u) return false;
   if ((n_tok > 1 && xs < cols) || xs % quant::kChunk) return false;  // tokens apart; x's float4s whole
 #if !defined(__CUDACC__)
-  if constexpr (std::is_same_v<Out, SingleOut> && (T == quant::kF32 || T == quant::kBF16 || T == quant::kQ8_0)) {
+  if constexpr (std::is_same_v<Out, SingleOut> &&
+                (T == quant::kF32 || T == quant::kBF16 || T == quant::kBF16R || T == quant::kQ8_0)) {
     // 1-wave per (row, token) eliminates wgs=3..4 CU starvation on narrow projections (e.g. Qwen4 mixer inject
     // 4x8192 and sh_gate_inp 1x2048) while keeping n > 64 multi-row prefills on 1x-x-read narrow_kernel.
     const uint32_t r1_max = (rows == 1u) ? 2048u : 64u;
@@ -425,7 +429,8 @@ bool by_tokens(const void* w, uint32_t rows, uint32_t cols, const float* x, uint
   }
 #endif
   if (n_tok > MV_MAX_TOKENS) {  // a prompt's or multi-lane verify's: mv.h's wide tiles, each token's sums its own alone
-    if constexpr (std::is_same_v<Out, SingleOut> && (T == quant::kF32 || T == quant::kQ8_0 || T == quant::kBF16)) {
+    if constexpr (std::is_same_v<Out, SingleOut> &&
+                  (T == quant::kF32 || T == quant::kQ8_0 || T == quant::kBF16 || T == quant::kBF16R)) {
       if (rows == 1u) return mv::narrow_launch<T, 1, 1, 4>(w, rows, cols, x, xs, n_tok, out.y, out.ys, s);
       if (rows <= (uint32_t) kNarrow.r) return mv::narrow_launch<T, kNarrow.r, 1, 4>(w, rows, cols, x, xs, n_tok, out.y, out.ys, s);
     }
@@ -452,7 +457,7 @@ bool by_tokens(const void* w, uint32_t rows, uint32_t cols, const float* x, uint
     }
 #endif
 #if !defined(__CUDACC__)
-    if constexpr (T == quant::kBF16) {
+    if constexpr (T == quant::kBF16 || T == quant::kBF16R) {
       if (n_tok <= 12u) return call_wide<T, kWide12.r, kWide12.nw>(w, rows, cols, x, xs, n_tok, out, s);
       if (n_tok <= 16u) return call_wide<T, kWideBf_16.r, kWideBf_16.nw>(w, rows, cols, x, xs, n_tok, out, s);
       if (n_tok <= 20u) return call_wide<T, kWideBf_20.r, kWideBf_20.nw>(w, rows, cols, x, xs, n_tok, out, s);
@@ -653,8 +658,8 @@ bool group_tok(const void* const* w, const int32_t* cnt, const int32_t* xrow, ui
   F(kQ5_1) F(kQ2_0) F(kNVFP4)
 
 #define MV_JOINT_TYPES(F) \
-  F(kF32) F(kBF16) F(kQ8_0) F(kQ6_K) F(kQ5_K) F(kQ4_K) F(kQ4_0) F(kQ4_1) F(kQ3_K) F(kQ5_1) F(kMXFP8) F(kFP8_128) \
-  F(kQ4_128) F(kIQ4_NL)
+  F(kF32) F(kBF16) F(kBF16R) F(kQ8_0) F(kQ6_K) F(kQ5_K) F(kQ4_K) F(kQ4_0) F(kQ4_1) F(kQ3_K) F(kQ5_1) F(kMXFP8) \
+  F(kFP8_128) F(kQ4_128) F(kIQ4_NL)
 
 extern "C" bool mv_group_tok(uint32_t type, const void* const* w, const int32_t* cnt, const int32_t* xrow, uint32_t n,
                              uint32_t max_cnt, uint32_t rows, uint32_t cols, const float* x, uint32_t xs, float* y,
@@ -698,7 +703,7 @@ extern "C" bool mv_strided(uint32_t type, const void* w, uint32_t rows, uint32_t
   const hipStream_t s = (hipStream_t) stream;
   switch (type) {
 #define CASE(T) case quant::T: return by_tokens<quant::T>(w, rows, cols, x, xs, n_tok, out, s);
-    CASE(kF32) CASE(kBF16) CASE(kQ5_KR) MV_QUANT_TYPES(CASE)
+    CASE(kF32) CASE(kBF16) CASE(kBF16R) CASE(kQ5_KR) MV_QUANT_TYPES(CASE)
 #undef CASE
     default: return false;
   }
@@ -720,7 +725,9 @@ extern "C" bool mv_joint(uint32_t type, const void* w, uint32_t cols, const floa
   jo.n = n_out;
   const uint32_t rows = (uint32_t) total;
   const hipStream_t s = (hipStream_t) stream;
-  const QTypeInfo* qi_tap = __builtin_expect(g_osmos_calib_tap != nullptr, 0) ? qtype_info(type) : nullptr;
+  const QTypeInfo* qi_tap = __builtin_expect(g_osmos_calib_tap != nullptr, 0)
+                                ? qtype_info(type == quant::kBF16R ? QTYPE_BF16 : type)
+                                : nullptr;
   switch (type) {
 #define CASE(T)                                                                                                      \
   case quant::T:                                                                                                     \
@@ -764,7 +771,7 @@ bool swiglu_nt(const void* wg, const void* wu, uint32_t rows, uint32_t cols, con
     if constexpr (NT <= 2) return mv::gate_up_swiglu_launch<T, NT, 2, AddBias>(wg, wu, rows, cols, x, xs, y, ys, s, zg, zu, zs, live_mask);
     else if constexpr (NT <= 6) return mv::gate_up_swiglu_launch<T, NT, 1, AddBias>(wg, wu, rows, cols, x, xs, y, ys, s, zg, zu, zs, live_mask);
     else return mv::wide_gate_up_swiglu_launch<T, 2, NT, AddBias>(wg, wu, rows, cols, x, xs, NT, y, ys, s, zg, zu, zs, live_mask);
-  } else if constexpr (T == quant::kBF16) {
+  } else if constexpr (T == quant::kBF16 || T == quant::kBF16R) {
     if constexpr (NT == 1) return mv::gate_up_swiglu_launch<T, NT, 4, AddBias>(wg, wu, rows, cols, x, xs, y, ys, s, zg, zu, zs, live_mask);
     else if constexpr (NT <= 4) return mv::gate_up_swiglu_launch<T, NT, 2, AddBias>(wg, wu, rows, cols, x, xs, y, ys, s, zg, zu, zs, live_mask);
     else return mv::gate_up_swiglu_launch<T, NT, 1, AddBias>(wg, wu, rows, cols, x, xs, y, ys, s, zg, zu, zs, live_mask);
@@ -784,6 +791,8 @@ bool swiglu_by_tokens(const void* wg, const void* wu, uint32_t rows, uint32_t co
     if (!zg || !zu || (n_tok > 1 && zs < rows)) return false;
   }
   if (cols % quant::Block<T>::values || cols % quant::kChunk) return false;
+  if constexpr (T == quant::kBF16R)
+    if (cols < 2048u || cols > 16384u || cols % 1024u != 0u) return false;
   if ((n_tok > 1 && xs < cols) || xs % quant::kChunk) return false;
   if (n_tok > MV_MAX_TOKENS) {
     if constexpr (T == quant::kQ8_0 || T == quant::kQ4_0) {

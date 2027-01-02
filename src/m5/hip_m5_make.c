@@ -419,7 +419,7 @@ void m5_stage_destroy_body(M5Forward *f)
   gpu_free_table(f->ledger, f->w->model, f->dev, f->in_joint);
   if (f->w->overlay)
     gpu_free_table(f->ledger, f->w->overlay, f->ov_dev, f->in_joint_ov);
-  free(f->in_joint), free(f->in_joint_ov), free(f->w4_m), free(f->w4_ov);
+  free(f->in_joint), free(f->in_joint_ov), free(f->w4_m), free(f->w4_ov), free(f->bf16r_m), free(f->bf16r_ov);
   free(f->dq_m), free(f->dq_ov);
   f->dq_m = NULL, f->dq_ov = NULL;
   osmos_adapter_gpu_free(&f->ad, f->ledger);
