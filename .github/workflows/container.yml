@@ -1,7 +1,8 @@
 name: container
 
-# a tag builds and pushes <version>-strix. compose.yaml runs :strix, which moves by hand once that image has run on a
-# Halo (no GPU here): gh workflow run container -f version=<version>
+# a tag builds and pushes <version>-strix. compose.yaml runs :strix: its job waits for a reviewer of the strix
+# environment, who approves once that image has run on a Halo (no GPU here). back to an older version, approved the
+# same way: gh workflow run container -f version=<version>
 on:
   push:
     tags: ['v*']
@@ -21,6 +22,7 @@ env:
 
 jobs:
   container:
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     steps:
       - name: the registry
@@ -29,18 +31,15 @@ jobs:
         run: echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
 
       - uses: actions/checkout@v4
-        if: github.event_name == 'push'
         with:
           submodules: true
 
       - name: free runner disk space
-        if: github.event_name == 'push'
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
           df -h /
 
       - name: build and push the version's image
-        if: github.event_name == 'push'
         run: |
           set -eu
           img="$(printf '%s' "$IMAGE" | tr '[:upper:]' '[:lower:]')"
@@ -50,8 +49,18 @@ jobs:
             --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" .
           docker push "$img:$v-strix"
 
+  strix:
+    needs: container
+    if: ${{ !failure() && !cancelled() }}
+    runs-on: ubuntu-latest
+    environment: strix
+    steps:
+      - name: the registry
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+
       - name: the version's image as strix
-        if: github.event_name == 'workflow_dispatch'
         run: |
           set -eu
           img="$(printf '%s' "$IMAGE" | tr '[:upper:]' '[:lower:]')"
