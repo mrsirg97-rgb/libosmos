@@ -263,8 +263,7 @@ template <quant::Type QT>
 bool launch_pack_w(const void* w, uint32_t N, uint32_t K, uint8_t* dst, void* stream) {
   if ((K % (uint32_t)quant::Block<QT>::values) != 0u) return false;
   if constexpr (QT == quant::kBF16R) {
-    const uint32_t cpr = K >> 3;
-    if (!cpr || (cpr & (cpr - 1u)) != 0u) return false;
+    if (!quant_bf16r_cols_ok(K)) return false;
   }
   const uint64_t total = (uint64_t)N * (K >> 3);
   pack_w_quant_k<QT><<<grid(total), kThreads, 0, st(stream)>>>((const uint8_t*)w, N, K, dst);

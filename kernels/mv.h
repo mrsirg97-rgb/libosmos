@@ -384,7 +384,7 @@ __device__ __forceinline__ void cuda_decode_raw(const CudaRaw<T>& r, int k, floa
 // while keeping the exact same fmaf order per (row, token).
 template <quant::Type T, int NT, int R, int U, bool UseSmem = false>
 __device__ inline void step(const uint8_t* const* base, const uint32_t* rid, uint32_t c0, uint32_t xs,
-                            const float* __restrict__ x, float (&acc)[R][NT]
+                            const float* __restrict__ x, float (&acc)[R][NT], uint32_t cpr = 0
 #if defined(__CUDACC__)
                             ,
                             const CudaSmemGrid<T>* sg = nullptr
@@ -421,7 +421,7 @@ __device__ inline void step(const uint8_t* const* base, const uint32_t* rid, uin
 #pragma unroll
       for (int q = 0; q < R; q++) {
         int k;
-        const uint8_t* b = quant::chunk_at<T>(base[q], rid[q], c0, &k);
+        const uint8_t* b = quant::chunk_at<T>(base[q], rid[q], c0, &k, cpr);
         quant::decode<T>(b, k, v[q]);
       }
     }
@@ -733,7 +733,7 @@ __device__ inline void step(const uint8_t* const* base, const uint32_t* rid, uin
 #pragma unroll
       for (int q = 0; q < R; q++) {
         int k;
-        const uint8_t* b = quant::chunk_at<T>(base[q], rid[q], c, &k);
+        const uint8_t* b = quant::chunk_at<T>(base[q], rid[q], c, &k, cpr);
         quant::decode<T>(b, k, v[u][q]);
       }
     }
@@ -792,14 +792,15 @@ __device__ inline __attribute__((always_inline)) void rows_of_out(const uint8_t*
   const uint32_t whole = chunks / (kWave * U) * (kWave * U);
 #if defined(__CUDACC__)
   if constexpr (kUseSmem) {
-    for (uint32_t c0 = lane; c0 < whole; c0 += kWave * U) step<T, NT, R, U, true>(base, rid, c0, xs, x, acc, &s_grid);
+    for (uint32_t c0 = lane; c0 < whole; c0 += kWave * U)
+      step<T, NT, R, U, true>(base, rid, c0, xs, x, acc, chunks, &s_grid);
   } else {
-    for (uint32_t c0 = lane; c0 < whole; c0 += kWave * U) step<T, NT, R, U>(base, rid, c0, xs, x, acc);
+    for (uint32_t c0 = lane; c0 < whole; c0 += kWave * U) step<T, NT, R, U>(base, rid, c0, xs, x, acc, chunks);
   }
 #else
-  for (uint32_t c0 = lane; c0 < whole; c0 += kWave * U) step<T, NT, R, U>(base, rid, c0, xs, x, acc);
+  for (uint32_t c0 = lane; c0 < whole; c0 += kWave * U) step<T, NT, R, U>(base, rid, c0, xs, x, acc, chunks);
 #endif
-  for (uint32_t c0 = whole + lane; c0 < chunks; c0 += kWave) step<T, NT, R, 1>(base, rid, c0, xs, x, acc);
+  for (uint32_t c0 = whole + lane; c0 < chunks; c0 += kWave) step<T, NT, R, 1>(base, rid, c0, xs, x, acc, chunks);
 #pragma unroll
   for (int q = 0; q < R; q++) {
     const bool valid = row0 + q < rows;
@@ -1077,7 +1078,7 @@ __device__ inline __attribute__((always_inline)) void wide_body(const uint8_t* _
   for (int q = 0; q < R; q++)
 #pragma unroll
     for (int t = 0; t < NW; t++) acc[q][t] = 0.0f;
-  constexpr bool kBatchXl = !osmos_cuda && T == quant::kBF16 && NW >= 16 && R <= 4;
+  constexpr bool kBatchXl = !osmos_cuda && (T == quant::kBF16 || T == quant::kBF16R) && NW >= 16 && R <= 4;
   for (uint32_t s = 0; s < chunks; s += kWave) {
     if constexpr (kBatchXl) {
       constexpr int kLoadN = (NW * 2 * kWave + threads - 1) / threads;
@@ -1156,12 +1157,12 @@ __device__ inline __attribute__((always_inline)) void wide_body(const uint8_t* _
           }
         }
       }
-    } else if constexpr (T == quant::kBF16) {
+    } else if constexpr (T == quant::kBF16 || T == quant::kBF16R) {
       if (c < chunks) {
 #pragma unroll
         for (int q = 0; q < R; q++) {
           int k;
-          const uint8_t* b = quant::chunk_at<T>(base[q], rid[q], c, &k);
+          const uint8_t* b = quant::chunk_at<T>(base[q], rid[q], c, &k, chunks);
           __builtin_memcpy(&bf[q], b, sizeof bf[q]);
         }
       }
@@ -1223,7 +1224,7 @@ __device__ inline __attribute__((always_inline)) void wide_body(const uint8_t* _
           quant::fp8_128_decode_hip(fd[q], w0, w1, v[q]);
 #endif
         }
-      } else if constexpr (T == quant::kBF16) {
+      } else if constexpr (T == quant::kBF16 || T == quant::kBF16R) {
 #pragma unroll
         for (int q = 0; q < R; q++) {
           v[q][0] = __uint_as_float(bf[q].x << 16);
@@ -1245,7 +1246,7 @@ __device__ inline __attribute__((always_inline)) void wide_body(const uint8_t* _
 #pragma unroll
         for (int q = 0; q < R; q++) {
           int k;
-          const uint8_t* b = quant::chunk_at<T>(base[q], rid[q], c, &k);
+          const uint8_t* b = quant::chunk_at<T>(base[q], rid[q], c, &k, chunks);
           quant::decode<T>(b, k, v[q]);
         }
       }
@@ -1253,7 +1254,7 @@ __device__ inline __attribute__((always_inline)) void wide_body(const uint8_t* _
       for (int t = 0; t < NW; t++) {
         const float4 a = xl[t][0][lane], b = xl[t][1][lane];
         if constexpr (T == quant::kQ8_0 || T == quant::kQ4_0 || T == quant::kMXFP8 || T == quant::kFP8_128 ||
-                      T == quant::kBF16 || (!osmos_cuda && T == quant::kF32)) {
+                      T == quant::kBF16 || T == quant::kBF16R || (!osmos_cuda && T == quant::kF32)) {
           // j-outer q-inner interleaves R independent accumulator chains (enables RDNA3 VOPD dual-issue, 0-ULP exact)
 #pragma unroll
           for (int q = 0; q < R; q++) acc[q][t] = fmaf(v[q][0], a.x, acc[q][t]);
@@ -1592,7 +1593,7 @@ __global__ __launch_bounds__(kWave* kWavesPerBlock) void narrow_kernel(const uin
         for (int q = 0; q < R; q++) {
           int k;
           float v[quant::kChunk];
-          quant::decode<T>(quant::chunk_at<T>(base[q], rid[q], cu, &k), k, v);
+          quant::decode<T>(quant::chunk_at<T>(base[q], rid[q], cu, &k, chunks), k, v);
           float m = acc[q][0];
           m = fmaf(v[0], xa[u].x, m), m = fmaf(v[1], xa[u].y, m), m = fmaf(v[2], xa[u].z, m), m = fmaf(v[3], xa[u].w, m);
           m = fmaf(v[4], xb[u].x, m), m = fmaf(v[5], xb[u].y, m), m = fmaf(v[6], xb[u].z, m), m = fmaf(v[7], xb[u].w, m);
@@ -1606,7 +1607,7 @@ __global__ __launch_bounds__(kWave* kWavesPerBlock) void narrow_kernel(const uin
 #pragma unroll
     for (int q = 0; q < R; q++) {
       int k;
-      const uint8_t* b = quant::chunk_at<T>(base[q], rid[q], c, &k);
+      const uint8_t* b = quant::chunk_at<T>(base[q], rid[q], c, &k, chunks);
       quant::decode<T>(b, k, v[q]);
     }
 #pragma unroll
@@ -1672,7 +1673,7 @@ __global__ __launch_bounds__(kWave) void narrow_r1_kernel(const uint8_t* __restr
       for (int u = 0; u < U; u++) {
         int k;
         float v[quant::kChunk];
-        quant::decode<T>(quant::chunk_at<T>(base, q, c + (uint32_t) u * kWave, &k), k, v);
+        quant::decode<T>(quant::chunk_at<T>(base, q, c + (uint32_t) u * kWave, &k, chunks), k, v);
         acc = fmaf(v[0], xa[u].x, acc), acc = fmaf(v[1], xa[u].y, acc), acc = fmaf(v[2], xa[u].z, acc),
         acc = fmaf(v[3], xa[u].w, acc);
         acc = fmaf(v[4], xb[u].x, acc), acc = fmaf(v[5], xb[u].y, acc), acc = fmaf(v[6], xb[u].z, acc),
@@ -1685,7 +1686,7 @@ __global__ __launch_bounds__(kWave) void narrow_r1_kernel(const uint8_t* __restr
     const float4 b = ((const float4*) (xt + (uint64_t) c * quant::kChunk))[1];
     int k;
     float v[quant::kChunk];
-    quant::decode<T>(quant::chunk_at<T>(base, q, c, &k), k, v);
+    quant::decode<T>(quant::chunk_at<T>(base, q, c, &k, chunks), k, v);
     acc = fmaf(v[0], a.x, acc), acc = fmaf(v[1], a.y, acc), acc = fmaf(v[2], a.z, acc), acc = fmaf(v[3], a.w, acc);
     acc = fmaf(v[4], b.x, acc), acc = fmaf(v[5], b.y, acc), acc = fmaf(v[6], b.z, acc), acc = fmaf(v[7], b.w, acc);
   }
@@ -1843,8 +1844,8 @@ __global__ __launch_bounds__(kWave* kWavesPerBlock) void gate_up_swiglu_kernel(
 #pragma unroll
     for (int t = 0; t < NT; t++) acc[q][t] = 0.0f;
   const uint32_t whole = chunks / (kWave * U) * (kWave * U);
-  for (uint32_t c0 = lane; c0 < whole; c0 += kWave * U) step<T, NT, 2, U>(base, rid, c0, xs, x, acc);
-  for (uint32_t c0 = whole + lane; c0 < chunks; c0 += kWave) step<T, NT, 2, 1>(base, rid, c0, xs, x, acc);
+  for (uint32_t c0 = lane; c0 < whole; c0 += kWave * U) step<T, NT, 2, U>(base, rid, c0, xs, x, acc, chunks);
+  for (uint32_t c0 = whole + lane; c0 < chunks; c0 += kWave) step<T, NT, 2, 1>(base, rid, c0, xs, x, acc, chunks);
 #if defined(__CUDACC__)
   static_assert(NT <= kWave, "gate_up_swiglu_kernel: NT <= warp size");
   float mg = 0.0f, mu = 0.0f;
@@ -1962,7 +1963,7 @@ __global__ __launch_bounds__(kWave* kWavesPerBlock) void wide_gate_up_swiglu_ker
 #pragma unroll
         for (int q = 0; q < R; q++) {
           int k;
-          const uint8_t* b = quant::chunk_at<T>(base[q], rid[q], c, &k);
+          const uint8_t* b = quant::chunk_at<T>(base[q], rid[q], c, &k, chunks);
           quant::decode<T>(b, k, v[q]);
         }
       }

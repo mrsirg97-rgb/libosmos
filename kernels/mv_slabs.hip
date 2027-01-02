@@ -4,6 +4,7 @@
 extern "C" {
 #include "osmos/gpu/calib_tap.h"
 #include "osmos/gpu/mv.h"
+#include "osmos/gpu/quant.h"
 }
 
 namespace {
@@ -15,11 +16,11 @@ struct Shape {
 // under the separate launches at every token count. beside a long slab the BF16 ones want twice mv_joint's chunks
 constexpr Shape shape(quant::Type t, int nt) {
 #if defined(__CUDACC__)
-  if (t == quant::kBF16) return nt == 1 ? Shape{1, 4, 4} : nt <= 4 ? Shape{1, 2, 2} : Shape{1, 1, 1};
+  if (t == quant::kBF16 || t == quant::kBF16R) return nt == 1 ? Shape{1, 4, 4} : nt <= 4 ? Shape{1, 2, 2} : Shape{1, 1, 1};
   if (t == quant::kQ8_0) return nt == 1 ? Shape{1, 4, 4} : nt <= 4 ? Shape{1, 2, 2} : Shape{1, 1, 1};
   return nt == 1 ? Shape{1, 4, 4} : nt <= 2 ? Shape{1, 2, 2} : Shape{1, 1, 1};
 #else
-  if (t == quant::kBF16) return nt == 1 ? Shape{1, 2, 8} : nt <= 4 ? Shape{1, 2, 4} : Shape{1, 1, 2};
+  if (t == quant::kBF16 || t == quant::kBF16R) return nt == 1 ? Shape{1, 2, 8} : nt <= 4 ? Shape{1, 2, 4} : Shape{1, 1, 2};
   if (t == quant::kFP8_128) return nt == 1 ? Shape{1, 4, 8} : Shape{1, 2, 4};
   if (nt == 1) return {1, 2, 8};
   if (nt <= 4) return {1, nt == 2 || (nt == 3 && t == quant::kMXFP8) ? 4 : 2, 4};
@@ -59,6 +60,14 @@ extern "C" bool mv_slabs_ok(const MvSlab* s, uint32_t n, uint32_t n_tok) {
   for (uint32_t i = 1; i < n; i++)
     if (s[i].type != QTYPE_BF16) return false;
   if (s[0].type == QTYPE_FP8_128) return n_tok <= 4u && s[0].cols % quant::Block<quant::kFP8_128>::values == 0u;
+  if (s[0].type == quant::kBF16R) {
+    if (!quant_bf16r_cols_ok(s[0].cols)) return false;
+    if (s[0].out && s[0].n_out > 1u && s[0].n_out <= MV_JOINT_MAX) {
+      for (uint32_t j = 0; j + 1u < s[0].n_out; j++)
+        if ((s[0].out[j].rows % 16u) != 0u) return false;
+    }
+    return true;
+  }
   return s[0].type == QTYPE_Q8_0 || s[0].type == QTYPE_MXFP8 || s[0].type == QTYPE_BF16;
 }
 
@@ -71,5 +80,6 @@ extern "C" bool mv_slabs(const MvSlab* s, uint32_t n, uint32_t n_tok, void* stre
   if (s[0].type == QTYPE_BF16 && s[1].type == QTYPE_F32) return by_tokens_bf16_f32(n_tok, k, st);
   if (s[0].type == QTYPE_FP8_128) return by_tokens<quant::kFP8_128, 4>(n_tok, k, st);
   if (s[0].type == QTYPE_BF16) return by_tokens<quant::kBF16>(n_tok, k, st);
+  if (s[0].type == quant::kBF16R) return by_tokens<quant::kBF16R>(n_tok, k, st);
   return s[0].type == QTYPE_Q8_0 ? by_tokens<quant::kQ8_0>(n_tok, k, st) : by_tokens<quant::kMXFP8>(n_tok, k, st);
 }

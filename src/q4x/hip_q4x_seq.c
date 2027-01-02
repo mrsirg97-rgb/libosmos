@@ -169,6 +169,8 @@ uint64_t q4x_compute_identity(const Q4xForward *f)
     memcpy(&share, &f->npu_share, sizeof share);
     h = fnv_u64(0x4e50553200000000ull | share, h);
   }
+  if (f->npu_dense)
+    h = fnv_u64(npu_dense_identity_tag(npu_dense_share(f->npu_dense)), h);
   if (f->int4)
     h = fnv_u64(0x5734413400000001ull | (f->w4a4_experts ? 2ull : 0ull), h);
   if (f->dq_mode != OSMOS_DQ_NONE)

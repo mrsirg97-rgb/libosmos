@@ -20,6 +20,32 @@ typedef float f8 __attribute__((ext_vector_type(8)));
 
 constexpr int kPad = 8;  // f16s past a row in LDS: rows 2 banks apart, so the reads do not collide
 
+// Conflict-free 16B XOR LDS swizzle for RDNA 3.5 (32 x 4B banks, quarter-wave 8x ds_load_b128):
+// stores 8-f16 (16B) chunk ck_total at column ((ck_total & ~7) + ((ck_total & 7) ^ (r & 7))) * 8 (requires rl % 64 == 0)
+// and loads a 16-f16 WMMA A fragment via two conflict-free 16B loads sharing a single row-base VGPR across RM tiles.
+__device__ __forceinline__ void lds_put_swiz16(_Float16* buf, int r, int ck_total, int rl, h8 v) {
+  const int c16 = (ck_total & ~7) + ((ck_total & 7) ^ (r & 7));
+  *(h8*) (buf + r * rl + c16 * 8) = v;
+}
+__device__ __forceinline__ osmos_fa lds_load_a_swiz16(const _Float16* lds_w, int lane_r, int i, int g, int rl) {
+#if !defined(__CUDACC__)
+  const int r7 = lane_r & 7;
+  const int g_hi = (g & ~3) * 16;
+  const int c0 = ((2 * (g & 3)) ^ r7) * 8;
+  const int c1 = ((2 * (g & 3) + 1) ^ r7) * 8;
+  const _Float16* p0 = lds_w + lane_r * rl + c0;
+  const _Float16* p1 = lds_w + lane_r * rl + c1;
+  const int off = i * kTile * rl + g_hi;
+  const uint4 v0 = *(const uint4*) (p0 + off);
+  const uint4 v1 = *(const uint4*) (p1 + off);
+  struct { uint4 a, b; } pair{v0, v1};
+  return __builtin_bit_cast(osmos_h16, pair);
+#else
+  (void) lds_w; (void) lane_r; (void) i; (void) g; (void) rl;
+  return osmos_fa{};
+#endif
+}
+
 // a type's tile: SL values a slab, W waves a block (K split W ways), U chunks in flight a lane - the decode's latency
 // is what a single token's matmul waits on, and LDS bounds the waves that hide it, so each type takes the slab and
 // waves that fit it (mm.hip's table)
@@ -545,19 +571,35 @@ template <quant::Type T, class S>
 constexpr int gemm_stage_slabs() {
   return S::kSlab >= 64 ? 1 : (T == quant::kQ5_KR || T == quant::kQ5_K) ? 128 / S::kSlab : 64 / S::kSlab;
 }
-template <quant::Type T, class S, int RM, int RN, int WR, int WC, bool AllowRun4, bool PipeB = false>
+template <quant::Type T, class S, bool AllowSwiz = true>
+constexpr bool gemm_swiz16() {
+  // RDNA 3.5 SL==64 (MXFP8, BF16) and SL==128 BF16/BF16R: conflict-free 16B XOR swizzle shrinks double-buffered LDS
+  // (18.4->16 KB at SL=64; 34.8->32 KB at SL=128 unlocking 2 CTAs/CU).
+  return !osmos_cuda && AllowSwiz && gemm_stage_slabs<T, S>() == 1 &&
+         (S::kSlab == 64 || (S::kSlab == 128 && (T == quant::kBF16 || T == quant::kBF16R)));
+}
+template <quant::Type T, class S, bool AllowSwiz = true>
+constexpr int gemm_lds_rl() {
+  return gemm_swiz16<T, S, AllowSwiz>() ? S::kSlab : S::kSlab + kPad;
+}
+template <quant::Type T, class S, int RM, int RN, int WR, int WC, bool AllowRun4, bool PipeB = false,
+          bool AllowSwiz = true>
 __device__ __attribute__((always_inline)) inline void gemm_body(
     const uint8_t* __restrict__ w, uint32_t row0, uint32_t row_end, uint32_t cols, const _Float16* const (&xb)[RN],
-    const bool (&live)[RN], int wr, _Float16 (*lds2)[gemm_stage_slabs<T, S>() * kTile * RM * WR * (S::kSlab + kPad)],
+    const bool (&live)[RN], int wr,
+    _Float16 (*lds2)[gemm_stage_slabs<T, S>() * kTile * RM * WR * gemm_lds_rl<T, S, AllowSwiz>()],
     f8 (&run)[RM][RN]) {
   static_assert(WR * WC * kWave == 256, "8 waves");
   constexpr int SL = S::kSlab, G = SL / kTile, W = S::kWaves, BM = kTile * RM * WR;
   constexpr int SP = gemm_stage_slabs<T, S>();
   static_assert(SP == 1 || SP == 2 || SP == 4, "1, 2 or 4 slabs per stage");
-  constexpr int RL = SL + kPad, CPR = SL / quant::kChunk, CH = BM * CPR / 256;
+  constexpr bool kSwiz = gemm_swiz16<T, S, AllowSwiz>();
+  constexpr int RL = gemm_lds_rl<T, S, AllowSwiz>(), CPR = SL / quant::kChunk, CH = BM * CPR / 256;
+  static_assert(!kSwiz || RL % 64 == 0, "swiz16 requires 64-half-multiple RL");
   static_assert((BM * CPR) % 256 == 0, "a slab's chunks whole");
-  constexpr int NR = (AllowRun4 && kRuns<T> && CPR % 4 == 0 && (BM * CPR * SP / 4) % 256 == 0 && T != quant::kQ4_K) ? 4
-                   : (AllowRun4 && kRuns<T> && CPR % 2 == 0 && (BM * CPR * SP / 2) % 256 == 0) ? 2 : 1;
+  constexpr bool kUseRuns = kRuns<T> || (!osmos_cuda && (T == quant::kBF16 || T == quant::kBF16R));
+  constexpr int NR = (AllowRun4 && kUseRuns && CPR % 4 == 0 && (BM * CPR * SP / 4) % 256 == 0 && T != quant::kQ4_K) ? 4
+                   : (AllowRun4 && kUseRuns && CPR % 2 == 0 && (BM * CPR * SP / 2) % 256 == 0) ? 2 : 1;
   constexpr int RUNS = (BM * CPR * SP / NR) / 256;
   constexpr int R_SLAB = BM * CPR / NR;  // runs per single slab
   const uint32_t slabs = cols / SL;
@@ -615,7 +657,10 @@ __device__ __attribute__((always_inline)) inline void gemm_body(
       const int r = u / (CPR / NR), ck = (u % (CPR / NR)) * NR;
       _Float16* dst = buf + sp * BM * RL;
 #pragma unroll
-      for (int x = 0; x < NR; x++) *(h8*) (dst + r * RL + (ck + x) * quant::kChunk) = v[c][x];
+      for (int x = 0; x < NR; x++) {
+        if constexpr (kSwiz) lds_put_swiz16(dst, r, ck + x, RL, v[c][x]);
+        else *(h8*) (dst + r * RL + (ck + x) * quant::kChunk) = v[c][x];
+      }
     }
   };
   auto decode = [&](uint32_t s0, int step, h8 (*out)[CH]) osmos_cuda_inline {
@@ -640,7 +685,8 @@ __device__ __attribute__((always_inline)) inline void gemm_body(
 #pragma unroll
       for (int c = 0; c < CH; c++) {
         const int d = threadIdx.x + 256 * c, r = d / CPR, ck = d % CPR;
-        *(h8*) (dst + r * RL + ck * quant::kChunk) = v[sp][c];
+        if constexpr (kSwiz) lds_put_swiz16(dst, r, ck, RL, v[sp][c]);
+        else *(h8*) (dst + r * RL + ck * quant::kChunk) = v[sp][c];
       }
     }
   };
@@ -688,6 +734,7 @@ __device__ __attribute__((always_inline)) inline void gemm_body(
       if (sp >= cur_step) break;
       const uint32_t k0 = (sl + (uint32_t) sp * W) * SL;
       const _Float16* lds = lds2[cur] + sp * BM * RL;
+      const _Float16* lds_w = lds + wr * RM * kTile * RL;
       const uint64_t g_base = (uint64_t) (k0 / kTile) * kFrag;
       if constexpr (PipeB) {
         osmos_fb bc[RN];
@@ -698,7 +745,10 @@ __device__ __attribute__((always_inline)) inline void gemm_body(
           osmos_fa a[RM];
           osmos_fb bn[RN];
 #pragma unroll
-          for (int i = 0; i < RM; i++) a[i] = osmos_load_a_lds(lds + (wr * RM + i) * kTile * RL + g * kTile, RL);
+          for (int i = 0; i < RM; i++) {
+            if constexpr (kSwiz) a[i] = lds_load_a_swiz16(lds_w, threadIdx.x & 15, i, g, RL);
+            else a[i] = osmos_load_a_lds(lds_w + i * kTile * RL + g * kTile, RL);
+          }
           if (g + 1 < G) {
             const uint64_t gn_off = g_base + (uint64_t) (g + 1) * kFrag;
 #pragma unroll
@@ -719,7 +769,10 @@ __device__ __attribute__((always_inline)) inline void gemm_body(
           osmos_fa a[RM];
           osmos_fb b[RN];
 #pragma unroll
-          for (int i = 0; i < RM; i++) a[i] = osmos_load_a_lds(lds + (wr * RM + i) * kTile * RL + g * kTile, RL);
+          for (int i = 0; i < RM; i++) {
+            if constexpr (kSwiz) a[i] = lds_load_a_swiz16(lds_w, threadIdx.x & 15, i, g, RL);
+            else a[i] = osmos_load_a_lds(lds_w + i * kTile * RL + g * kTile, RL);
+          }
           const uint64_t g_off = g_base + (uint64_t) g * kFrag;
 #pragma unroll
           for (int j = 0; j < RN; j++) b[j] = osmos_load_b(xb[j] + g_off);
@@ -768,7 +821,7 @@ __global__ __launch_bounds__(256) void gemm_kernel(const uint8_t* __restrict__ w
                                                    float* __restrict__ y0, float* __restrict__ y1, uint32_t ys0,
                                                    uint32_t ys1) {
   static_assert(WR * WC * kWave == 256, "8 waves");
-  constexpr int SL = S::kSlab, W = S::kWaves, BM = kTile * RM * WR, BN = kTile * RN * WC, RL = SL + kPad;
+  constexpr int SL = S::kSlab, W = S::kWaves, BM = kTile * RM * WR, BN = kTile * RN * WC, RL = gemm_lds_rl<T, S>();
   __shared__ __attribute__((aligned(32))) _Float16 lds2[2][gemm_stage_slabs<T, S>() * BM * RL];
   const uint8_t* w = blockIdx.y ? w1 : w0;
   const uint32_t rows = blockIdx.y ? rows1 : rows0, ys = blockIdx.y ? ys1 : ys0;
@@ -799,7 +852,7 @@ __global__ __launch_bounds__(256) void gemm_kernel(const uint8_t* __restrict__ w
   f8 run[RM][RN];
   gemm_body<T, S, RM, RN, WR, WC, true, PipeB>(w, row0, rows, cols, xb, live, wr, lds2, run);
   const uint32_t slabs = cols / SL;
-  if constexpr (!PipeB || osmos_cuda || T == quant::kBF16 || T == quant::kBF16R || T == quant::kFP8_128) {
+  if constexpr (!PipeB || RN == 1 || osmos_cuda || T == quant::kBF16 || T == quant::kBF16R || T == quant::kFP8_128) {
     constexpr int kEpiStride = kTile + 1;
     static_assert(8 * kTile * kEpiStride * sizeof(float) <= sizeof(lds2), "lds2 fits per-wave 16x17 float tile");
     __syncthreads();
@@ -878,7 +931,7 @@ __global__ __launch_bounds__(256) void gemm_heads_kernel(const uint8_t* __restri
     live[j] = t0 < n, xb[j] = x16 + x16_at(t0 < n ? t0 : c0, 0, cols);
   }
   f8 run[RM][RN];
-  gemm_body<T, S, RM, RN, WR, WC, true, PipeB>(w, row0, rows, cols, xb, live, wr, lds2, run);
+  gemm_body<T, S, RM, RN, WR, WC, true, PipeB, false>(w, row0, rows, cols, xb, live, wr, lds2, run);
   const bool few = cols / SL < (uint32_t) W;
   constexpr int kE = 2 * kTile + 1;  // a token's 32 rows, off the banks' stride
   static_assert(8 * kTile * kE * sizeof(float) <= sizeof(lds2), "lds2 fits a wave's 16 x 33 floats");
@@ -932,7 +985,7 @@ __global__ __launch_bounds__(256) void gemm_crelu2_kernel(const uint8_t* __restr
                                                           float clamp_scale, float inv_clamp,
                                                           _Float16* __restrict__ xe16, int32_t* __restrict__ overflow) {
   static_assert(WR * WC * kWave == 256, "8 waves");
-  constexpr int SL = S::kSlab, W = S::kWaves, BM = kTile * RM * WR, BN = kTile * RN * WC, RL = SL + kPad;
+  constexpr int SL = S::kSlab, W = S::kWaves, BM = kTile * RM * WR, BN = kTile * RN * WC, RL = gemm_lds_rl<T, S>();
   __shared__ __attribute__((aligned(32))) _Float16 lds2[2][gemm_stage_slabs<T, S>() * BM * RL];
   uint32_t bx = blockIdx.x, bz = blockIdx.z;
   if (gridDim.z > 1u && gridDim.x > 8u) {
@@ -1096,9 +1149,7 @@ __global__ __launch_bounds__(256) void gemm_swiglu_kernel(const uint8_t* __restr
 #pragma unroll
       for (int x = 0; x < NR; x++) {
         if constexpr (kSwiz) {
-          const int g_tile = ((ck + x) >> 1) ^ (r & (G - 1));
-          const int sub = (ck + x) & 1;
-          *(h8*) (dst + r * RL + g_tile * 16 + sub * 8) = v[c][x];
+          lds_put_swiz16(dst, r, ck + x, RL, v[c][x]);
         } else {
           *(h8*) (dst + r * RL + (ck + x) * quant::kChunk) = v[c][x];
         }
@@ -1185,16 +1236,16 @@ __global__ __launch_bounds__(256) void gemm_swiglu_kernel(const uint8_t* __restr
               for (int i = 0; i < RM; i++) acc_u[i][j] = osmos_mma(a[i], bc[j], acc_u[i][j]);
         } else {
           osmos_fa ag[RM], au[RM];
+          const _Float16* lg_w = lg + wr * RM * kTile * RL;
+          const _Float16* lu_w = lu + wr * RM * kTile * RL;
 #pragma unroll
           for (int i = 0; i < RM; i++) {
             if constexpr (kSwiz) {
-              const int lr = (wr * RM + i) * kTile + (threadIdx.x & 15);
-              const int gs = g ^ (lr & (G - 1));
-              ag[i] = *(const osmos_h16*) (lg + lr * RL + gs * 16);
-              au[i] = *(const osmos_h16*) (lu + lr * RL + gs * 16);
+              ag[i] = lds_load_a_swiz16(lg_w, threadIdx.x & 15, i, g, RL);
+              au[i] = lds_load_a_swiz16(lu_w, threadIdx.x & 15, i, g, RL);
             } else {
-              ag[i] = osmos_load_a_lds(lg + (wr * RM + i) * kTile * RL + g * kTile, RL);
-              au[i] = osmos_load_a_lds(lu + (wr * RM + i) * kTile * RL + g * kTile, RL);
+              ag[i] = osmos_load_a_lds(lg_w + i * kTile * RL + g * kTile, RL);
+              au[i] = osmos_load_a_lds(lu_w + i * kTile * RL + g * kTile, RL);
             }
           }
 #pragma unroll
@@ -1758,8 +1809,9 @@ __device__ __forceinline__ osmos_f4 tile_wave_bf16_n8_cuda(const uint8_t* __rest
     const uint8_t *b0, *b1;
     if constexpr (T == quant::kBF16R) {
       const uint32_t c = k0 >> 3;
-      b0 = p0 + (size_t) ((c + rot0) & (cpr - 1u)) * 16u + (size_t) q * 8u;
-      b1 = p1 + (size_t) ((c + rot1) & (cpr - 1u)) * 16u + (size_t) q * 8u;
+      const uint32_t s0 = c + rot0, s1 = c + rot1;
+      b0 = p0 + (size_t) (s0 >= cpr ? s0 - cpr : s0) * 16u + (size_t) q * 8u;
+      b1 = p1 + (size_t) (s1 >= cpr ? s1 - cpr : s1) * 16u + (size_t) q * 8u;
     } else {
       b0 = p0 + (size_t) k0 * 2u + (size_t) q * 8u;
       b1 = p1 + (size_t) k0 * 2u + (size_t) q * 8u;
@@ -2371,7 +2423,7 @@ __global__ __launch_bounds__(256) void gemm_gated_mean_kernel(const uint8_t* __r
                                                               const _Float16* __restrict__ x16, uint32_t n,
                                                               GatedMean gm) {
   static_assert(WR * WC * kWave == 256, "8 waves");
-  constexpr int SL = S::kSlab, W = S::kWaves, BM = kTile * RM * WR, BN = kTile * RN * WC, RL = SL + kPad;
+  constexpr int SL = S::kSlab, W = S::kWaves, BM = kTile * RM * WR, BN = kTile * RN * WC, RL = gemm_lds_rl<T, S>();
   constexpr int kEpiStride = kTile + 1;
   __shared__ __attribute__((aligned(32))) union {
     _Float16 lds2[2][gemm_stage_slabs<T, S>() * BM * RL];

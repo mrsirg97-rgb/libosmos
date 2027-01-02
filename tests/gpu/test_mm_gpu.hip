@@ -455,7 +455,7 @@ static void attn_x16() {
 static void bf16_case() {
   constexpr uint32_t kRows = 64;
   const uint32_t counts[] = {1, 16, 65, (uint32_t) kBig};
-  for (uint32_t cols : {64u, 256u, 512u, 2048u, 2304u, 3072u, 4096u, 4608u, 8192u}) {
+  for (uint32_t cols : {64u, 256u, 512u, 2048u, 2304u, 3072u, 4096u, 4608u, 8192u, 12288u}) {
     std::vector<uint16_t> wh((size_t) kRows * cols);
     for (auto& v : wh) {  // a bf16 of a value 2^-12 .. 2^-2, either sign; some below f16's normal range
       const float f = uniform() * std::ldexp(1.0f, (int) ((uniform() + 1) * 5) - 12) * (uniform() > 0.98f ? 1e-4f : 1.0f);
@@ -570,9 +570,9 @@ static void bf16_case() {
     std::printf("  BF16 %4u columns: a token's row the same bits at 1, 16, 65 and %d tokens; %.1f u|wx| from a double sum; "
                 "mm_run_x16 mm_run then mm_x16's bytes\n",
                 cols, kBig, worst);
-    if (cols == 2048u || cols == 4096u || cols == 8192u) {
+    if (quant_bf16r_cols_ok(cols)) {
       // QUANT_BF16R (in-place and out-of-place quant_repack_bf16r): bit-exact across 1, 16, 65, 256 tokens and
-      // mm_batch; also 0-ULP bit-exact to QTYPE_BF16 at 4096/8192 (2048 uses W=8 Tuned + GEMM vs QTYPE_BF16's W=4)
+      // mm_batch; also 0-ULP bit-exact to QTYPE_BF16 at 3072/4096/8192/12288 (2048 uses W=8 Tuned + GEMM vs W=4)
       uint8_t* wr = nullptr;
       float *yr1 = nullptr, *yr2 = nullptr;
       CHECK(hipMalloc(&wr, (size_t) kRows * cols * 2) == hipSuccess &&
@@ -611,9 +611,11 @@ static void bf16_case() {
       CHECK(mm_run(QUANT_BF16R, wr, kRows, cols, x16, 16, yr1, kRows, nullptr));
       const std::vector<float> ref16 = host_of(yr1, (size_t) 16 * kRows);
       CHECK(host_of(yr2, (size_t) 16 * kRows) == ref16 && host_of(yr2 + 16 * kRows, (size_t) 16 * kRows) == ref16);
-      // refusals for non-power-of-2 or out-of-range cols / bad rows
+      // refusals for unsupported widths (incl. 9216 = 8*1152 Bf16Nine) / out-of-range cols / bad rows
       CHECK(!quant_repack_bf16r(w, 15, cols, wr, nullptr) && !quant_repack_bf16r(w, kRows, 1024, wr, nullptr) &&
-            !quant_repack_bf16r(w, kRows, 2304, wr, nullptr) && !mm_fits(QUANT_BF16R, kRows, 2304));
+            !quant_repack_bf16r(w, kRows, 2304, wr, nullptr) && !quant_repack_bf16r(w, kRows, 9216, wr, nullptr) &&
+            !quant_dequant_bf16r(wr, kRows, 9216, yr1, nullptr) && !mm_fits(QUANT_BF16R, kRows, 2304) &&
+            !mm_fits(QUANT_BF16R, kRows, 9216));
       CHECK(hipFree(wr) == hipSuccess && hipFree(wip) == hipSuccess && hipFree(yr1) == hipSuccess &&
             hipFree(yr2) == hipSuccess);
       std::printf("  BF16R %3u columns: in-place & out-of-place repack bit-exact across 1/16/65/256 + mm_batch\n", cols);

@@ -87,13 +87,15 @@ __global__ void repack_q5k_kernel(const uint8_t* __restrict__ src, uint64_t item
 __global__ void repack_bf16r_kernel(const uint4* __restrict__ src, uint4* __restrict__ dst, uint32_t rows,
                                     uint32_t cpr) {
   extern __shared__ uint4 row_lds[];
-  const uint32_t mask = cpr - 1u;
   for (uint32_t r = blockIdx.x; r < rows; r += gridDim.x) {
     const uint64_t off = (uint64_t) r * cpr;
     for (uint32_t k = threadIdx.x; k < cpr; k += kThreads) row_lds[k] = src[off + k];
     __syncthreads();
     const uint32_t shift = (r & 15u) << 4;
-    for (uint32_t k = threadIdx.x; k < cpr; k += kThreads) dst[off + ((k + shift) & mask)] = row_lds[k];
+    for (uint32_t k = threadIdx.x; k < cpr; k += kThreads) {
+      const uint32_t d = k + shift;
+      dst[off + (d >= cpr ? d - cpr : d)] = row_lds[k];
+    }
     __syncthreads();
   }
 }
@@ -161,8 +163,8 @@ extern "C" bool quant_pack_q4_0(const float* src, uint64_t values, void* dst, vo
 }
 
 extern "C" bool quant_repack_bf16r(const void* src, uint32_t rows, uint32_t cols, void* dst, void* stream) {
-  if (!src || !dst || (uintptr_t) src % 16 || (uintptr_t) dst % 16 || !rows || rows % 16 || cols < 2048 ||
-      cols > 16384 || (cols & (cols - 1)))
+  if (!src || !dst || (uintptr_t) src % 16 || (uintptr_t) dst % 16 || !rows || rows % 16 ||
+      !quant_bf16r_cols_ok(cols))
     return false;
   const uint32_t cpr = cols / quant::kChunk;
   const uint32_t blocks = rows < kMaxBlocks ? rows : (uint32_t) kMaxBlocks;
@@ -172,7 +174,7 @@ extern "C" bool quant_repack_bf16r(const void* src, uint32_t rows, uint32_t cols
 }
 
 extern "C" bool quant_dequant_bf16r(const void* src, uint32_t rows, uint32_t cols, float* dst, void* stream) {
-  if (!src || !dst || (uintptr_t) src % 16 || !rows || cols < 2048 || cols > 16384 || (cols & (cols - 1))) return false;
+  if (!src || !dst || (uintptr_t) src % 16 || !rows || !quant_bf16r_cols_ok(cols)) return false;
   const uint64_t chunks = (uint64_t) rows * (cols / quant::kChunk);
   const uint64_t blocks = (chunks + kThreads - 1) / kThreads;
   dequant_bf16r_kernel<<<(unsigned) (blocks < kMaxBlocks ? blocks : kMaxBlocks), kThreads, 0, (hipStream_t) stream>>>(

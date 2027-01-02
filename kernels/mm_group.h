@@ -293,9 +293,7 @@ __device__ __attribute__((always_inline)) inline void group_gemm_body(
       if (i < ns)
         for (int x = 0; x < NR; x++) {
           if constexpr (kSwiz) {
-            const int g_tile = ((ck + x) >> 1) ^ (r & (G - 1));
-            const int sub = (ck + x) & 1;
-            *(h8*) (buf + r * RL + g_tile * 16 + sub * 8) = v[c][x];
+            lds_put_swiz16(buf, r, ck + x, RL, v[c][x]);
           } else {
             *(h8*) (buf + r * RL + i * SL + (ck + x) * quant::kChunk) = v[c][x];
           }
@@ -324,9 +322,7 @@ __device__ __attribute__((always_inline)) inline void group_gemm_body(
         for (int c = 0; c < CH; c++) {
           const int d = threadIdx.x + 256 * c, r = d / CPR, ck = d % CPR;
           if constexpr (kSwiz) {
-            const int g_tile = (ck >> 1) ^ (r & (G - 1));
-            const int sub = ck & 1;
-            *(h8*) (buf + r * RL + g_tile * 16 + sub * 8) = v[i][c];
+            lds_put_swiz16(buf, r, ck, RL, v[i][c]);
           } else {
             *(h8*) (buf + r * RL + i * SL + ck * quant::kChunk) = v[i][c];
           }
@@ -381,6 +377,7 @@ __device__ __attribute__((always_inline)) inline void group_gemm_body(
 #pragma unroll
             for (int j = 0; j < RN; j++) bn[j] = load_x(j, k0 + (g + 1) * kTile);
           }
+          const _Float16* lds_w = lds + wr * RM * kTile * RL;
           if constexpr (RM == 4) {
             osmos_fa a[2];
 #pragma unroll
@@ -390,13 +387,11 @@ __device__ __attribute__((always_inline)) inline void group_gemm_body(
                 const int rr = rh * 2 + r;
 #if !defined(__CUDACC__)
                 if constexpr (kSwiz) {
-                  const int lr = (wr * RM + rr) * kTile + lane_r;
-                  const int gs = g ^ (lr & (G - 1));
-                  a[r] = *(const osmos_h16*) (lds + lr * RL + gs * 16);
+                  a[r] = lds_load_a_swiz16(lds_w, lane_r, rr, g, RL);
                 } else
 #endif
                 {
-                  a[r] = osmos_load_a_lds(lds + (wr * RM + rr) * kTile * RL + i * SL + g * kTile, RL);
+                  a[r] = osmos_load_a_lds(lds_w + rr * kTile * RL + i * SL + g * kTile, RL);
                 }
               }
 #pragma unroll
@@ -411,13 +406,11 @@ __device__ __attribute__((always_inline)) inline void group_gemm_body(
             for (int r = 0; r < RM; r++) {
 #if !defined(__CUDACC__)
               if constexpr (kSwiz) {
-                const int lr = (wr * RM + r) * kTile + lane_r;
-                const int gs = g ^ (lr & (G - 1));
-                a[r] = *(const osmos_h16*) (lds + lr * RL + gs * 16);
+                a[r] = lds_load_a_swiz16(lds_w, lane_r, r, g, RL);
               } else
 #endif
               {
-                a[r] = osmos_load_a_lds(lds + (wr * RM + r) * kTile * RL + i * SL + g * kTile, RL);
+                a[r] = osmos_load_a_lds(lds_w + r * kTile * RL + i * SL + g * kTile, RL);
               }
             }
 #pragma unroll
@@ -459,9 +452,7 @@ __device__ __attribute__((always_inline)) inline void group_gemm_body(
 #pragma unroll
             for (int x = 0; x < NR; x++) {
               if constexpr (kSwiz) {
-                const int g_tile = ((ck + x) >> 1) ^ (r & (G - 1));
-                const int sub = (ck + x) & 1;
-                *(h8*) (lds2[0] + r * RL + g_tile * 16 + sub * 8) = v1[x];
+                lds_put_swiz16(lds2[0], r, ck + x, RL, v1[x]);
               } else {
                 *(h8*) (lds2[0] + r * RL + i * SL + (ck + x) * quant::kChunk) = v1[x];
               }
@@ -1049,10 +1040,12 @@ __global__ __launch_bounds__(256) void group_gemm_swiglu_kernel(
     const uint32_t* __restrict__ yoff, float lim, float ucap, _Float16* __restrict__ xe16, int32_t* __restrict__ overflow) {
   static_assert(WR * WC * kWave == 256, "8 waves");
   constexpr int SL = S::kSlab, G = SL / kTile, W = S::kWaves, BM = kTile * RM * WR, BN = kTile * RN * WC;
-  constexpr int SP = stage_slabs<S>();
-  constexpr int kEffSL = SP * SL, kEffG = kEffSL / kTile;
+  constexpr int SP = (!osmos_cuda && SL == 32 && kRuns<T> && BM == 32) ? 4
+                   : (!osmos_cuda && SL == 64 && kRuns<T> && BM == 32) ? 2
+                                                                       : stage_slabs<S>();
+  constexpr int kEffSL = SP * SL;
   constexpr bool kSwiz = !osmos_cuda && kEffSL >= 64;
-  static_assert(!kSwiz || (kEffG & (kEffG - 1)) == 0, "swizzle requires power-of-2 kEffG");
+  static_assert(!kSwiz || (kEffSL % 64) == 0, "swiz16 requires 64-half-multiple kEffSL");
   constexpr int RL = kSwiz ? kEffSL : kEffSL + kPad, CPR = SL / quant::kChunk;
   constexpr bool kSplitGU = (BM == 32);
   constexpr int kThrPer = kSplitGU ? 128 : 256;
@@ -1146,9 +1139,7 @@ __global__ __launch_bounds__(256) void group_gemm_swiglu_kernel(
 #pragma unroll
         for (int x = 0; x < NR; x++) {
           if constexpr (kSwiz) {
-            const int g_tile = ((i * CPR + ck + x) >> 1) ^ (r & (kEffG - 1));
-            const int sub = (ck + x) & 1;
-            *(h8*) (buf + r * RL + g_tile * 16 + sub * 8) = v[c][x];
+            lds_put_swiz16(buf, r, i * CPR + ck + x, RL, v[c][x]);
           } else {
             *(h8*) (buf + r * RL + i * SL + (ck + x) * quant::kChunk) = v[c][x];
           }
@@ -1266,17 +1257,17 @@ __global__ __launch_bounds__(256) void group_gemm_swiglu_kernel(
 #pragma unroll
             for (int j = 0; j < RN; j++) bn[j] = load_b_gather(xb0[j], xb1[j], gn_off);
           }
+          const _Float16* lds_gw = lds_g + wr * RM * kTile * RL;
+          const _Float16* lds_uw = lds_u + wr * RM * kTile * RL;
 #pragma unroll
           for (int i = 0; i < RM; i++) {
 #if defined(__HIP__)
             if constexpr (kSwiz) {
-              const int lr = (wr * RM + i) * kTile + (lane & 15);
-              const int gs = (s * G + g) ^ (lr & (kEffG - 1));
-              a_mat[i] = *(const osmos_h16*) (lds_g + lr * RL + gs * 16);
+              a_mat[i] = lds_load_a_swiz16(lds_gw, lane & 15, i, s * G + g, RL);
             } else
 #endif
             {
-              a_mat[i] = osmos_load_a_lds(lds_g + (wr * RM + i) * kTile * RL + s * SL + g * kTile, RL);
+              a_mat[i] = osmos_load_a_lds(lds_gw + i * kTile * RL + s * SL + g * kTile, RL);
             }
           }
 #pragma unroll
@@ -1288,13 +1279,11 @@ __global__ __launch_bounds__(256) void group_gemm_swiglu_kernel(
           for (int i = 0; i < RM; i++) {
 #if defined(__HIP__)
             if constexpr (kSwiz) {
-              const int lr = (wr * RM + i) * kTile + (lane & 15);
-              const int gs = (s * G + g) ^ (lr & (kEffG - 1));
-              a_mat[i] = *(const osmos_h16*) (lds_u + lr * RL + gs * 16);
+              a_mat[i] = lds_load_a_swiz16(lds_uw, lane & 15, i, s * G + g, RL);
             } else
 #endif
             {
-              a_mat[i] = osmos_load_a_lds(lds_u + (wr * RM + i) * kTile * RL + s * SL + g * kTile, RL);
+              a_mat[i] = osmos_load_a_lds(lds_uw + i * kTile * RL + s * SL + g * kTile, RL);
             }
           }
 #pragma unroll
@@ -1617,9 +1606,7 @@ __global__ osmos_launch_256_2 void group_gemm_crelu2_kernel(
       if (i < ns)
         for (int x = 0; x < NR; x++) {
           if constexpr (kSwiz) {
-            const int g_tile = ((ck + x) >> 1) ^ (r & (G - 1));
-            const int sub = (ck + x) & 1;
-            *(h8*) (buf + r * RL + g_tile * 16 + sub * 8) = v[c][x];
+            lds_put_swiz16(buf, r, ck + x, RL, v[c][x]);
           } else {
             *(h8*) (buf + r * RL + i * SL + (ck + x) * quant::kChunk) = v[c][x];
           }
@@ -1648,9 +1635,7 @@ __global__ osmos_launch_256_2 void group_gemm_crelu2_kernel(
         for (int c = 0; c < CH; c++) {
           const int d = threadIdx.x + 256 * c, r = d / CPR, ck = d % CPR;
           if constexpr (kSwiz) {
-            const int g_tile = (ck >> 1) ^ (r & (G - 1));
-            const int sub = ck & 1;
-            *(h8*) (buf + r * RL + g_tile * 16 + sub * 8) = v[i][c];
+            lds_put_swiz16(buf, r, ck, RL, v[i][c]);
           } else {
             *(h8*) (buf + r * RL + i * SL + ck * quant::kChunk) = v[i][c];
           }
@@ -1702,17 +1687,16 @@ __global__ osmos_launch_256_2 void group_gemm_crelu2_kernel(
         for (int g = 0; g < G; g++) {
           osmos_fa a[RM];
           osmos_fb bn[RN];
+          const _Float16* lds_w = lds + wr * RM * kTile * RL;
 #pragma unroll
           for (int r = 0; r < RM; r++) {
 #if defined(__HIP__)
             if constexpr (kSwiz) {
-              const int lr = (wr * RM + r) * kTile + (lane & 15);
-              const int gs = g ^ (lr & (G - 1));
-              a[r] = *(const osmos_h16*) (lds + lr * RL + gs * 16);
+              a[r] = lds_load_a_swiz16(lds_w, lane & 15, r, g, RL);
             } else
 #endif
             {
-              a[r] = osmos_load_a_lds(lds + (wr * RM + r) * kTile * RL + i * SL + g * kTile, RL);
+              a[r] = osmos_load_a_lds(lds_w + r * kTile * RL + i * SL + g * kTile, RL);
             }
           }
           if (g + 1 < G) {

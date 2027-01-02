@@ -8,6 +8,7 @@
 extern "C" {
 #include "osmos/gpu/calib_tap.h"
 #include "osmos/gpu/mv.h"
+#include "osmos/gpu/quant.h"
 }
 
 namespace {
@@ -21,7 +22,8 @@ constexpr Tune tune(quant::Type t, int nt) {
     case quant::kQ5_K: return (osmos_cuda && nt == 8) ? Tune{1, 1} : Tune{2, 1};
     case quant::kQ5_KR: return {2, 1};
     case quant::kQ8_0: return nt > 4 ? Tune{2, 1} : Tune{1, 1};
-    case quant::kBF16: return nt == 1 ? Tune{1, 4} : nt <= 4 ? Tune{1, 2} : Tune{1, 1};
+    case quant::kBF16:
+    case quant::kBF16R: return nt == 1 ? Tune{1, 4} : nt <= 4 ? Tune{1, 2} : Tune{1, 1};
     case quant::kQ4_0: return {2, 2};
     default: return {1, 1};
   }
@@ -64,7 +66,7 @@ bool launch(const void* w, uint32_t rows, uint32_t cols, const float* x, uint32_
       return mv::crelu2_launch<T, NT, k.r, k.u, 1>(w, rows, cols, x, xs, out, s);
     }
   }
-  if constexpr (T == quant::kBF16) {
+  if constexpr (T == quant::kBF16 || T == quant::kBF16R) {
     if (rows <= 128u) return mv::crelu2_launch<T, NT, 1, k.u, 1>(w, rows, cols, x, xs, out, s);
     if constexpr (NT == 1) {
       if (cols == kWideCols || (cols >= kWideCols && (uint64_t) rows * cols >= kQ8Wide))
@@ -163,9 +165,11 @@ bool by_tokens(const void* w, uint32_t rows, uint32_t cols, const float* x, uint
   if (!w || !x || !out.y || !rows || !cols || !n_tok || (uintptr_t) x % 16) return false;
   if (n_tok > 1 && out.ys < rows) return false;
   if (cols % quant::Block<T>::values || cols % quant::kChunk) return false;
+  if constexpr (T == quant::kBF16R)
+    if (!quant_bf16r_cols_ok(cols)) return false;
   if ((n_tok > 1 && xs < cols) || xs % quant::kChunk) return false;
   if (n_tok > MV_MAX_TOKENS) {
-    if constexpr (T == quant::kQ8_0 || T == quant::kBF16 || T == quant::kMXFP8) {
+    if constexpr (T == quant::kQ8_0 || T == quant::kBF16 || T == quant::kBF16R || T == quant::kMXFP8) {
       switch (pick_wide_opt(n_tok)) {
         case 24: return mv::wide_crelu2_launch<T, kWideQ8_24.r, kWideQ8_24.nw>(w, rows, cols, x, xs, n_tok, out, s);
         case 20:
@@ -205,8 +209,8 @@ bool by_tokens(const void* w, uint32_t rows, uint32_t cols, const float* x, uint
 }  // namespace
 
 extern "C" bool mv_strided_crelu2_ok(uint32_t type) {
-  return type == quant::kBF16 || type == quant::kQ8_0 || type == quant::kQ5_KR || type == quant::kQ5_K ||
-         type == quant::kMXFP8 || type == quant::kQ4_0;
+  return type == quant::kBF16 || type == quant::kBF16R || type == quant::kQ8_0 || type == quant::kQ5_KR ||
+         type == quant::kQ5_K || type == quant::kMXFP8 || type == quant::kQ4_0;
 }
 
 extern "C" bool mv_strided_crelu2(uint32_t type, const void* w, uint32_t rows, uint32_t cols, const float* x,
@@ -219,6 +223,7 @@ extern "C" bool mv_strided_crelu2(uint32_t type, const void* w, uint32_t rows, u
   const hipStream_t s = (hipStream_t) stream;
   switch (type) {
     case quant::kBF16: return by_tokens<quant::kBF16>(w, rows, cols, x, x_stride, n_tok, out, s);
+    case quant::kBF16R: return by_tokens<quant::kBF16R>(w, rows, cols, x, x_stride, n_tok, out, s);
     case quant::kQ8_0: return by_tokens<quant::kQ8_0>(w, rows, cols, x, x_stride, n_tok, out, s);
     case quant::kQ5_KR: return by_tokens<quant::kQ5_KR>(w, rows, cols, x, x_stride, n_tok, out, s);
     case quant::kQ5_K: return by_tokens<quant::kQ5_K>(w, rows, cols, x, x_stride, n_tok, out, s);

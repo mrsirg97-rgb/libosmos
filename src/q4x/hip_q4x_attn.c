@@ -172,8 +172,13 @@ bool q4x_attention(Q4xForward *f, const Q4xLayer *L, const Q4xCache *c, uint32_t
                           runs_ix_pick(f, L, pick_c, pick_runs, pick_n, pick_mixed, pick_proj_t0, false, false)));
   f->st = f->s0;
   ok = ok && (!side_ix || hipEventRecord(f->e_ix, f->s2) == hipSuccess);
+  const bool dense_npu = f->reading && f->npu_dense != NULL && !f->gs && !f->recur;
+  const bool q_ready = ready && (q4x_mm_takes(f, L->q, 2 * q, D, D, 2 * q) || q4x_mm_takes(f, L->k, kv, D, D, kv) ||
+                                 q4x_mm_takes(f, L->v, kv, D, D, kv) ||
+                                 q4x_mm_takes(f, L->ix_k, Q4X_IX_DIM, D, D, Q4X_IX_DIM) ||
+                                 q4x_mm_takes(f, L->ix_q, ixq, D, D, ixq));
   bool ixk_batched = false, ixq_batched = false;
-  if (ok && ready && n <= MM_BATCH_TOKENS && TY(L->q) == TY(L->k) && TY(L->q) == TY(L->v) &&
+  if (ok && !dense_npu && ready && n <= MM_BATCH_TOKENS && TY(L->q) == TY(L->k) && TY(L->q) == TY(L->v) &&
       q4x_mm_takes(f, L->q, 2 * q, D, D, 2 * q) && q4x_mm_takes(f, L->k, kv, D, D, kv) &&
       q4x_mm_takes(f, L->v, kv, D, D, kv))
   {
@@ -213,9 +218,9 @@ bool q4x_attention(Q4xForward *f, const Q4xLayer *L, const Q4xCache *c, uint32_t
   }
   else
   {
-    ok = ok && q4x_mat(f, L->q, 2 * q, D, b->mixed, D, n, b->qf, 2 * q, ready);
-    if (ok && ready && n <= MM_BATCH_TOKENS && TY(L->k) == TY(L->v) && q4x_mm_takes(f, L->k, kv, D, D, kv) &&
-        q4x_mm_takes(f, L->v, kv, D, D, kv))
+    ok = ok && q4x_mat(f, L->q, 2 * q, D, b->mixed, D, n, b->qf, 2 * q, q_ready);
+    if (ok && !dense_npu && ready && n <= MM_BATCH_TOKENS && TY(L->k) == TY(L->v) &&
+        q4x_mm_takes(f, L->k, kv, D, D, kv) && q4x_mm_takes(f, L->v, kv, D, D, kv))
     {
       MmPart parts[4] = {
           {q4x_dev(f, L->k), kv, b->x16, b->kr, kv},
@@ -236,22 +241,22 @@ bool q4x_attention(Q4xForward *f, const Q4xLayer *L, const Q4xCache *c, uint32_t
       ok = mm_batch(TY(L->k), D, parts, np, n, f->s0);
     }
     else
-      ok = ok && q4x_mat2(f, L->k, kv, b->kr, kv, L->v, kv, b->vr, kv, D, b->mixed, D, n, ready);
+      ok = ok && q4x_mat2(f, L->k, kv, b->kr, kv, L->v, kv, b->vr, kv, D, b->mixed, D, n, q_ready);
   }
   if (ok && !side_ix && !ixk_batched && any_sparse && !split_dense && !ixq_batched && pick_full &&
       TY(L->ix_k) == TY(L->ix_q) && q4x_mm_takes(f, L->ix_k, Q4X_IX_DIM, D, D, Q4X_IX_DIM) &&
       q4x_mm_takes(f, L->ix_q, ixq, D, D, ixq))
   {
-    ok = q4x_mat2(f, L->ix_k, Q4X_IX_DIM, b->ikr, Q4X_IX_DIM, L->ix_q, ixq, b->iqr, ixq, D, b->mixed, D, n, ready);
+    ok = q4x_mat2(f, L->ix_k, Q4X_IX_DIM, b->ikr, Q4X_IX_DIM, L->ix_q, ixq, b->iqr, ixq, D, b->mixed, D, n, q_ready);
     ixk_batched = ixq_batched = true;
   }
   ok = ok && q4x_lora(f, Q4X_SITE_ATTN_Q, b->mixed, D, n, b->qf, 2 * q) &&
        q4x_lora(f, Q4X_SITE_ATTN_K, b->mixed, D, n, b->kr, kv) &&
        q4x_lora(f, Q4X_SITE_ATTN_V, b->mixed, D, n, b->vr, kv);
   ok = ok && runs_kv(f, L, c, runs, heads) &&
-       (side_ix || (runs_ix_keys(f, L, c, runs, n, ready, ixk_batched) &&
+       (side_ix || (runs_ix_keys(f, L, c, runs, n, q_ready, ixk_batched) &&
                     (!any_sparse || runs_ix_pick(f, L, pick_c, pick_runs, pick_n, pick_mixed, pick_proj_t0,
-                                                 ready && pick_full, ixq_batched)))) &&
+                                                 q_ready && pick_full, ixq_batched)))) &&
        (!side_ix || hipStreamWaitEvent(f->s0, f->e_ix, 0) == hipSuccess); /* the picks done */
   const bool drop_ao = all && (!f->recur || !f->visit) && q4x_mm_takes(f, L->out, D, q, q, D);
   if (f->gs)
@@ -273,7 +278,7 @@ bool q4x_attention(Q4xForward *f, const Q4xLayer *L, const Q4xCache *c, uint32_t
                             .n_tok = n,
                             .max_chunks = f->gs->attn_chunks};
     return ok && attn_core_run_q4x_ctrl(f->attn, &ac, f->s0) &&
-           q4x_mat(f, L->out, D, q, b->ao, q, n, b->out, D, ready) &&
+           q4x_mat(f, L->out, D, q, drop_ao ? NULL : b->ao, q, n, b->out, D, all != NULL) &&
            q4x_lora(f, Q4X_SITE_ATTN_O, b->ao, q, n, b->out, D);
   }
   if (split_dense)
@@ -301,7 +306,7 @@ bool q4x_attention(Q4xForward *f, const Q4xLayer *L, const Q4xCache *c, uint32_t
                            .overflow = all ? all->overflow : NULL,
                            .x16_row0 = (uint32_t)ts};
     return ok && attn_core_run(f->attn, &st_d, f->s0) && attn_core_run(f->attn, &st_s, f->s0) &&
-           q4x_mat(f, L->out, D, q, b->ao, q, n, b->out, D, ready) &&
+           q4x_mat(f, L->out, D, q, drop_ao ? NULL : b->ao, q, n, b->out, D, all != NULL) &&
            q4x_lora(f, Q4X_SITE_ATTN_O, b->ao, q, n, b->out, D);
   }
   AttnStep st[Q4X_MAX_RUNS];
@@ -324,7 +329,7 @@ bool q4x_attention(Q4xForward *f, const Q4xLayer *L, const Q4xCache *c, uint32_t
                        .x16_row0 = (uint32_t)t0};
   }
   return ok && attn_core_run_many(f->attn, st, runs, f->s0) &&
-         q4x_mat(f, L->out, D, q, b->ao, q, n, b->out, D, ready) &&
+         q4x_mat(f, L->out, D, q, drop_ao ? NULL : b->ao, q, n, b->out, D, all != NULL) &&
          q4x_lora(f, Q4X_SITE_ATTN_O, b->ao, q, n, b->out, D);
 }
 

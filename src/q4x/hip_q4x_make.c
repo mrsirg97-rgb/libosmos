@@ -134,8 +134,17 @@ Q4xForward *q4x_forward_create_with(const Q4xWeights *w, const Q4xMtp *mtp, cons
     return osmos_fail(err, "kv_tokens and kv_bytes cannot both be set"), NULL;
   if (mtp && memcmp(&mtp->geo, &w->geo, sizeof w->geo) != 0)
     return osmos_fail(err, "an MTP head not of these weights"), NULL;
-  if (o->npu && !(o->npu_share > 0.0f && o->npu_share < 1.0f))
-    return osmos_fail(err, "the NPU: a directory and a share in (0, 1)"), NULL;
+  const bool dense_npu = o->npu && npu_dense_has_kernel(o->npu);
+  if (o->npu)
+  {
+    if (dense_npu)
+    {
+      if (o->npu_share != 0.0f && !npu_dense_share_ok(o->npu_share))
+        return osmos_fail(err, "q4x: invalid npu_share %g (must be 0 or in (0, 1])", (double)o->npu_share), NULL;
+    }
+    else if (!(o->npu_share > 0.0f && o->npu_share < 1.0f))
+      return osmos_fail(err, "the NPU: a directory and a share in (0, 1)"), NULL;
+  }
   if (o->int4 && o->no_int8)
     return osmos_fail(err, "q4x: --int4 cannot be combined with --no-int8"), NULL;
   if (o->int4 && o->npu)
@@ -295,7 +304,8 @@ Q4xForward *q4x_forward_create_with(const Q4xWeights *w, const Q4xMtp *mtp, cons
       (mtp && ((mtp->model != w->model && !q4x_upload_mtp(f->ledger, mtp->model, &f->mtp_dev, err)) ||
                !q4x_mtp_buffers(f, err))) ||
       (f->df && (!q4x_upload(f->ledger, NULL, f->df->model, NULL, NULL, &f->df_dev, err) || !q4x_df_buffers(f, err))) ||
-      !q4x_repack_w4a4(f, err) || !q4x_build_mtp_head(f, err) || !q4x_repack_bf16r(f, err))
+      !q4x_repack_w4a4(f, err) || !q4x_build_mtp_head(f, err) || !q4x_repack_bf16r(f, err) ||
+      (dense_npu && !q4x_npu_dense_make(f, o->npu, o->npu_share, err)))
     return f->dq_calib = NULL, q4x_forward_destroy(f), NULL;
   f->dq_calib = NULL;
   /* the fixed part, counted (experts_plan's): the tables read, the records' buffers (incl. kv_pool) and recur - not
@@ -305,7 +315,8 @@ Q4xForward *q4x_forward_create_with(const Q4xWeights *w, const Q4xMtp *mtp, cons
                              gpu_table_bytes_dq(w->overlay, f->ov_dev, NULL, f->dq_ov) +
                              (mtp && f->mtp_dev ? gpu_table_bytes(mtp->model, f->mtp_dev, NULL) : 0) +
                              (f->df ? gpu_table_bytes(f->df->model, f->df_dev, NULL) + f->d.bufs.bytes : 0) +
-                             f->bufs.bytes + recur_device_bytes(f->recur) + rowread_cache_bytes(f->ple_read);
+                             f->bufs.bytes + recur_device_bytes(f->recur) + rowread_cache_bytes(f->ple_read) +
+                             npu_dense_bytes(f->npu_dense);
   f->fixed_bytes = (uint64_t)((int64_t)raw_fixed + f->w4_dense_delta);
   if (n_stages > 1u && !q4x_mgpu_create_stages(f, o, kv_tokens, layer_lo, layer_hi, err))
     return q4x_forward_destroy(f), NULL;
@@ -357,9 +368,9 @@ Q4xForward *q4x_forward_create_with(const Q4xWeights *w, const Q4xMtp *mtp, cons
     const uint64_t bufs_pre_exp = st->bufs.bytes;
     const bool huge_exp = (!ledger_is_discrete(st->ledger) && n_stages == 1u) || (d == 0u && o->npu != NULL);
     if (!q4x_experts(st, sb, huge_exp, err) ||
-        (d == 0u && o->npu && !q4x_npu_make(st, o->npu, o->npu_share, err)))
+        (d == 0u && o->npu && !dense_npu && !q4x_npu_make(st, o->npu, o->npu_share, err)))
       return (void)(n_stages > 1u && hipSetDevice(f->device_id)), q4x_forward_destroy(f), NULL;
-    st->fixed_bytes += (st->bufs.bytes - bufs_pre_exp) + st->w4_ex.bytes + st->npu_bytes;
+    st->fixed_bytes += (st->bufs.bytes - bufs_pre_exp) + st->w4_ex.bytes + (dense_npu ? 0u : st->npu_bytes);
     if (d == 0u)
     {
       const uint64_t bufs_pre_head = st->bufs.bytes;

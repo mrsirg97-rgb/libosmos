@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.42.2]: RDNA 3.5 Pure-GPU Prefill Overhaul & Experimental `q4x` `NpuDense`
+
+Closes Strix Halo (`gfx1151`) pure-GPU prefill gaps across Qwen4 (`FP8` and `Q4`) and NemoChonk-Nano (`Q8` and `BF16`) with strict 0-ULP determinism (identical FNV-1a token hashes across all packs, zero CUDA `sm_120` changes), plus experimental opt-in `NpuDense` support on `q4x`.
+
+- **RDNA 3.5 prompt-GEMM overhaul (`kernels/mm.h`, `kernels/mm_group.h`, `kernels/mm.hip`, `kernels/quant_f16.h`):**
+  - Switched HIP prompt shapes (`GemmPlan`, `group_gemm`, `group_gemm_swiglu`, `group_gemm_crelu2`, `dense_swiglu`, `dense_crelu2`) to `<4,1,1,8>` / `<2,1,1,8>` with `PipeB=true` and coalesced `RN==1` LDS epilogues.
+  - Added conflict-free 16B XOR LDS swizzle (`lds_put_swiz16` / `lds_load_a_swiz16`) removing 2-way LDS bank conflicts across grouped/fused GEMMs and `gemm_body` (`SL=64` and `SL=128 BF16/BF16R`), plus `SP=4` (`Q4_K`/`Q5_K`) and `SP=2` (`IQ4_XS`) double-buffered `32 KB` `kSplitGU` stages and coalesced `NR=4`/`NR=2` `BF16`/`BF16R` loads.
+- **`m5` MoE down overhaul (`kernels/m5_down_mm.hip`):**
+  - Switched HIP `case 2` to `ONE=true` and `case 3` to `<4,1,1,8,ONE=true>` (`150` regs, `16 KB` `SWIZ16` LDS, `+49%` on `case 3`, 0-ULP).
+- **Generalized `QUANT_BF16R` & in-place `m5` BF16 repack (`kernels/quant.{h,hip}`, `kernels/mv*`, `src/m5/`):**
+  - Extended `QUANT_BF16R` from power-of-2 widths to any `cols % 1024 == 0` in `[2048, 16384]` except `9216` (branchless wrap, zero division), added `QUANT_BF16R` support to `mv` (`mv_strided`, `mv_joint`, `mv_slabs`, `mv_strided_crelu2`), and repacked trunk `m5` `BF16` projections (`gdp_qkv`, `gdp_o_gate`, etc.) in place on HIP (0 extra VRAM, breaks `6 KB` channel camping on `K=3072`, bringing `m5-nano-bf16` prefill up to parity with `m5-nano-q8`).
+  - `NpuDense` takes the new widths too (`quant_bf16r_cols_ok`), so lossless `m5` with `--npu` keeps its `gdp_qkv` share on the NPU.
+- **Measured Strix Halo (`gfx1151`) pure-GPU 4K/8K prefill gains (0-ULP identical hashes):**
+  - `qwen4-fp8` `pp4k`: `2296 → 2699 tok/s` (`+17.5%`), `pp8k`: `2232 → 2644 tok/s` (`+18.5%`), decode `33.3 → 35.7 tok/s` (`+7.2%`).
+  - `qwen4-q4` `pp4k`: `2264 → 2443 tok/s` (`+7.9%`), decode `51.1 → 52.1 tok/s`.
+  - `m5-nano-q8` `pp4k`: `1816 → 2261 tok/s` (`+24.5%`).
+  - `m5-nano-bf16` `pp4k`: `1739 → 2252 tok/s` (`+29.5%`).
+  - `muse-glimmer` `pp4k`: `677 → 674 tok/s` (confirmed at `~89%` of the measured `53.5 TOPS` `v_wmma_i32_16x16x16_iu8` ceiling).
+  - Full `4K → 1M` depth scaling (`docs/charts/depth_scaling-{light,dark}.png`, `README.md`): `qwen4-fp8` `2,688 / 2,389 / 1,448 tok/s` @ `4K / 128K / 1M` (`12m 01s`, plain decode `35.7 → 26.9 tok/s`), `qwen4-q4` `2,365 / 2,119 / 1,349 tok/s` (plain decode `50.3 → 36.2 tok/s`), `nemochonk-nano --q8-dense` `2,232 / 1,872 / 859 tok/s` (`+19.2%` @ 1M, plain decode `40.0 → 29.3 tok/s`), and lossless `nemochonk-nano` BF16 `2,231 / 1,877 / 860 tok/s` (`+21.1%` @ 1M, matching `--q8-dense` across the full `4K → 1M` curve).
+- **Experimental opt-in `q4x` `NpuDense` (`src/q4x/`, `src/run/hip_engine_q4x.c`, `tests/gpu/test_npu_dense_gpu.hip`):**
+  - Wires universal `NpuDense` (`--npu <dir>` with the `npu-atb` kernel, inactive by default) into `q4x` dense projections alongside legacy MoE NPU, with split-invariant 0-ULP gating and live XDNA 2 E2E test coverage.
+
 ## [0.42.1]: `--npu` Warns of Hangs, and Refuses the Firmware Worst for Them
 
 On Strix Halo, the GPU and NPU both busy can hang or reset the machine, which is the load `--npu` makes ([ROCm/TheRock#8709](https://github.com/ROCm/TheRock/issues/8709)). The issue also reports corrupted NPU results. AMD's fix is power firmware (PMFW) 10.100.8.0, which reaches a machine in a BIOS update. 0.41.0 and 0.42.0 said none of this. Without `--npu` nothing changes.

@@ -63,6 +63,46 @@ static W4a4Act w4_act_for(const Q4xForward *f, uint32_t cols, uint32_t n)
   return on_s2 ? (W4a4Act){f->b.w4_sq, f->b.w4_ssx, cols, n} : (W4a4Act){f->b.w4_q, f->b.w4_sx, cols, n};
 }
 
+static bool q4x_npu_y_ok(const Q4xForward *f, const void *y, uint32_t *y_cap)
+{
+  if (!f->npu_dense || !y)
+    return false;
+  const uint8_t *p = (const uint8_t *)y;
+  const Q4xBuf *b = &f->b;
+  if (b->part_scratch && p >= b->part_scratch && (uint64_t)(p - b->part_scratch) < b->part_scratch_bytes)
+  {
+    *y_cap = f->max_tokens < MM_MAX_TOKENS ? f->max_tokens : MM_MAX_TOKENS;
+    return true;
+  }
+  const uint32_t rem = f->npu_sub_k0 < f->max_tokens ? f->max_tokens - f->npu_sub_k0 : 0u;
+  const uint64_t row_b = (uint64_t)f->w->geo.n_embd * sizeof(float);
+  if (rem && b->out && p >= (const uint8_t *)b->out &&
+      (uint64_t)(p - (const uint8_t *)b->out) < (uint64_t)rem * row_b)
+  {
+    *y_cap = rem;
+    return true;
+  }
+  if (rem && b->sh && p >= (const uint8_t *)b->sh &&
+      (uint64_t)(p - (const uint8_t *)b->sh) < (uint64_t)rem * row_b)
+  {
+    *y_cap = rem;
+    return true;
+  }
+  return false;
+}
+
+static GpuMatCtx q4x_mat_ctx(Q4xForward *f, void *x16, uint32_t y_cap)
+{
+  return (GpuMatCtx){.stream = f->st,
+                     .x16 = x16,
+                     .overflow = f->b.overflow,
+                     .x16_tokens = MM_MAX_TOKENS,
+                     .allow_bf16_mm = f->bf16_mm,
+                     .prefer_mm_tile = false,
+                     .npu = f->npu_dense,
+                     .npu_y_rows = y_cap};
+}
+
 static bool mat_at(Q4xForward *f, const GgufTensor *t, uint64_t row0, uint32_t rows, uint32_t cols, const float *x,
                    uint32_t xs, uint32_t n, float *y, uint32_t ys, bool ready)
 {
@@ -72,9 +112,31 @@ static bool mat_at(Q4xForward *f, const GgufTensor *t, uint64_t row0, uint32_t r
     const W4a4Act act = w4_act_for(f, cols, n);
     return w4a4_quant_x(x, xs, n, cols, &act, f->st) && w4a4_mat(w, rows, cols, &act, n, y, ys, f->st);
   }
+  uint32_t y_cap = 0;
+  if (f->reading && f->npu_dense && !f->gs && !f->recur && f->st == f->s0 && q4x_npu_y_ok(f, y, &y_cap) &&
+      npu_dense_takes(f->npu_dense, TY(t), rows, cols, ys))
+  {
+    const GpuMatCtx c = q4x_mat_ctx(f, f->b.x16, y_cap);
+    bool rdy = ready;
+    return gpu_mat_on(&c, TY(t), false, w, rows, cols, x, xs, n, y, ys, true, &rdy);
+  }
   if (!q4x_mm_takes(f, t, rows, cols, xs, ys))
     return mv_strided(TY(t), w, rows, cols, x, xs, n, y, ys, f->st);
   return mm_tokens(TY(t), w, rows, y, ys, NULL, 0, NULL, 0, cols, x, xs, n, f->b.x16, f->b.overflow, ready, f->st);
+}
+
+bool q4x_mat_x16(Q4xForward *f, const GgufTensor *t, uint32_t rows, uint32_t cols, const void *x16, uint32_t n,
+                 float *y, uint32_t ys)
+{
+  uint32_t y_cap = 0;
+  if (f->reading && f->npu_dense && !f->gs && !f->recur && f->st == f->s0 && !q4x_is_w4a4(f, t) &&
+      q4x_npu_y_ok(f, y, &y_cap) && npu_dense_takes(f->npu_dense, TY(t), rows, cols, ys))
+  {
+    const GpuMatCtx c = q4x_mat_ctx(f, (void *)x16, y_cap);
+    bool rdy = true;
+    return gpu_mat_on(&c, TY(t), false, q4x_dev(f, t), rows, cols, NULL, cols, n, y, ys, true, &rdy);
+  }
+  return mm_run(TY(t), q4x_dev(f, t), rows, cols, x16, n, y, ys, f->st);
 }
 
 static bool mat2_at(Q4xForward *f, const GgufTensor *t0, uint64_t row0, uint32_t rows0, float *y0, uint32_t ys0,
@@ -89,6 +151,17 @@ static bool mat2_at(Q4xForward *f, const GgufTensor *t0, uint64_t row0, uint32_t
         {dev_at(f, t1, row1), rows1, y1, ys1},
     };
     return w4a4_quant_x(x, xs, n, cols, &act, f->st) && w4a4_mat_multi(outs, 2, cols, &act, n, f->st);
+  }
+  uint32_t cap0 = 0, cap1 = 0;
+  if (f->reading && f->npu_dense && !f->gs && !f->recur && f->st == f->s0 && !q4x_is_w4a4(f, t0) &&
+      !q4x_is_w4a4(f, t1) && q4x_npu_y_ok(f, y0, &cap0) && q4x_npu_y_ok(f, y1, &cap1) &&
+      (npu_dense_takes(f->npu_dense, TY(t0), rows0, cols, ys0) ||
+       npu_dense_takes(f->npu_dense, TY(t1), rows1, cols, ys1)))
+  {
+    const GpuMatCtx c = q4x_mat_ctx(f, f->b.x16, cap0 < cap1 ? cap0 : cap1);
+    bool rdy = ready;
+    return gpu_mat_pair(&c, TY(t0), false, dev_at(f, t0, row0), rows0, y0, ys0, TY(t1), false, dev_at(f, t1, row1),
+                        rows1, y1, ys1, cols, x, xs, n, true, &rdy);
   }
   const bool mm0 = q4x_mm_takes(f, t0, rows0, cols, xs, ys0), mm1 = q4x_mm_takes(f, t1, rows1, cols, xs, ys1);
   if (!mm0 && !mm1 && t0 == t1 && ys0 >= rows0 && ys1 >= rows1 && (row0 + rows0 == row1 || row1 + rows1 == row0))
@@ -346,8 +419,11 @@ bool q4x_deltanet(Q4xForward *f, const Q4xRun *r, uint32_t runs, int l, int slot
         max_tok = r[i].n;
   const bool fused_prep = (uint32_t)g->ssm_conv == 4 && dim == Q4X_SSM_STATE && max_tok > 0;
   const bool prep_gates = fused_prep && !side_gates && max_tok <= 8;
+  const bool dense_npu = f->reading && f->npu_dense != NULL && !f->gs && !f->recur;
+  const bool qkv_ready = ready && (q4x_mm_takes(f, L->qkv, ch, D, D, ch) || q4x_mm_takes(f, L->gate, in, D, D, in) ||
+                                   q4x_mm_takes(f, L->alpha, vh, D, D, vh) || q4x_mm_takes(f, L->beta, vh, D, D, vh));
   bool ok = true;
-  if (!side_gates && ready && n <= MM_BATCH_TOKENS &&
+  if (!dense_npu && !side_gates && ready && n <= MM_BATCH_TOKENS &&
       TY(L->qkv) == TY(L->gate) && TY(L->qkv) == TY(L->beta) && TY(L->qkv) == TY(L->alpha) &&
       q4x_mm_takes(f, L->qkv, ch, D, D, ch) && q4x_mm_takes(f, L->gate, in, D, D, in) &&
       q4x_mm_takes(f, L->beta, vh, D, D, vh) && q4x_mm_takes(f, L->alpha, vh, D, D, vh))
@@ -369,13 +445,13 @@ bool q4x_deltanet(Q4xForward *f, const Q4xRun *r, uint32_t runs, int l, int slot
     ok = !side_gates || q4x_to_side(f);
     ok = ok &&
          mat2_at(f, L->alpha, alpha_row0, vh, b->al, vh, L->beta, 0, vh, b->be, vh, D, b->mixed, D, n,
-                 !side_gates && ready) &&
+                 !side_gates && qkv_ready) &&
          q4x_lora(f, Q4X_SITE_LIN_A, b->mixed, D, n, b->al, vh) &&
          q4x_lora(f, Q4X_SITE_LIN_B, b->mixed, D, n, b->be, vh) &&
          (prep_gates || q4x_ssm_gates(b->al, b->be, q4x_fv(f, L->dt), q4x_fv(f, L->a), n, vh, b->g, b->b, f->st));
     f->st = f->s0;
     ok = ok && (!side_gates || hipEventRecord(f->e_gates, f->s2) == hipSuccess) &&
-         mat2_at(f, L->qkv, 0, ch, b->qkv, ch, L->gate, gate_row0, in, b->z, in, D, b->mixed, D, n, ready) &&
+         mat2_at(f, L->qkv, 0, ch, b->qkv, ch, L->gate, gate_row0, in, b->z, in, D, b->mixed, D, n, qkv_ready) &&
          q4x_lora(f, Q4X_SITE_LIN_QKV, b->mixed, D, n, b->qkv, ch) &&
          q4x_lora(f, Q4X_SITE_LIN_Z, b->mixed, D, n, b->z, in);
   }
@@ -459,6 +535,6 @@ bool q4x_deltanet(Q4xForward *f, const Q4xRun *r, uint32_t runs, int l, int slot
          (fuse_norm ||
           q4x_gated_norm(b->ro, q4x_fv(f, L->ssm_norm), b->z, n, vh, (uint32_t)g->ssm_state, g->rms_eps,
                          drop_fo ? NULL : b->fo, out_sd, f->s0)) &&
-         q4x_mat(f, L->ssm_out, D, in, b->fo, in, n, b->out, D, ready) &&
+         q4x_mat(f, L->ssm_out, D, in, drop_fo ? NULL : b->fo, in, n, b->out, D, out_sd != NULL) &&
          q4x_lora(f, Q4X_SITE_LIN_OUT, b->fo, in, n, b->out, D);
 }

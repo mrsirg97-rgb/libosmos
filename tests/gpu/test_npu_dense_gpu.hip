@@ -17,6 +17,7 @@
 extern "C" {
 #include "osmos/gpu/mm.h"
 #include "osmos/gpu/npu_atb_pack.h"
+#include "osmos/gpu/quant.h"
 #include "osmos/lfm3/forward.h"
 #include "osmos/m5/forward.h"
 #include "osmos/m5/weights.h"
@@ -27,6 +28,8 @@ extern "C" {
 #include "osmos/model/gguf.h"
 #include "osmos/model/qtype.h"
 #include "osmos/npu/npu_dense.h"
+#include "osmos/q4x/forward.h"
+#include "osmos/q4x/weights.h"
 #include "osmos/vision/vision.h"
 }
 
@@ -530,6 +533,69 @@ static void test_live_npu_dense(const char* npu_dir) {
   ledger_destroy(l);
 }
 
+static void test_live_npu_bf16r(const char* npu_dir) {
+  char err[OSMOS_ERR] = "";
+  OsmosLedger* l = ledger_create(0, err);
+  CHECK(l);
+
+  const uint32_t max_tok = 512, max_k = 12288, max_n = 2048;
+  NpuDense* d = npu_dense_create(l, npu_dir, max_tok, max_k, (uint64_t)max_n * max_k, max_n, 0.50f, err);
+  if (!d) {
+    std::fprintf(stderr, "npu_dense_create BF16R(%s) failed: %s\n", npu_dir, err);
+    std::_Exit(1);
+  }
+  CHECK(npu_dense_takes(d, QUANT_BF16R, 2048, 2048, 2048));
+  CHECK(npu_dense_takes(d, QUANT_BF16R, 2048, 3072, 2048));
+  CHECK(npu_dense_takes(d, QUANT_BF16R, 2048, 4096, 2048));
+  CHECK(npu_dense_takes(d, QUANT_BF16R, 2048, 8192, 2048));
+  CHECK(npu_dense_takes(d, QUANT_BF16R, 2048, 12288, 2048));
+  CHECK(!npu_dense_takes(d, QUANT_BF16R, 2048, 1024, 2048));
+  CHECK(!npu_dense_takes(d, QUANT_BF16R, 2048, 2560, 2048));
+  CHECK(!npu_dense_takes(d, QUANT_BF16R, 2048, 9216, 2048));
+
+  hipStream_t st = nullptr;
+  CHECK(hipStreamCreate(&st) == hipSuccess);
+  const uint32_t N = 2048, N_npu = npu_dense_cols(N, 0.50f), n = 130;
+  CHECK(N_npu == 1024);
+  float *dy_bf16 = nullptr, *dy_bf16r = nullptr;
+  CHECK(ledger_malloc(l, (void**)&dy_bf16, (size_t)max_tok * N * 4) == hipSuccess);
+  CHECK(ledger_malloc(l, (void**)&dy_bf16r, (size_t)max_tok * N * 4) == hipSuccess);
+  CHECK(npu_dense_register(d, dy_bf16, (size_t)max_tok * N * 4, err));
+  CHECK(npu_dense_register(d, dy_bf16r, (size_t)max_tok * N * 4, err));
+
+  for (uint32_t K : {2048u, 3072u, 4096u, 12288u}) {
+    std::vector<float> hx((size_t)n * K);
+    for (auto& v : hx) v = (float)(_Float16)randf();
+    std::vector<uint16_t> hw((size_t)N * K);
+    for (auto& v : hw) v = f32_to_bf16_bits(randf() * 0.25f);
+    float* dx = nullptr;
+    uint16_t *dw = nullptr, *dwr = nullptr;
+    CHECK(ledger_malloc(l, (void**)&dx, hx.size() * 4) == hipSuccess);
+    CHECK(ledger_malloc(l, (void**)&dw, hw.size() * 2) == hipSuccess);
+    CHECK(ledger_malloc(l, (void**)&dwr, hw.size() * 2) == hipSuccess);
+    CHECK(hipMemcpy(dx, hx.data(), hx.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
+    CHECK(hipMemcpy(dw, hw.data(), hw.size() * 2, hipMemcpyHostToDevice) == hipSuccess);
+    CHECK(quant_repack_bf16r(dw, N, K, dwr, st));
+
+    CHECK(npu_dense_mat(d, QTYPE_BF16, dw, N, K, dx, K, nullptr, n, dy_bf16, N, n, st, nullptr, nullptr, err));
+    CHECK(npu_dense_mat(d, QUANT_BF16R, dwr, N, K, dx, K, nullptr, n, dy_bf16r, N, n, st, nullptr, nullptr, err));
+    CHECK(hipStreamSynchronize(st) == hipSuccess);
+
+    std::vector<uint32_t> hb((size_t)n * N), hr((size_t)n * N);
+    CHECK(hipMemcpy(hb.data(), dy_bf16, hb.size() * 4, hipMemcpyDeviceToHost) == hipSuccess);
+    CHECK(hipMemcpy(hr.data(), dy_bf16r, hr.size() * 4, hipMemcpyDeviceToHost) == hipSuccess);
+    for (uint32_t r = 0; r < n; r++)
+      CHECK(std::memcmp(hb.data() + (size_t)r * N, hr.data() + (size_t)r * N, N_npu * 4) == 0);
+    CHECK(ledger_free(l, dx) == hipSuccess && ledger_free(l, dw) == hipSuccess && ledger_free(l, dwr) == hipSuccess);
+  }
+  npu_dense_destroy(d);
+  CHECK(hipStreamDestroy(st) == hipSuccess);
+  CHECK(ledger_free(l, dy_bf16) == hipSuccess && ledger_free(l, dy_bf16r) == hipSuccess);
+  CHECK(ledger_taken(l) == 0);
+  ledger_destroy(l);
+  std::printf("  live NpuDense QUANT_BF16R (2048/3072/4096/12288 + 9216 refusal): 0-ULP bit-exact to QTYPE_BF16\n");
+}
+
 static void test_lfm3_live(const char* model_path, const char* npu_dir) {
   char err[OSMOS_ERR] = "";
   OsmosLedger* l = ledger_create(0, err);
@@ -697,6 +763,126 @@ static void test_mg_live(const char* model_path, const char* npu_dir) {
               (unsigned long long)c0, (unsigned long long)d0);
 }
 
+static void test_q4x_live(const char* model_path, const char* engram_path, const char* npu_dir) {
+  char err[OSMOS_ERR] = "";
+  OsmosLedger* l = ledger_create(0, err);
+  CHECK(l);
+  Gguf* tbl = (engram_path && file_exists(engram_path)) ? gguf_header(engram_path, err) : nullptr;
+  if (engram_path && file_exists(engram_path)) CHECK(tbl);
+  Gguf* g = gguf_open_model(model_path, tbl != nullptr, err);
+  CHECK(g);
+  Q4xWeights* w = q4x_weights_create_with(g, tbl, nullptr, err);
+  CHECK(w);
+
+  Q4xOptions og = {};
+  og.max_ctx = 512, og.max_tokens = 256, og.logit_rows = 256, og.budget = FIT_BUDGET_NOW, og.ledger = l;
+  og.stream_ngram = (tbl != nullptr);
+
+  // Fail-closed invalid shares with universal ATB dense NPU (zero OsmosLedger leaks)
+  const float bad_shares[] = {-0.1f, 1.01f, NAN};
+  for (float sh : bad_shares) {
+    Q4xOptions ob = og;
+    ob.npu = npu_dir, ob.npu_share = sh;
+    err[0] = 0;
+    CHECK(!q4x_forward_create_with(w, nullptr, &ob, err) && err[0] != 0);
+    CHECK(ledger_taken(l) == 0);
+  }
+
+  // GPU-only baseline: identity + reference logits
+  Q4xForward* fg = q4x_forward_create_with(w, nullptr, &og, err);
+  CHECK(fg);
+  CHECK(!q4x_forward_has_npu_dense(fg));
+  const uint64_t id_gpu = q4x_identity(fg);
+
+  const uint32_t V = (uint32_t)w->geo.n_vocab, N = 96;
+  std::vector<int32_t> tok(N);
+  for (uint32_t i = 0; i < N; i++) tok[i] = (int32_t)((i * 997 + 42) % (V - 100)) + 10;
+
+  std::vector<float> gpu_logits(V);
+  {
+    Q4xSeq* sg = q4x_seq_create(fg, err);
+    CHECK(sg);
+    q4x_forward_reading(fg, true);
+    CHECK(q4x_batch(fg, sg, tok.data(), N, 0, err));
+    q4x_forward_reading(fg, false);
+    CHECK(hipDeviceSynchronize() == hipSuccess);
+    CHECK(hipMemcpy(gpu_logits.data(), q4x_logits(fg) + (size_t)(N - 1) * V, (size_t)V * 4, hipMemcpyDeviceToHost) ==
+          hipSuccess);
+    q4x_seq_destroy(sg);
+  }
+  q4x_forward_destroy(fg);
+  CHECK(ledger_taken(l) == 0);
+
+  // Universal NpuDense at share=1.0: distinct identity, clean destroy
+  Q4xOptions o1 = og;
+  o1.npu = npu_dir, o1.npu_share = 1.0f;
+  Q4xForward* f1 = q4x_forward_create_with(w, nullptr, &o1, err);
+  if (!f1) { std::fprintf(stderr, "q4x NPU (share=1.0) create failed: %s\n", err); std::_Exit(1); }
+  CHECK(q4x_forward_has_npu_dense(f1));
+  const uint64_t id_npu1 = q4x_identity(f1);
+  CHECK(id_npu1 != id_gpu);
+  q4x_forward_destroy(f1);
+  CHECK(ledger_taken(l) == 0);
+
+  // Universal NpuDense at share=0.50: distinct identity, 0-ULP repeat & split invariance, decode NPU-free
+  Q4xOptions o = og;
+  o.npu = npu_dir, o.npu_share = 0.50f;
+  Q4xForward* f = q4x_forward_create_with(w, nullptr, &o, err);
+  if (!f) { std::fprintf(stderr, "q4x NPU create failed: %s\n", err); std::_Exit(1); }
+  CHECK(q4x_forward_has_npu_dense(f));
+  CHECK(q4x_identity(f) != id_gpu && q4x_identity(f) != id_npu1);
+
+  auto run_split = [&](const std::vector<uint32_t>& chunks) {
+    Q4xSeq* s = q4x_seq_create(f, err);
+    CHECK(s);
+    uint32_t at = 0, last = 0;
+    q4x_forward_reading(f, true);
+    for (uint32_t c : chunks) {
+      CHECK(q4x_batch(f, s, tok.data() + at, c, 0, err));
+      at += c, last = c - 1;
+    }
+    q4x_forward_reading(f, false);
+    std::vector<uint32_t> out(V);
+    CHECK(hipDeviceSynchronize() == hipSuccess);
+    CHECK(hipMemcpy(out.data(), q4x_logits(f) + (size_t)last * V, (size_t)V * 4, hipMemcpyDeviceToHost) == hipSuccess);
+    q4x_seq_destroy(s);
+    return out;
+  };
+
+  auto ref = run_split({96});
+  auto rep = run_split({96});
+  auto sp = run_split({37, 59});
+  for (uint32_t i = 0; i < V; i++) CHECK(ref[i] == rep[i] && ref[i] == sp[i]);
+
+  std::vector<float> npu_logits(V);
+  std::memcpy(npu_logits.data(), ref.data(), (size_t)V * 4);
+  const double corr = vec_corr(npu_logits.data(), gpu_logits.data(), V);
+  CHECK(corr > 0.990);
+
+  uint64_t c0 = 0, d0 = 0, c1 = 0, d1 = 0;
+  double wu = 0;
+  q4x_forward_npu_dense_stats(f, &c0, &d0, &wu);
+  CHECK(c0 > 0 && d0 > 0);
+
+  // Decode step (reading = false) must NOT invoke NpuDense
+  Q4xSeq* sd = q4x_seq_create(f, err);
+  CHECK(sd);
+  q4x_forward_reading(f, false);
+  CHECK(q4x_batch(f, sd, tok.data(), 1, 0, err));
+  q4x_forward_npu_dense_stats(f, &c1, &d1, &wu);
+  CHECK(c1 == c0 && d1 == d0);
+  q4x_seq_destroy(sd);
+
+  q4x_forward_destroy(f);
+  CHECK(ledger_taken(l) == 0);
+  ledger_destroy(l);
+  q4x_weights_destroy(w);
+  gguf_destroy(g);
+  gguf_destroy(tbl);
+  std::printf("  q4x live E2E (%s): 0-ULP repeat/split, corr=%.6f, decode NPU-free, calls=%llu disp=%llu\n", model_path,
+              corr, (unsigned long long)c0, (unsigned long long)d0);
+}
+
 static void test_vision_live(const char* mmproj_path, const char* npu_dir) {
   char err[OSMOS_ERR] = "";
   OsmosLedger* l = ledger_create(0, err);
@@ -757,6 +943,7 @@ int main() {
     return 0;
   }
   test_live_npu_dense(atb_dir);
+  test_live_npu_bf16r(atb_dir);
 
   std::printf("[4/4] Live E2E model verification...\n");
   const char* lfm_q8 = std::getenv("OSMOS_TEST_LFM3_Q8");
@@ -836,6 +1023,12 @@ int main() {
     std::printf("  m5 live E2E: 0-ULP repeat/split, decode NPU-free, calls=%llu disp=%llu\n", (unsigned long long)c0,
                 (unsigned long long)d0);
   }
+
+  const char* q4x_m = std::getenv("OSMOS_TEST_Q4X_MODEL");
+  const char* q4x_eng = std::getenv("OSMOS_TEST_Q4X_ENGRAM");
+  if (!q4x_m) q4x_m = "/home/sirg/Models/osmos/qwen4-35b-a3b-fp8/Qwen4-35B-A3B-FP8.gguf";
+  if (!q4x_eng) q4x_eng = "/home/sirg/Models/osmos/qwen4-35b-a3b-fp8/Qwen4-35B-A3B-engram-BF16.gguf_file";
+  if (file_exists(q4x_m)) test_q4x_live(q4x_m, q4x_eng, atb_dir);
 
   const char* vis_m = std::getenv("OSMOS_TEST_VISION_MMPROJ");
   if (!vis_m) vis_m = "/home/sirg/Models/nemochonk-nano-95b-gguf/mmproj-m5-nano-bf16.gguf";

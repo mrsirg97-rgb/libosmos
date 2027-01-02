@@ -8,6 +8,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "osmos/gpu/quant.h"
 #include "osmos/npu/npu_dense.h"
 #include "osmos/run/engine.h"
 
@@ -152,10 +153,22 @@ static void test_kernel_dir_probe(void)
   assert(rmdir(dir) == 0);
 }
 
+/* The widths quant_repack_bf16r makes and npu_atb_pack_w reads: a narrower rule here drops those matrices to the GPU. */
+static void test_bf16r_widths(void)
+{
+  const uint32_t yes[] = {2048, 3072, 4096, 5120, 8192, 12288, 16384};
+  const uint32_t no[] = {0, 64, 1024, 1536, 2560, 3456, 4095, 9216, 17408, 32768};
+  for (size_t i = 0; i < sizeof yes / sizeof *yes; i++)
+    assert(quant_bf16r_cols_ok(yes[i]));
+  for (size_t i = 0; i < sizeof no / sizeof *no; i++)
+    assert(!quant_bf16r_cols_ok(no[i]));
+}
+
 int main(void)
 {
   test_share_validation();
   test_column_partition();
+  test_bf16r_widths();
   test_identity_tag();
   test_kernel_dir_probe();
   printf("test_npu_dense: ok\n");
