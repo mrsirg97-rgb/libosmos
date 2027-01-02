@@ -46,11 +46,8 @@ bool q4x_head_screens(const Q4xForward *f)
   if (!f || !f->is_primary || !f->w || !f->w->output || (f->w4_m && q4x_is_w4a4(f, f->w->output)) ||
       ledger_is_discrete(f->ledger))
     return false;
-  const uint32_t ty = q4x_raw_out_type(f);
   const uint32_t V = (uint32_t)f->w->geo.n_vocab, D = (uint32_t)f->w->geo.n_embd;
-  const bool repacks = ty == QTYPE_BF16 && f->bf16_mm && f->w->output != f->w->embed && (V % MM_TILE) == 0u &&
-                       quant_bf16r_cols_ok(D);
-  return m5_head_mm_shape(repacks ? QUANT_BF16R : ty, V, D);
+  return m5_head_mm_shape(q4x_output_repacks_bf16r(f) ? QUANT_BF16R : q4x_raw_out_type(f), V, D);
 #else
   return q4x_head_wants_raw_output(f);
 #endif

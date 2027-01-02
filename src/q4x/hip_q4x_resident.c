@@ -139,13 +139,29 @@ uint32_t q4x_type(const Q4xForward *f, const GgufTensor *t)
   return t->type;
 }
 
+static bool bf16r_eligible(const Q4xForward *f, const GgufTensor *t)
+{
+  if (!f || !f->bf16_mm || !t || t->type != QTYPE_BF16 || t->n_dims != 2 || q4x_is_w4a4(f, t))
+    return false;
+  if (f->dq_m || f->dq_ov ? q4x_dq_type(f, t) : q4x_dq_target(f, t))
+    return false;
+  const uint64_t cols = t->dims[0], rows = t->dims[1];
+  return rows != 0 && (rows % MM_TILE) == 0 && cols <= UINT32_MAX && quant_bf16r_cols_ok((uint32_t)cols);
+}
+
+/* single source of truth for whether w->output repacks to QUANT_BF16R (shared by q4x_repack_bf16r and
+   q4x_head_screens, which runs before repacking to size/build the shared Q4_0 screen copy) */
+bool q4x_output_repacks_bf16r(const Q4xForward *f)
+{
+  return f && f->is_primary && f->w && f->w->output && f->w->output != f->w->embed &&
+         !q4x_head_wants_raw_output(f) && bf16r_eligible(f, f->w->output);
+}
+
 static bool repack_one_bf16r(Q4xForward *f, const GgufTensor *t)
 {
-  if (!t || t->type != QTYPE_BF16 || t->n_dims != 2 || q4x_is_w4a4(f, t) || q4x_dq_type(f, t))
+  if (!bf16r_eligible(f, t))
     return true;
   const uint64_t cols = t->dims[0], rows = t->dims[1];
-  if (!rows || rows % MM_TILE || cols > UINT32_MAX || !quant_bf16r_cols_ok((uint32_t)cols))
-    return true;
   uint8_t *flag = NULL;
   const Gguf *m = f->w->model, *o = f->w->overlay;
   if (f->bf16r_m && t >= m->tensors && t < m->tensors + m->n_tensors)
@@ -200,7 +216,7 @@ bool q4x_repack_bf16r(Q4xForward *f, char *err)
     return osmos_fail(err, "out of memory (bf16r table)");
   bool ok = true;
   if (f->is_primary)
-    ok = (w->output == w->embed || q4x_head_wants_raw_output(f) || repack_one_bf16r(f, w->output)) &&
+    ok = (!q4x_output_repacks_bf16r(f) || repack_one_bf16r(f, w->output)) &&
          repack_one_bf16r(f, w->out_hc_down);
   for (int l = f->layer_lo; ok && l < f->layer_hi; l++)
     ok = repack_layer_bf16r(f, &w->layer[l]);

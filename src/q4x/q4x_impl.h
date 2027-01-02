@@ -466,6 +466,7 @@ uint32_t q4x_dq_target(const Q4xForward *f, const GgufTensor *t);
 uint32_t q4x_type(const Q4xForward *f, const GgufTensor *t);
 bool q4x_is_w4a4(const Q4xForward *f, const GgufTensor *t);
 bool q4x_repack_w4a4(Q4xForward *f, char *err);
+bool q4x_output_repacks_bf16r(const Q4xForward *f);
 bool q4x_repack_bf16r(Q4xForward *f, char *err);
 uint64_t q4x_mtp_head_bytes(const Q4xForward *f);
 bool q4x_build_mtp_head(Q4xForward *f, char *err);
