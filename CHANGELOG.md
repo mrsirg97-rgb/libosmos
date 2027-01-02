@@ -10,8 +10,8 @@ Closes Strix Halo (`gfx1151`) pure-GPU prefill gaps across Qwen4 (`FP8` and `Q4`
 - **`m5` MoE down overhaul (`kernels/m5_down_mm.hip`):**
   - Switched HIP `case 2` to `ONE=true` and `case 3` to `<4,1,1,8,ONE=true>` (`150` regs, `16 KB` `SWIZ16` LDS, `+49%` on `case 3`, 0-ULP).
 - **Generalized `QUANT_BF16R` & in-place `m5` BF16 repack (`kernels/quant.{h,hip}`, `kernels/mv*`, `src/m5/`):**
-  - Extended `QUANT_BF16R` from power-of-2 widths to any `cols % 1024 == 0` in `[2048, 16384]` (branchless wrap, zero division), added `QUANT_BF16R` support to `mv` (`mv_strided`, `mv_joint`, `mv_slabs`, `mv_strided_crelu2`), and repacked trunk `m5` `BF16` projections (`gdp_qkv`, `gdp_o_gate`, etc.) in place on HIP (0 extra VRAM, breaks `6 KB` channel camping on `K=3072`, bringing `m5-nano-bf16` prefill up to parity with `m5-nano-q8`).
-  - `NpuDense` takes the new widths too (`npu_dense_bf16r_cols_ok`), so lossless `m5` with `--npu` keeps its `gdp_qkv` share on the NPU.
+  - Extended `QUANT_BF16R` from power-of-2 widths to any `cols % 1024 == 0` in `[2048, 16384]` except `9216` (branchless wrap, zero division), added `QUANT_BF16R` support to `mv` (`mv_strided`, `mv_joint`, `mv_slabs`, `mv_strided_crelu2`), and repacked trunk `m5` `BF16` projections (`gdp_qkv`, `gdp_o_gate`, etc.) in place on HIP (0 extra VRAM, breaks `6 KB` channel camping on `K=3072`, bringing `m5-nano-bf16` prefill up to parity with `m5-nano-q8`).
+  - `NpuDense` takes the new widths too (`quant_bf16r_cols_ok`), so lossless `m5` with `--npu` keeps its `gdp_qkv` share on the NPU.
 - **Measured Strix Halo (`gfx1151`) pure-GPU 4K/8K prefill gains (0-ULP identical hashes):**
   - `qwen4-fp8` `pp4k`: `2296 → 2699 tok/s` (`+17.5%`), `pp8k`: `2232 → 2644 tok/s` (`+18.5%`), decode `33.3 → 35.7 tok/s` (`+7.2%`).
   - `qwen4-q4` `pp4k`: `2264 → 2443 tok/s` (`+7.9%`), decode `51.1 → 52.1 tok/s`.

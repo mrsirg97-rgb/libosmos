@@ -8,6 +8,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "osmos/gpu/quant.h"
 #include "osmos/npu/npu_dense.h"
 #include "osmos/run/engine.h"
 
@@ -158,9 +159,9 @@ static void test_bf16r_widths(void)
   const uint32_t yes[] = {2048, 3072, 4096, 5120, 8192, 12288, 16384};
   const uint32_t no[] = {0, 64, 1024, 1536, 2560, 3456, 4095, 9216, 17408, 32768};
   for (size_t i = 0; i < sizeof yes / sizeof *yes; i++)
-    assert(npu_dense_bf16r_cols_ok(yes[i]));
+    assert(quant_bf16r_cols_ok(yes[i]));
   for (size_t i = 0; i < sizeof no / sizeof *no; i++)
-    assert(!npu_dense_bf16r_cols_ok(no[i]));
+    assert(!quant_bf16r_cols_ok(no[i]));
 }
 
 int main(void)
