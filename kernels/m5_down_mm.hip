@@ -96,12 +96,14 @@ bool launch(uint32_t r, Run a, uint32_t n, hipStream_t s) {
   switch (r) {
     case 0: down_mm_kernel<1, 1, 8, 1, true><<<dim3(kRows / 128, n), 256, 0, s>>>(a); break;
     case 1: down_mm_kernel<1, 1, 4, 2><<<grid, 256, 0, s>>>(a); break;
-    case 2: down_mm_kernel<2, 1, 2, 4><<<grid, 256, 0, s>>>(a); break;
 #if defined(__CUDACC__)
+    case 2: down_mm_kernel<2, 1, 2, 4><<<grid, 256, 0, s>>>(a); break;
     // On sm_120, <2,1,2,4> (<=128 regs, 2 CTAs/SM) with gz=2 beats <2,2,2,4> (1 CTA/SM) at exact 0-ULP.
     case 3: down_mm_kernel<2, 1, 2, 4><<<dim3(kRows / 64, n, 2), 256, 0, s>>>(a); break;
 #else
-    case 3: down_mm_kernel<2, 2, 2, 4><<<grid, 256, 0, s>>>(a); break;
+    case 2: down_mm_kernel<2, 1, 2, 4, true><<<grid, 256, 0, s>>>(a); break;
+    // On gfx1151, <4,1,1,8,ONE=true> (150 regs, 16 KB SWIZ16 LDS, 2 CTAs/CU) beats <2,2,2,4> (+49%, 0-ULP).
+    case 3: down_mm_kernel<4, 1, 1, 8, true><<<grid, 256, 0, s>>>(a); break;
 #endif
     default: return false;
   }
