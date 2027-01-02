@@ -5,6 +5,7 @@
 
 #include "osmos/gpu/graph.h"
 #include "osmos/gpu/m5_head.h"
+#include "osmos/gpu/mat_dispatch.h"
 #include "osmos/gpu/mv.h"
 #include "osmos/gpu/npu_pack.h"
 #include "osmos/gpu/ops.h"
@@ -20,6 +21,7 @@
 #include "osmos/mem/rowread.h"
 #include "osmos/mem/rowstream.h"
 #include "osmos/npu/npu.h"
+#include "osmos/npu/npu_dense.h"
 #include "osmos/q4x/dflash.h"
 #include "osmos/q4x/forward.h"
 #include "osmos/model/moe_route.h"
@@ -334,6 +336,8 @@ struct Q4xForward
      (npu_owns_expert(e, E, share)) — all full and partial parts go to the NPU, GPU mm_group skips them (cnt zeroed);
      partial (< 128) parts stage safely through npu_tail_c0/c1 + npu_copy_tail for 100% split & batch invariance */
   Npu *npu;
+  NpuDense *npu_dense;             /* universal 2D-ATB dense NPU (atb-bfp16; mutually exclusive with legacy MoE npu) */
+  uint32_t npu_sub_k0;             /* current sub-batch token offset in q4x_sub_rows_begin / q4x_sub_end */
   float npu_share;                 /* the share of a layer's experts statically assigned to the NPU */
   bool npu_layer[Q4X_MAX_LAYERS];  /* a kernel for each of its experts' formats */
   uint32_t npu_exp_k[Q4X_MAX_LAYERS]; /* static NPU expert count per layer (scaled by format speed) */
@@ -441,6 +445,8 @@ bool q4x_pin_sent(Q4xForward *f);
 bool q4x_inj_wait(Q4xForward *f);
 bool q4x_mat(Q4xForward *f, const GgufTensor *t, uint32_t rows, uint32_t cols, const float *x, uint32_t xs,
              uint32_t n, float *y, uint32_t ys, bool ready);
+bool q4x_mat_x16(Q4xForward *f, const GgufTensor *t, uint32_t rows, uint32_t cols, const void *x16, uint32_t n,
+                 float *y, uint32_t ys);
 bool q4x_mat2(Q4xForward *f, const GgufTensor *t0, uint32_t rows0, float *y0, uint32_t ys0, const GgufTensor *t1,
               uint32_t rows1, float *y1, uint32_t ys1, uint32_t cols, const float *x, uint32_t xs, uint32_t n,
               bool ready);
@@ -479,7 +485,8 @@ bool q4x_npu_gate_up(Q4xForward *f, const Q4xLayer *L, uint32_t D, uint32_t ff, 
 bool q4x_npu_pack_down(Q4xForward *f, uint32_t ff);
 bool q4x_npu_down(Q4xForward *f, const Q4xLayer *L, uint32_t D, uint32_t ff, char err[OSMOS_ERR]);
 void q4x_npu_destroy(Q4xForward *f);
-bool q4x_npu_make(Q4xForward *f, const char *dir, float share, char err[OSMOS_ERR]); /* Q4xOptions' npu */
+bool q4x_npu_make(Q4xForward *f, const char *dir, float share, char err[OSMOS_ERR]); /* Q4xOptions' npu (legacy MoE) */
+bool q4x_npu_dense_make(Q4xForward *f, const char *dir, float share, char err[OSMOS_ERR]); /* universal 2D-ATB dense */
 void q4x_seen(const Q4xForward *f, const char *step, int layer, float *dev, uint64_t n);
 /* hip_q4x_step.c: an HC_MIXED tap (f->tap_feature) - layer l's hc-mixed attention input, b.mixed's n rows right after
    its hc_attn mix (a sub-batch's: the step's rows k0 .. k0 + n), into b.taps where layer l - 1 is a tap; nothing for

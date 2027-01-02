@@ -8,6 +8,8 @@
 
 #include "osmos/err.h"
 #include "osmos/gpu/mm.h"
+#include "osmos/gpu/npu_atb_pack.h"
+#include "osmos/gpu/quant.h"
 #include "osmos/mem/host_slots.h"
 #include "osmos/mem/npu_chunk.h"
 #include "osmos/model/qtype.h"
@@ -22,6 +24,7 @@ _Static_assert(NPU_TOKENS == (unsigned)MM_TILE << (Q4X_TILE_RUNS - 1), "the NPU'
 
 void q4x_npu_destroy(Q4xForward *f)
 {
+  npu_dense_destroy(f->npu_dense), f->npu_dense = NULL;
   npu_close(f->npu), f->npu = NULL;
   if (f->npu_packed)
     (void)hipEventDestroy(f->npu_packed), f->npu_packed = NULL;
@@ -237,6 +240,119 @@ bool q4x_npu_pack_down(Q4xForward *f, uint32_t ff)
 bool q4x_npu_down(Q4xForward *f, const Q4xLayer *L, uint32_t D, uint32_t ff, char err[OSMOS_ERR])
 {
   return !*f->npu_nsel || run(f, L, NPU_DOWN, D, ff, err);
+}
+
+static uint32_t q4x_npu_block_values(uint32_t type)
+{
+  if (type == QUANT_BF16R)
+    return 8u;
+  if (type == QUANT_Q5_KR)
+    return 256u;
+  const QTypeInfo *qi = qtype_info(type);
+  return qi ? (uint32_t)qi->values : 0u;
+}
+
+static void q4x_npu_track(const Q4xForward *f, const GgufTensor *t, uint32_t rows, uint32_t cols, float share,
+                          uint32_t *max_k, uint32_t *max_n, uint64_t *max_w)
+{
+  if (!t || q4x_is_w4a4(f, t) || !cols || (cols % NPU_DENSE_K_STEP) != 0u)
+    return;
+  const uint32_t ty = q4x_type(f, t);
+  if (!npu_atb_type_ok(ty))
+    return;
+  const uint32_t bv = q4x_npu_block_values(ty);
+  if (!bv || (cols % bv) != 0u)
+    return;
+  if (ty == QUANT_BF16R)
+  {
+    const uint32_t cpr = cols >> 3;
+    if (!cpr || (cpr & (cpr - 1u)) != 0u)
+      return;
+  }
+  const uint32_t nc = npu_dense_cols(rows, share);
+  if (!nc)
+    return;
+  if (cols > *max_k)
+    *max_k = cols;
+  if (nc > *max_n)
+    *max_n = nc;
+  const uint64_t we = (uint64_t)nc * (uint64_t)cols;
+  if (we > *max_w)
+    *max_w = we;
+}
+
+bool q4x_npu_dense_make(Q4xForward *f, const char *dir, float share, char err[OSMOS_ERR])
+{
+  if (share != 0.0f && !npu_dense_share_ok(share))
+    return osmos_fail(err, "q4x: invalid npu_share %g (must be 0 or in (0, 1])", (double)share);
+  const float sh = share == 0.0f ? NPU_DENSE_DEFAULT_SHARE : share;
+  const Q4xGeometry *g = &f->w->geo;
+  const uint32_t D = (uint32_t)g->n_embd, hd = (uint32_t)g->hc * D;
+  const uint32_t in = (uint32_t)g->ssm_inner;
+  const uint32_t ch = 2u * (uint32_t)g->ssm_groups * (uint32_t)g->ssm_state + in;
+  const uint32_t q = (uint32_t)g->n_heads * (uint32_t)g->head_dim;
+  const uint32_t kv = (uint32_t)g->n_kv_heads * (uint32_t)g->head_dim;
+  const uint32_t ixq = (uint32_t)g->ix_heads * Q4X_IX_DIM;
+  const uint32_t sff = (uint32_t)g->ff_shexp;
+  uint32_t max_k = 0, max_n = 0;
+  uint64_t max_w = 0;
+  for (int l = f->layer_lo; l < f->layer_hi; l++)
+  {
+    const Q4xLayer *L = &f->w->layer[l];
+    if (l == g->ple_layer)
+    {
+      q4x_npu_track(f, L->ple_key, hd, D, sh, &max_k, &max_n, &max_w);
+      q4x_npu_track(f, L->ple_value, D, D, sh, &max_k, &max_n, &max_w);
+    }
+    if (g->recurrent[l])
+    {
+      q4x_npu_track(f, L->qkv, ch, D, sh, &max_k, &max_n, &max_w);
+      q4x_npu_track(f, L->gate, in, D, sh, &max_k, &max_n, &max_w);
+      q4x_npu_track(f, L->ssm_out, D, in, sh, &max_k, &max_n, &max_w);
+    }
+    else
+    {
+      q4x_npu_track(f, L->q, 2u * q, D, sh, &max_k, &max_n, &max_w);
+      q4x_npu_track(f, L->k, kv, D, sh, &max_k, &max_n, &max_w);
+      q4x_npu_track(f, L->v, kv, D, sh, &max_k, &max_n, &max_w);
+      q4x_npu_track(f, L->ix_q, ixq, D, sh, &max_k, &max_n, &max_w);
+      q4x_npu_track(f, L->out, D, q, sh, &max_k, &max_n, &max_w);
+    }
+    q4x_npu_track(f, L->sh_gate, sff, D, sh, &max_k, &max_n, &max_w);
+    q4x_npu_track(f, L->sh_up, sff, D, sh, &max_k, &max_n, &max_w);
+    q4x_npu_track(f, L->sh_down, D, sff, sh, &max_k, &max_n, &max_w);
+  }
+  if (!max_n || !max_k || !max_w)
+    return osmos_fail(err, "q4x: no eligible dense projections for NPU share %g", (double)sh);
+  q4x_npu_destroy(f);
+  const uint32_t part_tok = f->max_tokens < MM_MAX_TOKENS ? f->max_tokens : MM_MAX_TOKENS;
+  const uint64_t out_bytes = (uint64_t)f->max_tokens * D * sizeof(float);
+  char nerr[OSMOS_ERR] = "";
+  Q4xBuf *b = &f->b;
+  if (!(f->npu_dense = npu_dense_create(f->ledger, dir, part_tok, max_k, max_w, max_n, sh, nerr)) ||
+      !npu_dense_register(f->npu_dense, b->part_scratch, b->part_scratch_bytes, nerr) ||
+      !npu_dense_register(f->npu_dense, b->out, out_bytes, nerr) ||
+      !npu_dense_register(f->npu_dense, b->sh, out_bytes, nerr))
+  {
+    q4x_npu_destroy(f);
+    return osmos_fail(err, "q4x: %s", nerr[0] ? nerr : "NPU dense init failed");
+  }
+  f->npu_share = sh;
+  f->npu_bytes = npu_dense_bytes(f->npu_dense);
+  return true;
+}
+
+bool q4x_forward_has_npu_dense(const Q4xForward *f) { return f && f->npu_dense != NULL; }
+
+void q4x_forward_npu_dense_stats(const Q4xForward *f, uint64_t *calls, uint64_t *dispatches, double *wait_us)
+{
+  const NpuDenseStats st = npu_dense_stats(f ? f->npu_dense : NULL);
+  if (calls)
+    *calls = st.calls;
+  if (dispatches)
+    *dispatches = st.dispatches;
+  if (wait_us)
+    *wait_us = st.wait_us;
 }
 
 void q4x_forward_npu_stats(const Q4xForward *f, uint64_t *calls, uint64_t *parts, double *wait_us, uint64_t *wanted,

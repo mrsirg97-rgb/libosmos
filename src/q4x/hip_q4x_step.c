@@ -143,6 +143,7 @@ static bool layer_part(Q4xForward *f, const Q4xRun *r, uint32_t runs, int l, int
 void q4x_sub_rows_begin(Q4xForward *f, uint32_t k0, Q4xBuf *saved)
 {
   *saved = f->b;
+  f->npu_sub_k0 = k0;
   for (uint32_t i = 0; i < f->n_rows; i++)
     *(uint8_t **)f->rows[i].p += (uint64_t)k0 * f->rows[i].row;
 }
@@ -166,7 +167,11 @@ static uint32_t sub_begin(Q4xForward *f, const Q4xRun *r, uint32_t runs, uint32_
   return n;
 }
 
-void q4x_sub_end(Q4xForward *f, const Q4xBuf *saved) { f->b = *saved; }
+void q4x_sub_end(Q4xForward *f, const Q4xBuf *saved)
+{
+  f->b = *saved;
+  f->npu_sub_k0 = 0;
+}
 
 /* a layer at its visit (v's layer, its state slot); *pending: the layer before's MoE output not yet in b.h (in, then
    this layer's: out). a step past MM_MAX_TOKENS: its part a sub-batch of MM_MAX_TOKENS at a time - a 2K step's

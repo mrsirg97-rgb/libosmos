@@ -339,7 +339,8 @@ bool q4x_moe_shared(Q4xForward *f, const Q4xLayer *L, uint32_t n)
      both latency-bound at a few tokens, together nearer the memory's bandwidth. it reads b.mixed and b.x16 read-only
      and writes its swiglu f16 into b.x16b (sized to MM_SILU_MAX_TOKENS * max(hc_rank, sff)), so L->router on the main
      stream may also read b.x16 safely without a race */
-  const bool side_stream = !f->sub_step && n <= Q4X_SIDE_STEP && n <= MM_SILU_MAX_TOKENS;
+  const bool dense_npu = f->reading && f->npu_dense != NULL && !f->gs && !f->recur;
+  const bool side_stream = !f->sub_step && !dense_npu && n <= Q4X_SIDE_STEP && n <= MM_SILU_MAX_TOKENS;
   f->moe_side = false;
   f->sh_x16_ready = false;
   f->sh_w4_ready = false;
@@ -347,14 +348,14 @@ bool q4x_moe_shared(Q4xForward *f, const Q4xLayer *L, uint32_t n)
   /* Prompt-sized shared expert: fuse sh_gate + sh_up + SwiGLU directly from b.x16 (b.mixed's f16) into b.xe16 (free
      during layer_part before q4x_moe), avoiding F32 b.shg/b.shu round-trips and leaving b.x16 intact for q4x_moe. */
   const uint64_t n16 = ((uint64_t)n + MM_TILE - 1u) / MM_TILE * MM_TILE;
-  const uint32_t shg_ty = q4x_type(f, L->sh_gate), shu_ty = q4x_type(f, L->sh_up), shd_ty = q4x_type(f, L->sh_down);
-  if (!side_stream && n > Q4X_SIDE_STEP && n <= MM_MAX_TOKENS && sh_down_mm && (!f->recur || !f->visit) &&
+  const uint32_t shg_ty = q4x_type(f, L->sh_gate), shu_ty = q4x_type(f, L->sh_up);
+  if (!side_stream && (n > Q4X_SIDE_STEP || dense_npu) && n <= MM_MAX_TOKENS && sh_down_mm && (!f->recur || !f->visit) &&
       shg_ty == shu_ty && q4x_mm_takes(f, L->sh_gate, sff, D, D, sff) && mm_swiglu_x16_ok(shg_ty, sff, D) &&
       n16 * sff * 2 <= b->xe16_bytes)
   {
     const bool ok = mm_tokens_swiglu_x16(shg_ty, q4x_dev(f, L->sh_gate), q4x_dev(f, L->sh_up), sff, D, b->x16, n,
                                          INFINITY, b->xe16, b->overflow, f->s0) &&
-                    mm_run(shd_ty, q4x_dev(f, L->sh_down), D, sff, b->xe16, n, b->sh, D, f->s0) &&
+                    q4x_mat_x16(f, L->sh_down, D, sff, b->xe16, n, b->sh, D) &&
                     (!sh_ad || osmos_adapter_gpu_apply(&f->ad, OSMOS_SITE_FFN, sh_layer, b->sh, n, D, f->s0)) &&
                     q4x_mat(f, L->sh_gate_inp, 1, D, b->mixed, D, n, b->sl, 1, false);
     if (ok && !f->sub_step)
@@ -419,7 +420,7 @@ bool q4x_moe_shared(Q4xForward *f, const Q4xLayer *L, uint32_t n)
   {
     const bool ok = mm_tokens_swiglu_x16(shg_ty, q4x_dev(f, L->sh_gate), q4x_dev(f, L->sh_up), sff, D, b->x16, n,
                                          INFINITY, b->x16b, b->overflow, f->st) &&
-                    mm_run(shd_ty, q4x_dev(f, L->sh_down), D, sff, b->x16b, n, b->sh, D, f->st) &&
+                    mm_run(q4x_type(f, L->sh_down), q4x_dev(f, L->sh_down), D, sff, b->x16b, n, b->sh, D, f->st) &&
                     (!sh_ad || osmos_adapter_gpu_apply(&f->ad, OSMOS_SITE_FFN, sh_layer, b->sh, n, D, f->st)) &&
                     q4x_mat(f, L->sh_gate_inp, 1, D, b->mixed, D, n, b->sl, 1, false);
     f->st = f->s0;
@@ -442,7 +443,8 @@ bool q4x_moe_shared(Q4xForward *f, const Q4xLayer *L, uint32_t n)
                   q4x_swiglu(b->shg, b->shu, (uint64_t)n * sff, need_shg ? b->shg : NULL, sw_side, f->st) &&
                   (side_stream && sh_down_mm
                        ? mm_run(q4x_type(f, L->sh_down), q4x_dev(f, L->sh_down), D, sff, b->x16b, n, b->sh, D, f->st)
-                       : q4x_mat(f, L->sh_down, D, sff, b->shg, sff, n, b->sh, D, n <= MM_MAX_TOKENS)) &&
+                       : q4x_mat(f, L->sh_down, D, sff, need_shg ? b->shg : NULL, sff, n, b->sh, D,
+                                 sw_side != NULL)) &&
                   q4x_lora(f, Q4X_SITE_SH_DOWN, b->shg, sff, n, b->sh, D) &&
                   (!sh_ad || osmos_adapter_gpu_apply(&f->ad, OSMOS_SITE_FFN, sh_layer, b->sh, n, D, f->st)) &&
                   q4x_mat(f, L->sh_gate_inp, 1, D, b->mixed, D, n, b->sl, 1, false);

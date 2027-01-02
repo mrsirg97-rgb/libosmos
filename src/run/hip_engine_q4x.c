@@ -10,6 +10,7 @@
 #include "osmos/model/dense_quant.h"
 #include "osmos/model/gguf.h"
 #include "osmos/model/qtype.h"
+#include "osmos/npu/npu_dense.h"
 #include "osmos/q4x/dflash.h"
 #include "osmos/q4x/dflash_llama.h"
 #include "osmos/q4x/forward.h"
@@ -231,7 +232,9 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
                    .budget = o->budget,
                    .ledger = ledger,
                    .npu = o->npu,
-                   .npu_share = o->npu_share == 0.0f ? OSMOS_NPU_SHARE_QWEN : o->npu_share,
+                   .npu_share = o->npu_share == 0.0f
+                                    ? (npu_dense_has_kernel(o->npu) ? NPU_DENSE_DEFAULT_SHARE : OSMOS_NPU_SHARE_QWEN)
+                                    : o->npu_share,
                    .no_int8 = o->no_int8,
                    .no_draft_depth = o->no_draft_depth,
                    .kv_tokens = o->kv_tokens,
@@ -315,7 +318,7 @@ static void e_kept(const void *p, KeptView *k) { q4x_kept_view(((const Eng *)p)-
 static bool e_apart(const void *p)
 {
   const Q4xForward *f = ((const Eng *)p)->f;
-  return q4x_forward_int8(f) || q4x_forward_split(f);
+  return q4x_forward_int8(f) || q4x_forward_split(f) || q4x_forward_has_npu_dense(f);
 }
 static bool e_whole(const void *p) { return q4x_forward_whole(((const Eng *)p)->f); }
 static uint32_t e_round_tokens(const void *p) { return ((const Eng *)p)->round_tokens; }
