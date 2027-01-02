@@ -18,6 +18,7 @@ Closes Strix Halo (`gfx1151`) pure-GPU prefill gaps across Qwen4 (`FP8` and `Q4`
   - `m5-nano-q8` `pp4k`: `1816 → 2261 tok/s` (`+24.5%`).
   - `m5-nano-bf16` `pp4k`: `1739 → 2252 tok/s` (`+29.5%`).
   - `muse-glimmer` `pp4k`: `677 → 674 tok/s` (confirmed at `~89%` of the measured `53.5 TOPS` `v_wmma_i32_16x16x16_iu8` ceiling).
+  - Full `4K → 1M` depth scaling (`docs/charts/depth_scaling-{light,dark}.png`, `README.md`): `qwen4-fp8` `2,688 / 2,389 / 1,448 tok/s` @ `4K / 128K / 1M` (`12m 01s`, plain decode `35.7 → 26.9 tok/s`), `qwen4-q4` `2,365 / 2,119 / 1,349 tok/s` (plain decode `50.3 → 36.2 tok/s`), `nemochonk-nano --q8-dense` `2,232 / 1,872 / 859 tok/s` (`+19.2%` @ 1M, plain decode `40.0 → 29.3 tok/s`), and lossless `nemochonk-nano` BF16 `2,231 / 1,877 / 860 tok/s` (`+21.1%` @ 1M, matching `--q8-dense` across the full `4K → 1M` curve).
 - **Experimental opt-in `q4x` `NpuDense` (`src/q4x/`, `src/run/hip_engine_q4x.c`, `tests/gpu/test_npu_dense_gpu.hip`):**
   - Wires universal `NpuDense` (`--npu <dir>` with the `npu-atb` kernel, inactive by default) into `q4x` dense projections alongside legacy MoE NPU, with split-invariant 0-ULP gating and live XDNA 2 E2E test coverage.
 

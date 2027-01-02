@@ -459,11 +459,11 @@ def make_depth_scaling(mode):
         "MiniCPM5":   (d_base, [4440.4, 3358.2, 2523.0, 1668.2, 973.9]),
         "Qwen4-FP8-int4": ([4, 32, 128], [2901.0, 2770.0, 2576.0]),
         "osmos35b":   (d_base, [2630.2, 2599.2, 2575.8, 2508.1, 2405.1]),
-        "Qwen4-FP8":  (d_base, [2410.1, 2411.8, 2380.3, 2329.3, 2238.5]),
+        "Qwen4-FP8":  (d_base, [2687.8, 2592.9, 2547.2, 2491.7, 2389.0]),
         "Qwen4-GSQ":  (d_base, [2351.9, 2316.4, 2297.3, 2250.3, 2150.3]),
-        "Qwen4-Q4":   (d_base, [2301.9, 2277.5, 2247.4, 2204.4, 2120.7]),
+        "Qwen4-Q4":   (d_base, [2365.4, 2296.1, 2260.7, 2212.5, 2118.7]),
         "NemoChonk-int4": (d_base, [2067.0, 2083.0, 2026.0, 1955.0, 1794.0]),
-        "NemoChonk-Q8": (d_base, [2007.4, 2008.0, 1968.0, 1890.1, 1722.0]),
+        "NemoChonk-Q8": (d_base, [2231.8, 2162.7, 2104.1, 2020.5, 1871.5]),
         "Ink2-Mini":  (d_base, [1516.4, 1548.4, 1476.9, 1336.0, 1094.8]),
         "Hy4.1-flash": (d_base, [511.6, 773.0, 763.5, 750.9, 718.7]),
         "DS-1214-s":  (d_base, [182.7,  464.1,  594.7,  651.7,  636.9]),
@@ -472,16 +472,16 @@ def make_depth_scaling(mode):
         "Ink2-Small": (d_base, [388.2,  392.5,  383.7,  365.4,  318.1]),
     }
 
-    # Measured full-prompt 0->D endpoints (Qwen4 256K/512K/1M v0.30.1; NemoChonk --int4/Q8 4K-1M v0.34.2; Muse-Glimmer 4K-340K v0.35.4; Hy4.1-flash 4K-1M v0.38.0)
+    # Measured full-prompt 0->D endpoints (Qwen4-FP8/Q4 & NemoChonk-Q8 4K-1M v0.42.2; Qwen4-GSQ/osmos35b v0.30.1; NemoChonk --int4 v0.34.2; Muse-Glimmer 4K-340K v0.35.4; Hy4.1-flash 4K-1M v0.38.0)
     pp_ext = {
         "MiniCPM5":   ([128, 256],            [973.9,  532.5]),
         "osmos35b":   ([128, 256, 512, 1024], [2405.1, 2153.8, 1846.6, 1433.1]),
-        "Qwen4-FP8":  ([128, 256, 512, 1024], [2238.5, 2053.1, 1760.2, 1379.4]),
+        "Qwen4-FP8":  ([128, 256, 512, 1024], [2389.0, 2195.9, 1872.3, 1447.7]),
         "Qwen4-GSQ":  ([128, 256, 512, 1024], [2150.3, 1952.2, 1699.5, 1340.5]),
-        "Qwen4-Q4":   ([128, 256, 512, 1024], [2120.7, 1929.4, 1701.8, 1333.6]),
+        "Qwen4-Q4":   ([128, 256, 512, 1024], [2118.7, 1943.0, 1689.9, 1348.5]),
         "Ink2-Mini":  ([128, 256, 512],       [1094.8, 811.9,  522.9]),
         "NemoChonk-int4": ([128, 256, 512, 1024], [1794.0, 1555.0, 1184.0, 800.0]),
-        "NemoChonk-Q8": ([128, 256, 512, 1024], [1722.0, 1499.8, 1107.5, 720.6]),
+        "NemoChonk-Q8": ([128, 256, 512, 1024], [1871.5, 1605.1, 1240.1, 858.9]),
         "Hy4.1-flash": ([128, 256, 512, 1024], [718.7, 678.7, 611.9, 510.5]),
         "DS-1214-s":  ([128, 256],            [636.9,  570.7]),
         "Muse-Glimmer": ([128, 256, 340],     [479.8,  392.1,  351.4]),
@@ -495,10 +495,10 @@ def make_depth_scaling(mode):
         "MiniCPM5":   (d_base, [68.40, 63.23, 58.33, 49.63, 37.69]),
         "Qwen4-GSQ":  (d_base, [54.83, 54.02, 54.86, 53.36, 50.47]),
         "osmos35b":   (d_base, [51.13, 50.52, 50.76, 49.47, 47.14]),
-        "Qwen4-Q4":   (d_base, [47.25, 47.27, 47.08, 46.47, 44.53]),
-        "Qwen4-FP8":  (d_base, [29.84, 29.59, 29.57, 29.23, 28.50]),
+        "Qwen4-Q4":   (d_base, [50.30, 52.91, 52.19, 51.16, 48.93]),
+        "Qwen4-FP8":  (d_base, [35.67, 35.49, 35.20, 34.69, 33.71]),
         "NemoChonk-int4": (d_base, [36.4, 36.1, 35.9, 35.4, 34.7]),
-        "NemoChonk-Q8": (d_base, [34.62, 34.66, 34.45, 34.02, 33.26]),
+        "NemoChonk-Q8": (d_base, [40.04, 39.99, 39.56, 38.95, 38.02]),
         "Ink2-Mini":  (d_base, [28.85, 27.59, 26.24, 23.68, 19.76]),
         "Ink2-Small": (d_base, [22.64, 22.06, 21.15, 19.67, 17.23]),
         "DS-1214-s":  (d_base, [18.20, 17.24, 17.88, 18.19, 18.15]),
@@ -509,9 +509,9 @@ def make_depth_scaling(mode):
         "MiniCPM5":   ([128, 256],            [37.69, 26.46]),
         "Qwen4-GSQ":  ([128, 256, 512, 1024], [50.47, 46.89, 41.81, 35.72]),
         "osmos35b":   ([128, 256, 512, 1024], [47.14, 43.89, 39.33, 33.94]),
-        "Qwen4-Q4":   ([128, 256, 512, 1024], [44.53, 42.12, 38.44, 33.63]),
-        "Qwen4-FP8":  ([128, 256, 512, 1024], [28.50, 27.27, 25.52, 23.09]),
-        "NemoChonk-Q8": ([128, 256, 512, 1024], [33.26, 31.10, 29.18, 25.87]),
+        "Qwen4-Q4":   ([128, 256, 512, 1024], [48.93, 45.97, 41.97, 36.18]),
+        "Qwen4-FP8":  ([128, 256, 512, 1024], [33.71, 32.24, 30.06, 26.91]),
+        "NemoChonk-Q8": ([128, 256, 512, 1024], [38.02, 36.18, 33.52, 29.34]),
         "Ink2-Mini":  ([128, 256],            [19.76, 14.91]),
         "DS-1214-s":  ([128, 256],            [18.15, 17.00]),
         "Hy4.1-flash": ([128, 256, 512, 1024], [16.46, 16.01, 15.14, 13.73]),
@@ -573,12 +573,12 @@ def make_depth_scaling(mode):
         "Qwen4-FP8-int4": (128,  2576.0, "2,576 (FP8 --int4)",  (6, 11)),
         "MiniCPM5":       (256,  532.5,  "533",                 (6, -7)),
         "DS-1214-s":      (256,  570.7,  "571",                 (6, 5)),
-        "osmos35b":       (1024, 1433.1, "1,433 (osmos35b)",    (6, 13)),
-        "Qwen4-FP8":      (1024, 1379.4, "1,379 (FP8)",         (6, 4)),
-        "Qwen4-GSQ":      (1024, 1340.5, "1,341 (GSQ)",         (6, -5)),
-        "Qwen4-Q4":       (1024, 1333.6, "1,334 (Q4)",          (6, -14)),
-        "NemoChonk-int4": (1024, 800.0,  "800 (Nemo --int4)",   (6, 5)),
-        "NemoChonk-Q8":   (1024, 720.6,  "721 (Nemo Q8)",       (6, -6)),
+        "Qwen4-FP8":      (1024, 1447.7, "1,448 (FP8)",         (6, 18)),
+        "osmos35b":       (1024, 1433.1, "1,433 (osmos35b)",    (6, 9)),
+        "Qwen4-Q4":       (1024, 1348.5, "1,349 (Q4)",          (6, 0)),
+        "Qwen4-GSQ":      (1024, 1340.5, "1,341 (GSQ)",         (6, -9)),
+        "NemoChonk-Q8":   (1024, 858.9,  "859 (Nemo Q8)",       (6, 2)),
+        "NemoChonk-int4": (1024, 800.0,  "800 (Nemo --int4)",   (6, -7)),
         "Hy4.1-flash":    (1024, 510.5,  "511 (Hy4.1)",         (6, 0)),
         "Ink2-Mini":      (512,  522.9,  "523",                 (6, -7)),
         "Muse-int4":      (4,    772.0,  "772→422 (Muse --int4)", (4, 10)),
@@ -661,20 +661,20 @@ def make_depth_scaling(mode):
         fontsize=7.8, fontweight="semibold", color=t["models"]["Qwen4-GSQ"], ha="center",
     )
     ax_dec.annotate(
-        "35.7 @ 1M (GSQ)", xy=(1024, 35.72), xytext=(6, 13), textcoords="offset points",
+        "36.2 @ 1M (Q4)", xy=(1024, 36.18), xytext=(6, 17), textcoords="offset points",
+        fontsize=8.0, fontweight="semibold", color=t["models"]["Qwen4-Q4"], va="center",
+    )
+    ax_dec.annotate(
+        "35.7 @ 1M (GSQ)", xy=(1024, 35.72), xytext=(6, 7), textcoords="offset points",
         fontsize=8.0, fontweight="semibold", color=t["models"]["Qwen4-GSQ"], va="center",
     )
     ax_dec.annotate(
-        "33.9 @ 1M (o35b)", xy=(1024, 33.94), xytext=(6, 1), textcoords="offset points",
+        "33.9 @ 1M (o35b)", xy=(1024, 33.94), xytext=(6, -1), textcoords="offset points",
         fontsize=8.0, fontweight="semibold", color=t["models"]["osmos35b"], va="center",
     )
     ax_dec.annotate(
-        "47.3", xy=(4, 47.25), xytext=(0, -12), textcoords="offset points",
+        "50.3", xy=(4, 50.30), xytext=(0, -12), textcoords="offset points",
         fontsize=7.8, fontweight="semibold", color=t["models"]["Qwen4-Q4"], ha="center",
-    )
-    ax_dec.annotate(
-        "33.6 @ 1M (Q4)", xy=(1024, 33.63), xytext=(6, -9), textcoords="offset points",
-        fontsize=8.0, fontweight="semibold", color=t["models"]["Qwen4-Q4"], va="center",
     )
     ax_dec.annotate(
         "34.7 @ 128K (Nemo --int4)", xy=(128, 34.7), xytext=(175, 55.5), textcoords="data",
@@ -682,11 +682,11 @@ def make_depth_scaling(mode):
         arrowprops=dict(arrowstyle="-", color=t["models"]["NemoChonk-int4"], lw=0.75, alpha=0.75, shrinkA=2, shrinkB=3),
     )
     ax_dec.annotate(
-        "25.9 @ 1M (Nemo Q8)", xy=(1024, 25.87), xytext=(6, 0), textcoords="offset points",
+        "29.3 @ 1M (Nemo Q8)", xy=(1024, 29.34), xytext=(6, -3), textcoords="offset points",
         fontsize=8.0, fontweight="semibold", color=t["models"]["NemoChonk-Q8"], va="center",
     )
     ax_dec.annotate(
-        "23.1 @ 1M (FP8)", xy=(1024, 23.09), xytext=(6, -8), textcoords="offset points",
+        "26.9 @ 1M (FP8)", xy=(1024, 26.91), xytext=(6, -9), textcoords="offset points",
         fontsize=8.0, fontweight="semibold", color=t["models"]["Qwen4-FP8"], va="center",
     )
     ax_dec.annotate(
