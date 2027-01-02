@@ -16,6 +16,7 @@
 #include <utility>
 #include <vector>
 
+#include "lane.h"
 #include "test_model.h"
 
 extern "C" {
@@ -506,6 +507,106 @@ static void test_hy4_int4_mv_synthetic() {
   std::printf("  synthetic FP8_128/BF16/Q8_0 (NT=1..8, Plain+Joint, cols128+wide+tall) 0-ULP == solo\n");
 }
 
+static void test_f16_mv_synthetic() {
+  constexpr uint32_t R = 96u, C = 256u, NW = 77u;
+  std::vector<_Float16> hw0((size_t) R * C), hw1((size_t) R * C);
+  for (size_t i = 0; i < hw0.size(); i++) {
+    hw0[i] = (_Float16) (uniform() * 0.5f);
+    hw1[i] = (_Float16) (uniform() * 0.5f);
+  }
+  std::vector<float> hx((size_t) NW * C);
+  for (float& v : hx) v = uniform() * 0.5f;
+  _Float16 *dw0 = nullptr, *dw1 = nullptr;
+  float *dx = nullptr, *dy1 = nullptr, *dy = nullptr, *dj0 = nullptr, *dj1 = nullptr;
+  CHECK(hipMalloc(&dw0, hw0.size() * 2) == hipSuccess && hipMalloc(&dw1, hw1.size() * 2) == hipSuccess);
+  CHECK(hipMemcpy(dw0, hw0.data(), hw0.size() * 2, hipMemcpyHostToDevice) == hipSuccess &&
+        hipMemcpy(dw1, hw1.data(), hw1.size() * 2, hipMemcpyHostToDevice) == hipSuccess);
+  CHECK(hipMalloc(&dx, hx.size() * 4) == hipSuccess &&
+        hipMemcpy(dx, hx.data(), hx.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
+  CHECK(hipMalloc(&dy1, (size_t) NW * R * 4) == hipSuccess && hipMalloc(&dy, (size_t) NW * R * 4) == hipSuccess);
+  CHECK(hipMalloc(&dj0, (size_t) kNt * R * 4) == hipSuccess && hipMalloc(&dj1, (size_t) kNt * R * 4) == hipSuccess);
+
+  // Solo 1-token reference for all NW tokens + double-precision accuracy check on token 0
+  for (uint32_t t = 0; t < NW; t++)
+    CHECK(mv_strided(QTYPE_F16, dw0, R, C, dx + (size_t) t * C, C, 1u, dy1 + (size_t) t * R, R, nullptr));
+  CHECK(hipDeviceSynchronize() == hipSuccess);
+  std::vector<float> ref((size_t) NW * R), got((size_t) NW * R);
+  CHECK(hipMemcpy(ref.data(), dy1, ref.size() * 4, hipMemcpyDeviceToHost) == hipSuccess);
+  for (uint32_t r = 0; r < R; r++) {
+    double acc = 0.0, mag = 0.0;
+    for (uint32_t c = 0; c < C; c++) {
+      const double p = (double) (float) hw0[(size_t) r * C + c] * (double) hx[c];
+      acc += p;
+      mag += std::fabs(p);
+    }
+    CHECK(std::fabs((double) ref[r] - acc) <= (kWave + kTree) * kU * (mag + 1.0));
+  }
+  // mv_run NT=1..8 and mv_joint 0-ULP == solo
+  const uint32_t r0 = 32u, r1 = R - r0;
+  const MvOut jout[2] = {{dj0, r0, r0}, {dj1, r1, r1}};
+  for (uint32_t M = 1u; M <= kNt; M++) {
+    CHECK(mv_run(QTYPE_F16, dw0, R, C, dx, M, dy, nullptr));
+    CHECK(mv_joint_ok(QTYPE_F16) && mv_joint(QTYPE_F16, dw0, C, dx, C, M, jout, 2u, nullptr));
+    CHECK(hipDeviceSynchronize() == hipSuccess);
+    std::vector<float> g((size_t) M * R), g0((size_t) M * r0), g1((size_t) M * r1);
+    CHECK(hipMemcpy(g.data(), dy, g.size() * 4, hipMemcpyDeviceToHost) == hipSuccess);
+    CHECK(hipMemcpy(g0.data(), dj0, g0.size() * 4, hipMemcpyDeviceToHost) == hipSuccess);
+    CHECK(hipMemcpy(g1.data(), dj1, g1.size() * 4, hipMemcpyDeviceToHost) == hipSuccess);
+    CHECK(std::memcmp(g.data(), ref.data(), g.size() * 4) == 0);
+    for (uint32_t t = 0; t < M; t++) {
+      CHECK(std::memcmp(g0.data() + (size_t) t * r0, ref.data() + (size_t) t * R, r0 * 4) == 0);
+      CHECK(std::memcmp(g1.data() + (size_t) t * r1, ref.data() + (size_t) t * R + r0, r1 * 4) == 0);
+    }
+  }
+  // mv_strided wide (77 tokens) 0-ULP == solo
+  CHECK(mv_strided(QTYPE_F16, dw0, R, C, dx, C, NW, dy, R, nullptr));
+  CHECK(hipDeviceSynchronize() == hipSuccess);
+  CHECK(hipMemcpy(got.data(), dy, got.size() * 4, hipMemcpyDeviceToHost) == hipSuccess);
+  CHECK(std::memcmp(got.data(), ref.data(), got.size() * 4) == 0);
+
+  // mv_group + mv_group_tok (1..8 tokens/matrix) 0-ULP == solo
+  {
+    const void* tw[8] = {dw0, dw0, dw0, dw0, dw0, dw0, dw0, dw0};
+    int32_t cnt[8], xrow[8];
+    uint32_t total = 0;
+    for (int e = 0; e < 8; e++) cnt[e] = e + 1, xrow[e] = (int32_t) total, total += (uint32_t) (e + 1);
+    const void** dw_tab = nullptr;
+    int32_t *dc = nullptr, *dr = nullptr;
+    CHECK(hipMalloc(&dw_tab, sizeof tw) == hipSuccess && hipMalloc(&dc, sizeof cnt) == hipSuccess &&
+          hipMalloc(&dr, sizeof xrow) == hipSuccess);
+    CHECK(hipMemcpy(dw_tab, tw, sizeof tw, hipMemcpyHostToDevice) == hipSuccess &&
+          hipMemcpy(dc, cnt, sizeof cnt, hipMemcpyHostToDevice) == hipSuccess &&
+          hipMemcpy(dr, xrow, sizeof xrow, hipMemcpyHostToDevice) == hipSuccess);
+    CHECK(mv_group(QTYPE_F16, dw_tab, 2u, R, C, dx, C, 1u, dy, nullptr));
+    CHECK(hipDeviceSynchronize() == hipSuccess);
+    std::vector<float> gg(2u * R);
+    CHECK(hipMemcpy(gg.data(), dy, gg.size() * 4, hipMemcpyDeviceToHost) == hipSuccess);
+    CHECK(std::memcmp(gg.data(), ref.data(), 2u * R * 4) == 0);
+    CHECK(mv_group_tok(QTYPE_F16, dw_tab, dc, dr, 8u, 8u, R, C, dx, C, dy, R, nullptr));
+    CHECK(hipDeviceSynchronize() == hipSuccess);
+    std::vector<float> gt((size_t) total * R);
+    CHECK(hipMemcpy(gt.data(), dy, gt.size() * 4, hipMemcpyDeviceToHost) == hipSuccess);
+    CHECK(std::memcmp(gt.data(), ref.data(), gt.size() * 4) == 0);
+    CHECK(hipFree(dw_tab) == hipSuccess && hipFree(dc) == hipSuccess && hipFree(dr) == hipSuccess);
+  }
+
+  // Fused SwiGLU + clamped-ReLU2 F16 matvec paths match plain mv_strided
+  CHECK(mv_gate_up_swiglu_ok(QTYPE_F16) && mv_strided_crelu2_ok(QTYPE_F16));
+  CHECK(mv_gate_up_swiglu(QTYPE_F16, dw0, dw1, R, C, dx, C, 4u, dy, R, nullptr));
+  CHECK(mv_strided_crelu2(QTYPE_F16, dw0, R, C, dx, C, 4u, 2.0f, dj0, R, nullptr));
+  CHECK(hipDeviceSynchronize() == hipSuccess);
+  std::vector<float> gc(4u * R);
+  CHECK(hipMemcpy(gc.data(), dj0, gc.size() * 4, hipMemcpyDeviceToHost) == hipSuccess);
+  for (uint32_t i = 0; i < 4u * R; i++) {
+    const float want = lane_clamped_relu2(ref[i], 2.0f, 0.5f);
+    CHECK(std::memcmp(&gc[i], &want, 4) == 0);
+  }
+
+  for (void* p : {(void*) dw0, (void*) dw1, (void*) dx, (void*) dy1, (void*) dy, (void*) dj0, (void*) dj1})
+    CHECK(hipFree(p) == hipSuccess);
+  std::printf("  synthetic F16 (mv_run 1..8, wide 77, group, group_tok, joint, swiglu, crelu2): 0-ULP ok\n");
+}
+
 int main() {
   std::printf("[test_mv_gpu] start\n");
   char path[512];
@@ -525,6 +626,7 @@ int main() {
   test_wide_synthetic();
   test_narrow_r1_synthetic();
   test_hy4_int4_mv_synthetic();
+  test_f16_mv_synthetic();
   char err[OSMOS_ERR] = "";
   Gguf* g = nullptr;
   if (which != TestModel::kNone) {

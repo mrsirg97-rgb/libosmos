@@ -233,11 +233,53 @@ static void test_calib_accum() {
   (void) hipFree(d_s2);
 }
 
+static void test_f16_pack() {
+  const uint32_t rows = 32, cols = 512;
+  const size_t n = (size_t) rows * cols;
+  std::vector<_Float16> h_f16(n);
+  std::vector<float> h_f32(n);
+  for (size_t i = 0; i < n; i++) {
+    h_f16[i] = (_Float16) (rand_sym() * ((i % 31 == 0) ? 2.5f : 0.2f));
+    h_f32[i] = (float) h_f16[i];
+  }
+  const size_t q8_bytes = (size_t) osmos_dq_bytes(QTYPE_Q8_0, rows, cols);
+  const size_t q5k_bytes = (size_t) osmos_dq_bytes(QTYPE_Q5_K, rows, cols);
+  const size_t q5kr_bytes = (size_t) osmos_dq_bytes(OSMOS_DQ_TYPE_Q5_KR, rows, cols);
+  void *d_f16 = nullptr, *d_f32 = nullptr, *d_q8_h = nullptr, *d_q8_f = nullptr;
+  void *d_q5k_h = nullptr, *d_q5k_f = nullptr, *d_q5kr_h = nullptr, *d_q5kr_f = nullptr;
+  CHECK(hipMalloc(&d_f16, n * 2) == hipSuccess && hipMalloc(&d_f32, n * 4) == hipSuccess, "malloc f16/f32");
+  CHECK(hipMalloc(&d_q8_h, q8_bytes) == hipSuccess && hipMalloc(&d_q8_f, q8_bytes) == hipSuccess, "malloc q8");
+  CHECK(hipMalloc(&d_q5k_h, q5k_bytes) == hipSuccess && hipMalloc(&d_q5k_f, q5k_bytes) == hipSuccess, "malloc q5k");
+  CHECK(hipMalloc(&d_q5kr_h, q5kr_bytes) == hipSuccess && hipMalloc(&d_q5kr_f, q5kr_bytes) == hipSuccess, "malloc q5kr");
+  CHECK(hipMemcpy(d_f16, h_f16.data(), n * 2, hipMemcpyHostToDevice) == hipSuccess &&
+        hipMemcpy(d_f32, h_f32.data(), n * 4, hipMemcpyHostToDevice) == hipSuccess, "h2d f16/f32");
+  CHECK(quant_pack_q8_0(QTYPE_F16, d_f16, rows, cols, d_q8_h, nullptr), "pack_q8_0 F16");
+  CHECK(quant_pack_q8_0(QTYPE_F32, d_f32, rows, cols, d_q8_f, nullptr), "pack_q8_0 F32 ref");
+  CHECK(quant_pack_q5k(QTYPE_F16, d_f16, rows, cols, nullptr, d_q5k_h, nullptr), "pack_q5k F16");
+  CHECK(quant_pack_q5k(QTYPE_F32, d_f32, rows, cols, nullptr, d_q5k_f, nullptr), "pack_q5k F32 ref");
+  CHECK(quant_pack_q5kr(QTYPE_F16, d_f16, rows, cols, nullptr, d_q5kr_h, nullptr), "pack_q5kr F16");
+  CHECK(quant_pack_q5kr(QTYPE_F32, d_f32, rows, cols, nullptr, d_q5kr_f, nullptr), "pack_q5kr F32 ref");
+  CHECK(hipDeviceSynchronize() == hipSuccess, "sync f16 pack");
+  std::vector<uint8_t> a8(q8_bytes), b8(q8_bytes), a5(q5k_bytes), b5(q5k_bytes), ar(q5kr_bytes), br(q5kr_bytes);
+  CHECK(hipMemcpy(a8.data(), d_q8_h, q8_bytes, hipMemcpyDeviceToHost) == hipSuccess &&
+        hipMemcpy(b8.data(), d_q8_f, q8_bytes, hipMemcpyDeviceToHost) == hipSuccess, "d2h q8");
+  CHECK(hipMemcpy(a5.data(), d_q5k_h, q5k_bytes, hipMemcpyDeviceToHost) == hipSuccess &&
+        hipMemcpy(b5.data(), d_q5k_f, q5k_bytes, hipMemcpyDeviceToHost) == hipSuccess, "d2h q5k");
+  CHECK(hipMemcpy(ar.data(), d_q5kr_h, q5kr_bytes, hipMemcpyDeviceToHost) == hipSuccess &&
+        hipMemcpy(br.data(), d_q5kr_f, q5kr_bytes, hipMemcpyDeviceToHost) == hipSuccess, "d2h q5kr");
+  CHECK(a8 == b8, "pack_q8_0(F16) == pack_q8_0(F32) bit-exact");
+  CHECK(a5 == b5, "pack_q5k(F16) == pack_q5k(F32) bit-exact");
+  CHECK(ar == br, "pack_q5kr(F16) == pack_q5kr(F32) bit-exact");
+  for (void* p : {d_f16, d_f32, d_q8_h, d_q8_f, d_q5k_h, d_q5k_f, d_q5kr_h, d_q5kr_f}) (void) hipFree(p);
+  std::printf("  F16 -> Q8_0 / Q5_K / Q5_KR pack: 0-ULP == F32 ref\n");
+}
+
 int main() {
   int ndev = 0;
   if (hipGetDeviceCount(&ndev) != hipSuccess || ndev <= 0) return 77;
   std::printf("[test_quant_pack_gpu] start\n");
   test_q8_pack();
+  test_f16_pack();
   test_q5k_and_imatrix();
   test_calib_accum();
   std::printf("[test_quant_pack_gpu] ok\n");

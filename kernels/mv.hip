@@ -33,6 +33,7 @@ constexpr Tune tune(quant::Type t, int nt) {
     // an F32 router and its guess's BF16 copy: one token 4 chunks in flight a lane, 2 to 4 tokens 2; BF16 past 4
     // tokens drops to U=1 (mv_sweep_ru: -8% to -25% on gfx1151, halved x/w live set with mv::step's split load)
     case quant::kF32: return nt == 1 ? Tune{1, 4} : (!osmos_cuda && nt > 4) ? Tune{1, 1} : Tune{1, 2};
+    case quant::kF16:
     case quant::kBF16:
     case quant::kBF16R: return nt == 1 ? Tune{1, 4} : nt <= 4 ? Tune{1, 2} : Tune{1, 1};
     // Qwen3.8's expert types read for several tokens (an expert two or more of a step's tokens picked). one token:
@@ -654,12 +655,12 @@ bool group_tok(const void* const* w, const int32_t* cnt, const int32_t* xrow, ui
 }
 
 #define MV_QUANT_TYPES(F)                                                                                   \
-  F(kQ8_0) F(kIQ2_XXS) F(kIQ2_XS) F(kIQ1_M) F(kIQ1_S) F(kIQ2_S) F(kMXFP4) F(kMXFP8) F(kFP8_128) F(kQ4_128) \
+  F(kF16) F(kQ8_0) F(kIQ2_XXS) F(kIQ2_XS) F(kIQ1_M) F(kIQ1_S) F(kIQ2_S) F(kMXFP4) F(kMXFP8) F(kFP8_128) F(kQ4_128) \
   F(kIQ4_NL) F(kQ4_0) F(kQ4_1) F(kIQ3_XXS) F(kIQ3_S) F(kQ3_K) F(kQ2_K) F(kIQ4_XS) F(kQ4_K) F(kQ5_K) F(kQ6_K) \
   F(kQ5_1) F(kQ2_0) F(kNVFP4)
 
 #define MV_JOINT_TYPES(F) \
-  F(kF32) F(kBF16) F(kBF16R) F(kQ8_0) F(kQ6_K) F(kQ5_K) F(kQ4_K) F(kQ4_0) F(kQ4_1) F(kQ3_K) F(kQ5_1) F(kMXFP8) \
+  F(kF32) F(kF16) F(kBF16) F(kBF16R) F(kQ8_0) F(kQ6_K) F(kQ5_K) F(kQ4_K) F(kQ4_0) F(kQ4_1) F(kQ3_K) F(kQ5_1) F(kMXFP8) \
   F(kFP8_128) F(kQ4_128) F(kIQ4_NL)
 
 extern "C" bool mv_group_tok(uint32_t type, const void* const* w, const int32_t* cnt, const int32_t* xrow, uint32_t n,
@@ -773,7 +774,7 @@ bool swiglu_nt(const void* wg, const void* wu, uint32_t rows, uint32_t cols, con
     if constexpr (NT <= 2) return mv::gate_up_swiglu_launch<T, NT, 2, AddBias>(wg, wu, rows, cols, x, xs, y, ys, s, zg, zu, zs, live_mask);
     else if constexpr (NT <= 6) return mv::gate_up_swiglu_launch<T, NT, 1, AddBias>(wg, wu, rows, cols, x, xs, y, ys, s, zg, zu, zs, live_mask);
     else return mv::wide_gate_up_swiglu_launch<T, 2, NT, AddBias>(wg, wu, rows, cols, x, xs, NT, y, ys, s, zg, zu, zs, live_mask);
-  } else if constexpr (T == quant::kBF16 || T == quant::kBF16R) {
+  } else if constexpr (T == quant::kF16 || T == quant::kBF16 || T == quant::kBF16R) {
     if constexpr (NT == 1) return mv::gate_up_swiglu_launch<T, NT, 4, AddBias>(wg, wu, rows, cols, x, xs, y, ys, s, zg, zu, zs, live_mask);
     else if constexpr (NT <= 4) return mv::gate_up_swiglu_launch<T, NT, 2, AddBias>(wg, wu, rows, cols, x, xs, y, ys, s, zg, zu, zs, live_mask);
     else return mv::gate_up_swiglu_launch<T, NT, 1, AddBias>(wg, wu, rows, cols, x, xs, y, ys, s, zg, zu, zs, live_mask);
@@ -854,6 +855,7 @@ extern "C" bool mv_gate_up_add_swiglu(uint32_t type, const void* wg, const void*
   switch (type) {
     case quant::kQ4_0: return swiglu_by_tokens<quant::kQ4_0, true>(wg, wu, rows, cols, x, xs, n_tok, y, ys, s, zg, zu, zs, live_mask);
     case quant::kQ8_0: return swiglu_by_tokens<quant::kQ8_0, true>(wg, wu, rows, cols, x, xs, n_tok, y, ys, s, zg, zu, zs, live_mask);
+    case quant::kF16: return swiglu_by_tokens<quant::kF16, true>(wg, wu, rows, cols, x, xs, n_tok, y, ys, s, zg, zu, zs, live_mask);
     case quant::kBF16: return swiglu_by_tokens<quant::kBF16, true>(wg, wu, rows, cols, x, xs, n_tok, y, ys, s, zg, zu, zs, live_mask);
     default: return false;
   }

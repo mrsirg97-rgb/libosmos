@@ -11,7 +11,7 @@
 
 #define F32_ONLY (1ull << QTYPE_F32)
 #define BF16_ONLY (1ull << QTYPE_BF16)
-#define MUSE_MAT_PATH (QTYPE_MV | QTYPE_DECODE) /* every mm_tokens_x16 quant type + BF16 (refuses F16/F32) */
+#define MUSE_MAT_PATH (QTYPE_MV | QTYPE_DECODE) /* every mm_tokens_x16 quant type + F16/BF16 (refuses F32/I32) */
 
 static bool floats3(GgufMeta *m, const char *key, float out[3])
 {

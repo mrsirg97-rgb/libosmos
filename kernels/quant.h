@@ -18,7 +18,7 @@ namespace quant {
 
 // the table's ids (osmos/model/qtype.h)
 enum Type : uint32_t {
-  kF32 = QTYPE_F32, kQ8_0 = QTYPE_Q8_0, kQ5_K = QTYPE_Q5_K, kQ6_K = QTYPE_Q6_K, kIQ2_XXS = QTYPE_IQ2_XXS,
+  kF32 = QTYPE_F32, kF16 = QTYPE_F16, kQ8_0 = QTYPE_Q8_0, kQ5_K = QTYPE_Q5_K, kQ6_K = QTYPE_Q6_K, kIQ2_XXS = QTYPE_IQ2_XXS,
   kIQ2_XS = QTYPE_IQ2_XS, kIQ1_S = QTYPE_IQ1_S, kIQ4_NL = QTYPE_IQ4_NL, kIQ2_S = QTYPE_IQ2_S, kIQ1_M = QTYPE_IQ1_M,
   kBF16 = QTYPE_BF16, kMXFP4 = QTYPE_MXFP4, kMXFP8 = QTYPE_MXFP8, kFP8_128 = QTYPE_FP8_128, kQ4_128 = QTYPE_Q4_128,
   kIQ3_XXS = QTYPE_IQ3_XXS,
@@ -49,11 +49,12 @@ QUANT_BLOCK(Q4_K) QUANT_BLOCK(Q5_1) QUANT_BLOCK(NVFP4) QUANT_BLOCK(IQ3_S)
 template <> struct Block<kQ5_KR> { static constexpr int values = kQK, bytes = 180; };  // a row's share of a tile's
 // no block: a chunk of the table's one-value "blocks"
 template <> struct Block<kF32> { static constexpr int values = kChunk, bytes = QTYPE_F32_BYTES * kChunk; };
+template <> struct Block<kF16> { static constexpr int values = kChunk, bytes = QTYPE_F16_BYTES * kChunk; };
 template <> struct Block<kBF16> { static constexpr int values = kChunk, bytes = QTYPE_BF16_BYTES * kChunk; };
 template <> struct Block<kBF16R> { static constexpr int values = kChunk, bytes = QTYPE_BF16_BYTES * kChunk; };
 template <> struct Block<kF8_E4M3> { static constexpr int values = kChunk, bytes = QTYPE_F8_E4M3_BYTES * kChunk; };
-static_assert(QTYPE_F32_VALUES == 1 && QTYPE_BF16_VALUES == 1 && QTYPE_F8_E4M3_VALUES == 1,
-              "F32, BF16 and F8_E4M3 decode a value at a time");
+static_assert(QTYPE_F32_VALUES == 1 && QTYPE_F16_VALUES == 1 && QTYPE_BF16_VALUES == 1 && QTYPE_F8_E4M3_VALUES == 1,
+              "F32, F16, BF16 and F8_E4M3 decode a value at a time");
 static_assert(Block<kQ8_0>::values == kQ32 && Block<kIQ4_NL>::values == kQ32 && Block<kMXFP4>::values == kQ32 &&
                   Block<kMXFP8>::values == kQ32 && Block<kFP8_128>::values == kQ128 && Block<kQ4_128>::values == kQ128 &&
                   Block<kQ5_K>::values == kQK && Block<kQ6_K>::values == kQK && Block<kIQ1_M>::values == kQK &&
@@ -908,6 +909,25 @@ template <> __device__ inline void decode<kBF16>(const uint8_t* b, int k, float*
 #endif
 }
 template <> __device__ inline void decode<kBF16R>(const uint8_t* b, int k, float* v) { decode<kBF16>(b, k, v); }
+
+// IEEE-754 binary16; 8 values a chunk (1x 128-bit coalesced load when aligned, exact half->float per value)
+template <> __device__ inline void decode<kF16>(const uint8_t* b, int k, float* v) {
+  const uint8_t* p = b + 2 * k * kChunk;
+  if (((uintptr_t) p & 15u) == 0u) {
+#if defined(__CUDACC__)
+    const uint4 w = __ldg((const uint4*) p);
+#else
+    const uint4 w = *(const uint4*) p;
+#endif
+    v[0] = f16(w.x & 0xFFFFu), v[1] = f16(w.x >> 16);
+    v[2] = f16(w.y & 0xFFFFu), v[3] = f16(w.y >> 16);
+    v[4] = f16(w.z & 0xFFFFu), v[5] = f16(w.z >> 16);
+    v[6] = f16(w.w & 0xFFFFu), v[7] = f16(w.w >> 16);
+  } else {
+#pragma unroll
+    for (int j = 0; j < kChunk; j++) v[j] = f16(ld16(p + 2 * j));
+  }
+}
 
 template <> __device__ inline void decode<kF32>(const uint8_t* b, int k, float* v) {
   const uint8_t* p = b + 4 * (k * kChunk);

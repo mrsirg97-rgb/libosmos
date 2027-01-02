@@ -607,31 +607,24 @@ __global__ void add_kernel(float* y, const float* a, uint64_t n) {
 
 }  // namespace
 
+#define OPS_EMBED_TYPES(CASE)                                                                               \
+  CASE(kF32) CASE(kF16) CASE(kQ4_0) CASE(kQ4_1) CASE(kQ5_1) CASE(kQ8_0) CASE(kQ4_K) CASE(kQ5_K) CASE(kQ2_K) \
+  CASE(kQ3_K) CASE(kQ6_K) CASE(kIQ2_XXS) CASE(kIQ2_XS) CASE(kIQ3_XXS) CASE(kIQ1_S) CASE(kIQ3_S) CASE(kIQ4_NL) \
+  CASE(kIQ2_S) CASE(kIQ4_XS) CASE(kIQ1_M) CASE(kBF16) CASE(kMXFP4) CASE(kQ2_0) CASE(kMXFP8) CASE(kFP8_128)  \
+  CASE(kQ4_128)
+
 extern "C" bool ops_embed(uint32_t type, const void* table, uint32_t dim, const int32_t* ids, uint32_t n_tok,
                           uint32_t hc, float* h, void* stream) {
   if (!table || !ids || !h || !dim || !n_tok || !hc) return false;
   const uint8_t* tb = (const uint8_t*) table;
   switch (type) {
-    case quant::kQ4_K:
-      if (dim % quant::Block<quant::kQ4_K>::values) return false;
-      embed_kernel<quant::kQ4_K><<<n_tok, kThreads, 0, st(stream)>>>(tb, dim, ids, hc, h);
-      break;
-    case quant::kQ5_K:
-      if (dim % quant::Block<quant::kQ5_K>::values) return false;
-      embed_kernel<quant::kQ5_K><<<n_tok, kThreads, 0, st(stream)>>>(tb, dim, ids, hc, h);
-      break;
-    case quant::kQ6_K:
-      if (dim % quant::Block<quant::kQ6_K>::values) return false;
-      embed_kernel<quant::kQ6_K><<<n_tok, kThreads, 0, st(stream)>>>(tb, dim, ids, hc, h);
-      break;
-    case quant::kQ8_0:
-      if (dim % quant::Block<quant::kQ8_0>::values) return false;
-      embed_kernel<quant::kQ8_0><<<n_tok, kThreads, 0, st(stream)>>>(tb, dim, ids, hc, h);
-      break;
-    case quant::kBF16:
-      if (dim % quant::Block<quant::kBF16>::values) return false;
-      embed_kernel<quant::kBF16><<<n_tok, kThreads, 0, st(stream)>>>(tb, dim, ids, hc, h);
-      break;
+#define CASE(T)                                                                        \
+  case quant::T:                                                                       \
+    if (dim % quant::Block<quant::T>::values) return false;                            \
+    embed_kernel<quant::T><<<n_tok, kThreads, 0, st(stream)>>>(tb, dim, ids, hc, h);   \
+    break;
+    OPS_EMBED_TYPES(CASE)
+#undef CASE
     default: return false;
   }
   return ok();

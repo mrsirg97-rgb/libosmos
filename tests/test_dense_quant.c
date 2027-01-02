@@ -36,19 +36,23 @@ int main(void)
   CHECK(osmos_dq_takes_sensitive(OSMOS_DQ_Q8));
   CHECK(!osmos_dq_takes_sensitive(OSMOS_DQ_Q5K));
   CHECK(osmos_dq_target_type(OSMOS_DQ_Q8, QTYPE_BF16, 256, 256) == QTYPE_Q8_0);
+  CHECK(osmos_dq_target_type(OSMOS_DQ_Q8, QTYPE_F16, 256, 256) == QTYPE_Q8_0);
   CHECK(osmos_dq_target_type(OSMOS_DQ_Q8, QTYPE_F32, 32, 64) == QTYPE_Q8_0);
   CHECK(osmos_dq_target_type(OSMOS_DQ_Q8, QTYPE_Q8_0, 256, 256) == 0);
   CHECK(osmos_dq_target_type(OSMOS_DQ_Q8, QTYPE_MXFP8, 256, 256) == 0);
   CHECK(osmos_dq_target_type(OSMOS_DQ_Q8, QTYPE_Q4_K, 256, 256) == 0);
 
   CHECK(osmos_dq_target_type(OSMOS_DQ_Q5K, QTYPE_BF16, 256, 256) == OSMOS_DQ_TYPE_Q5_KR);
+  CHECK(osmos_dq_target_type(OSMOS_DQ_Q5K, QTYPE_F16, 256, 256) == OSMOS_DQ_TYPE_Q5_KR);
   CHECK(osmos_dq_target_type(OSMOS_DQ_Q5K, QTYPE_Q8_0, 64, 512) == OSMOS_DQ_TYPE_Q5_KR);
   CHECK(osmos_dq_target_type(OSMOS_DQ_Q5K, QTYPE_Q6_K, 16, 256) == OSMOS_DQ_TYPE_Q5_KR);
   CHECK(osmos_dq_target_type(OSMOS_DQ_Q5K, QTYPE_MXFP8, 32, 256) == OSMOS_DQ_TYPE_Q5_KR);
   CHECK(osmos_dq_target_type(OSMOS_DQ_Q5K, QTYPE_FP8_128, 32, 256) == OSMOS_DQ_TYPE_Q5_KR);
-  /* Non-256 cols or non-16 rows: BF16 falls back to Q8_0, Q8_0 stays untouched */
+  /* Non-256 cols or non-16 rows: BF16/F16 fall back to Q8_0, Q8_0 stays untouched */
   CHECK(osmos_dq_target_type(OSMOS_DQ_Q5K, QTYPE_BF16, 12, 256) == QTYPE_Q8_0);
   CHECK(osmos_dq_target_type(OSMOS_DQ_Q5K, QTYPE_BF16, 32, 128) == QTYPE_Q8_0);
+  CHECK(osmos_dq_target_type(OSMOS_DQ_Q5K, QTYPE_F16, 12, 256) == QTYPE_Q8_0);
+  CHECK(osmos_dq_target_type(OSMOS_DQ_Q5K, QTYPE_F16, 32, 128) == QTYPE_Q8_0);
   CHECK(osmos_dq_target_type(OSMOS_DQ_Q5K, QTYPE_Q8_0, 12, 256) == 0);
   CHECK(osmos_dq_target_type(OSMOS_DQ_Q5K, QTYPE_Q5_K, 256, 256) == 0);
   CHECK(osmos_dq_target_type(OSMOS_DQ_Q5K, QTYPE_Q4_K, 256, 256) == 0);

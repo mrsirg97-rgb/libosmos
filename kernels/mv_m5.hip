@@ -22,6 +22,7 @@ constexpr Tune tune(quant::Type t, int nt) {
     case quant::kQ5_K: return (osmos_cuda && nt == 8) ? Tune{1, 1} : Tune{2, 1};
     case quant::kQ5_KR: return {2, 1};
     case quant::kQ8_0: return nt > 4 ? Tune{2, 1} : Tune{1, 1};
+    case quant::kF16:
     case quant::kBF16:
     case quant::kBF16R: return nt == 1 ? Tune{1, 4} : nt <= 4 ? Tune{1, 2} : Tune{1, 1};
     case quant::kQ4_0: return {2, 2};
@@ -209,8 +210,8 @@ bool by_tokens(const void* w, uint32_t rows, uint32_t cols, const float* x, uint
 }  // namespace
 
 extern "C" bool mv_strided_crelu2_ok(uint32_t type) {
-  return type == quant::kBF16 || type == quant::kBF16R || type == quant::kQ8_0 || type == quant::kQ5_KR ||
-         type == quant::kQ5_K || type == quant::kMXFP8 || type == quant::kQ4_0;
+  return type == quant::kF16 || type == quant::kBF16 || type == quant::kBF16R || type == quant::kQ8_0 ||
+         type == quant::kQ5_KR || type == quant::kQ5_K || type == quant::kMXFP8 || type == quant::kQ4_0;
 }
 
 extern "C" bool mv_strided_crelu2(uint32_t type, const void* w, uint32_t rows, uint32_t cols, const float* x,
@@ -222,6 +223,7 @@ extern "C" bool mv_strided_crelu2(uint32_t type, const void* w, uint32_t rows, u
   const mv::Crelu2Out out = {y, y_stride, clamp_scale, 1.0f / clamp_scale};
   const hipStream_t s = (hipStream_t) stream;
   switch (type) {
+    case quant::kF16: return by_tokens<quant::kF16>(w, rows, cols, x, x_stride, n_tok, out, s);
     case quant::kBF16: return by_tokens<quant::kBF16>(w, rows, cols, x, x_stride, n_tok, out, s);
     case quant::kBF16R: return by_tokens<quant::kBF16R>(w, rows, cols, x, x_stride, n_tok, out, s);
     case quant::kQ8_0: return by_tokens<quant::kQ8_0>(w, rows, cols, x, x_stride, n_tok, out, s);

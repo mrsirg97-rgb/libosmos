@@ -409,15 +409,17 @@ static bool gpu_quant_rows(OsmosLedger *l, uint32_t type, const void *src, uint6
   void *q = NULL;
   float *tmp = NULL;
   bool ok = ledger_malloc(l, &q, (uint64_t)V * rb) == hipSuccess &&
-            ledger_malloc(l, (void **)&tmp, (uint64_t)chunk * D * sizeof(float)) == hipSuccess;
+            (type == QTYPE_F32 || ledger_malloc(l, (void **)&tmp, (uint64_t)chunk * D * sizeof(float)) == hipSuccess);
   for (uint32_t r = 0; ok && r < V; r += chunk)
   {
     const uint32_t m = V - r < chunk ? V - r : chunk;
     uint8_t *dst = (uint8_t *)q + (uint64_t)r * rb;
     const uint8_t *from = (const uint8_t *)src + (uint64_t)r * row_bytes;
-    ok = (type == QUANT_BF16R ? quant_dequant_bf16r(from, m, D, tmp, NULL)
-                              : quant_dequant(type, from, (uint64_t)m * D, tmp, NULL)) &&
-         (q4 ? quant_pack_q4_0(tmp, (uint64_t)m * D, dst, NULL) : q4x_kv_put(tmp, NULL, m, D, dst, NULL, NULL));
+    const float *src_f32 = (type == QTYPE_F32) ? (const float *)from : tmp;
+    ok = (type == QTYPE_F32 ? true
+                            : (type == QUANT_BF16R ? quant_dequant_bf16r(from, m, D, tmp, NULL)
+                                                   : quant_dequant(type, from, (uint64_t)m * D, tmp, NULL))) &&
+         (q4 ? quant_pack_q4_0(src_f32, (uint64_t)m * D, dst, NULL) : q4x_kv_put(src_f32, NULL, m, D, dst, NULL, NULL));
   }
   if (hipDeviceSynchronize() != hipSuccess)
     ok = false;

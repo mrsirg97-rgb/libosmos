@@ -36,6 +36,17 @@ constexpr float kLim = 10.0f;     // a swiglu clamp: any finite one
 
 static int failures;
 
+static float bf16_round_host(float x) {
+  uint32_t u = 0;
+  std::memcpy(&u, &x, 4);
+  if ((u & 0x7fffffffu) > 0x7f800000u) return x;
+  u += 0x7fffu + ((u >> 16) & 1u);
+  u &= 0xffff0000u;
+  float y = 0.0f;
+  std::memcpy(&y, &u, 4);
+  return y;
+}
+
 static void agree(bool took, uint32_t id, uint32_t path, const char* what) {
   const bool named = qtype_paths(id) & path;
   if (took && hipDeviceSynchronize() != hipSuccess) {
@@ -117,7 +128,8 @@ int main() {
           "q8_group_tok");
     agree(q8_gate_up(id, wtab, wtab, cnt, xrow, nullptr, nullptr, 1, 1, kRows, kCols, q, d, scale, kLim, h, kRows, nullptr), id,
           QTYPE_Q8, "q8_gate_up");
-    agree(ops_embed(id, w, kCols, ids, 1, kHc, h, nullptr), id, QTYPE_EMBED, "ops_embed");
+    const bool took_embed = ops_embed(id, w, kCols, ids, 1, kHc, h, nullptr);
+    agree(took_embed, id, QTYPE_EMBED, "ops_embed");
     const QTypeInfo* ti = qtype_info(id);
     const uint64_t rb = ti && (kCols % ti->values == 0) ? (uint64_t) (kCols / ti->values) * ti->bytes : kCols;
     const bool want_rows = id < 64 && ((1ull << id) & Q4X_ROWS_TYPES) != 0;
@@ -128,7 +140,10 @@ int main() {
                    want_rows ? "names it" : "does not");
       failures++;
     } else if (took_rows) {
-      CHECK(quant_dequant(id, wpat + rb, kCols, dec, nullptr));
+      if (id == QTYPE_F32)
+        CHECK(hipMemcpy(dec, wpat + rb, kCols * sizeof(float), hipMemcpyDeviceToDevice) == hipSuccess);
+      else
+        CHECK(quant_dequant(id, wpat + rb, kCols, dec, nullptr));
       CHECK(hipDeviceSynchronize() == hipSuccess);
       std::vector<float> a(kCols), b(kCols);
       CHECK(hipMemcpy(a.data(), rdec, kCols * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess);
@@ -136,6 +151,25 @@ int main() {
       if (std::memcmp(a.data(), b.data(), kCols * sizeof(float)) != 0) {
         std::fprintf(stderr, "  type %u (%s): q4x_rows differs from quant_dequant\n", id, ti->name);
         failures++;
+      }
+      if (took_embed) {
+        CHECK(ops_embed(id, wpat, kCols, rid1, 1, kHc, h, nullptr));
+        CHECK(hipDeviceSynchronize() == hipSuccess);
+        std::vector<float> eh((size_t) kHc * kCols);
+        CHECK(hipMemcpy(eh.data(), h, eh.size() * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess);
+        bool embed_bad = false;
+        for (uint32_t s = 0; !embed_bad && s < kHc; s++)
+          for (uint32_t c = 0; c < kCols; c++) {
+            const float want = bf16_round_host(b[c]);
+            if (std::memcmp(&eh[(size_t) s * kCols + c], &want, 4) != 0) {
+              embed_bad = true;
+              break;
+            }
+          }
+        if (embed_bad) {
+          std::fprintf(stderr, "  type %u (%s): ops_embed differs from bf16_round(quant_dequant)\n", id, ti->name);
+          failures++;
+        }
       }
     }
   }

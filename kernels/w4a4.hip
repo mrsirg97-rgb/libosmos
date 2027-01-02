@@ -2364,6 +2364,7 @@ bool w4a4_takes(uint32_t src_type, uint32_t rows, uint32_t cols) {
 bool w4a4_repack(uint32_t src_type, const void* src, uint32_t rows, uint32_t cols, void* dst, void* stream) {
   if (!src || !dst || src == dst || !a16(dst) || !w4a4_takes(src_type, rows, cols)) return false;
   switch (src_type) {
+    case QTYPE_F16:     return launch_repack<quant::kF16>(src, rows, cols, dst, stream);
     case QTYPE_BF16:    return launch_repack<quant::kBF16>(src, rows, cols, dst, stream);
     case QTYPE_Q8_0:    return launch_repack<quant::kQ8_0>(src, rows, cols, dst, stream);
     case QTYPE_Q4_0:    return launch_repack<quant::kQ4_0>(src, rows, cols, dst, stream);

@@ -559,6 +559,21 @@ template <> __device__ inline h8 decode_h<kBF16>(const uint8_t* b, int k) {
 }
 template <> __device__ inline h8 decode_h<kBF16R>(const uint8_t* b, int k) { return decode_h<kBF16>(b, k); }
 
+// F16 as f16: direct 128-bit coalesced load (native IEEE-754 binary16, zero conversion)
+template <> __device__ inline h8 decode_h<kF16>(const uint8_t* b, int k) {
+  const uint8_t* p = b + 16 * k;
+  if (((uintptr_t) p & 15u) == 0u) {
+#if defined(__CUDACC__)
+    return __builtin_bit_cast(h8, __ldg((const uint4*) p));
+#else
+    return __builtin_bit_cast(h8, *(const uint4*) p);
+#endif
+  }
+  uint4 w;
+  __builtin_memcpy(&w, p, sizeof w);
+  return __builtin_bit_cast(h8, w);
+}
+
 // Q5_K as f16, decode<kQ5_K>'s bits with fewer operations: (d sc) q exact in F32 (11-bit f16 x 6-bit scale x 5-bit
 // code = 22 bits <= 24), so one fma rounds identically to mul + fsub; branchless scale unpack matching decode_h<kQ4_K>
 template <> __device__ inline h8 decode_h<kQ5_K>(const uint8_t* b, int k) {
@@ -1532,6 +1547,10 @@ __device__ __attribute__((always_inline)) inline void decode_hn(const uint8_t* b
     for (int i = 0; i < N; i++) raw[i] = *(const uint4*) (b + 16 * (k + i));
 #pragma unroll
     for (int i = 0; i < N; i++) out[i] = decode_h<kBF16>((const uint8_t*) &raw[i], 0);
+  } else if constexpr (T == kF16 && N > 1) {
+    static_assert(N == 2 || N == 4, "contiguous F16 run within one aligned slab");
+#pragma unroll
+    for (int i = 0; i < N; i++) out[i] = decode_h<kF16>(b, k + i);
   } else {
     #pragma unroll
     for (int i = 0; i < N; i++) out[i] = decode_h<T>(b, k + i);

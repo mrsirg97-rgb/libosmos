@@ -394,6 +394,31 @@ static void check_synthetic_and_overlay(void)
     assert(fw->mtp.moe.sc_norm == NULL && fw->layer[0].moe.sc_norm != NULL);
     assert(m5_geo_kernels_ok(&fw->geo, err));
     m5_weights_destroy(fw);
+
+    /* F16 norms, F16 dense weights, and F16/Q4_0 embeddings are accepted */
+    GgufTensor *emb = (GgufTensor *)gguf_tensor(fg, "token_embd.weight");
+    GgufTensor *onorm = (GgufTensor *)gguf_tensor(fg, "output_norm.weight");
+    GgufTensor *anorm = (GgufTensor *)gguf_tensor(fg, "blk.0.attn_norm.weight");
+    GgufTensor *up = (GgufTensor *)gguf_tensor(fg, "blk.0.ffn_up_shexp.weight");
+    assert(emb && onorm && anorm && up);
+    emb->type = QTYPE_F16;
+    onorm->type = QTYPE_F16;
+    anorm->type = QTYPE_F16;
+    up->type = QTYPE_F16;
+    fw = m5_weights_create(fg, err);
+    if (!fw)
+      fprintf(stderr, "F16 m5_weights_create failed: %s\n", err);
+    assert(fw != NULL);
+    m5_weights_destroy(fw);
+
+    emb->type = QTYPE_Q4_0;
+    emb->bytes = gguf_bytes(QTYPE_Q4_0, emb->dims[0] * emb->dims[1]);
+    fw = m5_weights_create(fg, err);
+    if (!fw)
+      fprintf(stderr, "Q4_0 embed m5_weights_create failed: %s\n", err);
+    assert(fw != NULL);
+    m5_weights_destroy(fw);
+
     gguf_destroy(fg);
   }
 

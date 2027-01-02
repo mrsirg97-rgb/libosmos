@@ -438,7 +438,7 @@ bool launch_pack_q5k(const void* src, uint32_t rows, uint32_t cols, const float*
   return hipGetLastError() == hipSuccess;
 }
 
-#define PACK_SRC_TYPES(X) X(kF32) X(kBF16) X(kMXFP8) X(kFP8_128) X(kF8_E4M3) X(kQ8_0) X(kQ6_K)
+#define PACK_SRC_TYPES(X) X(kF32) X(kF16) X(kBF16) X(kMXFP8) X(kFP8_128) X(kF8_E4M3) X(kQ8_0) X(kQ6_K)
 
 }  // namespace
 

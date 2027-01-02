@@ -265,8 +265,8 @@ static bool head_q8(Lfm3Forward *f, char *err)
       return true;
     }
   }
-  if (t->type == QTYPE_Q8_0)
-    return f->head = lfm3_dev(f, t), f->head_type = QTYPE_Q8_0, true;
+  if (t->type != QTYPE_BF16 && t->type != QTYPE_F16 && t->type != QTYPE_F32)
+    return f->head = lfm3_dev(f, t), f->head_type = t->type, true;
   if (!gpu_q8_rows(f->ledger, t->type, lfm3_dev(f, t), t->bytes / V, V, D, &f->head_q8))
     return gpu_fail_alloc(f->ledger, err, "the head's Q8_0 not made (GPU memory, or a launch)");
   const uint64_t q8_bytes = (uint64_t)V * q4x_kv_row_bytes(D);
