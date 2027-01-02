@@ -21,6 +21,9 @@ const char kApiUsage[] =
     "            [--engine <osmos-serve>] [--ctx N|Nk|Nm] [--kv-tokens N|Nk|Nm|auto | --kv-gb GiB]\n"
     "            [--max-body-mb 1..128] [--api-key <key>] [--allow-origin <origin>]...\n"
     "            [--allow-host <host[:port]>]... [--keepalive-ms N] [--no-cache-prompt] [--check]\n"
+    "  osmos-api --model <first.gguf> [--engram <gguf>] [--stream-ngram] [--drafter <inline|gguf>]\n"
+    "            [--overlay <gguf>] [--vision <mmproj>] [--parallel 1..64] [--q8-dense | --q5k-dense]\n"
+    "            [--int4 | --int4-dense] [--kv-q8 | --kv-q4] [--served-name <id>] [server flags above]\n"
     "  osmos-api --tokenize --model <first shard>\n"
     "  osmos-api --version | --help | -h\n";
 
@@ -79,6 +82,19 @@ static void scrub_str(char *p)
     api_scrub(p, strlen(p));
 }
 
+static bool has_model_companion(const ConfigModelOpts *m)
+{
+  return m->engram || m->drafter || m->overlay || m->vision || m->parallel_arg || m->served_name || m->stream_ngram ||
+         m->q8_dense || m->q5k_dense || m->int4 || m->int4_dense || m->kv_q8 || m->kv_q4;
+}
+
+ConfigModelOpts cli_model_opts(const ApiCli *cli)
+{
+  ConfigModelOpts o = cli->model_opts;
+  o.model = cli->model_path;
+  return o;
+}
+
 bool cli_parse(int argc, char **argv, ApiCli *out)
 {
   memset(out, 0, sizeof *out);
@@ -100,10 +116,36 @@ bool cli_parse(int argc, char **argv, ApiCli *out)
       out->want_check = true;
     else if (!strcmp(a, "--no-cache-prompt"))
       out->no_cache_prompt = true;
+    else if (!strcmp(a, "--stream-ngram"))
+      out->model_opts.stream_ngram = true;
+    else if (!strcmp(a, "--q8-dense"))
+      out->model_opts.q8_dense = true;
+    else if (!strcmp(a, "--q5k-dense"))
+      out->model_opts.q5k_dense = true;
+    else if (!strcmp(a, "--int4"))
+      out->model_opts.int4 = true;
+    else if (!strcmp(a, "--int4-dense"))
+      out->model_opts.int4_dense = true;
+    else if (!strcmp(a, "--kv-q8"))
+      out->model_opts.kv_q8 = true;
+    else if (!strcmp(a, "--kv-q4"))
+      out->model_opts.kv_q4 = true;
     else if ((m = match_opt(argc, argv, &i, "--config", &v, NULL)) != 0)
       out->cfg_path = v;
     else if ((m = match_opt(argc, argv, &i, "--model", &v, NULL)) != 0)
       out->model_path = v;
+    else if ((m = match_opt(argc, argv, &i, "--engram", &v, NULL)) != 0)
+      out->model_opts.engram = v;
+    else if ((m = match_opt(argc, argv, &i, "--drafter", &v, NULL)) != 0)
+      out->model_opts.drafter = v;
+    else if ((m = match_opt(argc, argv, &i, "--overlay", &v, NULL)) != 0)
+      out->model_opts.overlay = v;
+    else if ((m = match_opt(argc, argv, &i, "--vision", &v, NULL)) != 0)
+      out->model_opts.vision = v;
+    else if ((m = match_opt(argc, argv, &i, "--parallel", &v, NULL)) != 0)
+      out->model_opts.parallel_arg = v;
+    else if ((m = match_opt(argc, argv, &i, "--served-name", &v, NULL)) != 0)
+      out->model_opts.served_name = v;
     else if ((m = match_opt(argc, argv, &i, "--engine", &v, NULL)) != 0)
       out->engine_arg = v;
     else if ((m = match_opt(argc, argv, &i, "--host", &v, NULL)) != 0)
@@ -184,6 +226,22 @@ bool cli_parse(int argc, char **argv, ApiCli *out)
   /* scrub secret from argv (/proc/<pid>/cmdline) and environment (not inherited by osmos-serve) */
   scrub_str(key_argv_mut);
   unsetenv("OSMOS_API_KEY");
+  if (!out->want_help && !out->want_version)
+  {
+    if (out->cfg_path && out->model_path)
+      return api_scrub(out->api_key, sizeof out->api_key), cli_die("--config and --model cannot both be given"), false;
+    if (has_model_companion(&out->model_opts))
+    {
+      api_scrub(out->api_key, sizeof out->api_key);
+      if (out->cfg_path)
+        return cli_die("model flags (--engram, --drafter, --parallel, ...) apply to --model only (set them in osmos.json with --config)"),
+               false;
+      if (out->want_tokenize)
+        return cli_die("--tokenize takes --model <first shard> only"), false;
+      if (!out->model_path)
+        return cli_die("model flags require --model <first shard>"), false;
+    }
+  }
   return true;
 }
 

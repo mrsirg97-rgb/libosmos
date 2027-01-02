@@ -132,6 +132,20 @@ Aliases: `osmos1.7b` / `vibes1.7b` → `osmos1.7b-q8`, `qwen4-35b-a3b` → `qwen
 
 Nemotron-Labs-Cascade-3-30B-A3B (Mamba-2, attention and MoE; 18.9 GB) runs on Strix Halo from its own engine process, experimental and not an installer pack: [tools/cascade3](tools/cascade3/README.md). It decodes at 62 tok/s without a drafter (140W and 70W) and reads a cold prompt of 4K / 32K / 131K tokens at 2,855 / 2,619 / 1,882 tok/s at 140W and 2,294 / 2,029 / 1,334 at 70W (v0.40.0, ROCm 10.1), one conversation at a time. For coding and several agents, `qwen4-35b-a3b-q4` is the better pick.
 
+#### Bring your own GGUF
+
+You don't need an installer pack or an `osmos.json` to run your own GGUF. Point `osmos-api` directly at the first shard:
+
+```sh
+./bin/osmos-api --model /path/to/model-00001-of-00004.gguf --check
+./bin/osmos-api --model /path/to/model-00001-of-00004.gguf --parallel 4 --q8-dense
+```
+
+Direct `--model` serving reads the architecture and context length from the GGUF header, turns off disk slots (`--no-slots`) so it never writes into your model directory, and accepts `--ctx`, `--engram`, `--stream-ngram`, `--drafter <inline|gguf>`, `--overlay`, `--vision <mmproj>`, `--parallel`, `--q8-dense`/`--q5k-dense`, `--int4`/`--int4-dense`, `--kv-q8`/`--kv-q4`, and `--served-name`. For disk slots, adapters, recurrence, or multi-GPU splits, write a 3-line `osmos.json` (`{"pack": "...", "model": "...", "max_context": 131072}`).
+
+- **Supported architectures (`general.architecture`):** libosmos ships hand-written kernels for 8 families — `deepseek41`, `qwen4exp`, `lfm3`, `minicpm5_moe`, `inkling2` (`inkling2_loop`), `hy_v4_flash`, `mistral5`, and `muse-glimmer` — plus standalone `nemotron_h_moe` (Cascade 3). Generic GGUFs such as `llama` or `qwen2` are refused loudly with the supported list.
+- **Supported quantization types:** `F32`, `F16`, `BF16`, `Q8_0`, `Q6_K`, `Q5_K`, `Q5_1`, `Q4_K`, `Q4_1`, `Q4_0`, `Q3_K`, `Q2_K`, `Q2_0`, `IQ4_NL`, `IQ4_XS`, `IQ3_S`, `IQ3_XXS`, `IQ2_S`, `IQ2_XS`, `IQ2_XXS`, `IQ1_S`, `IQ1_M`, `MXFP4`, `MXFP8`, `NVFP4`, `FP8_128`, `Q4_128`, and `F8_E4M3` (`Q5_0` is not supported; embeddings accept every self-contained quant above).
+
 #### NPU
 
 `--npu` splits part of the matrix work between the GPU and the NPU. It is opt-in.
@@ -168,6 +182,11 @@ Restart or sanity-check an installed pack anytime with `./bin/osmos-api --config
 | Flag | Description |
 | --- | --- |
 | `--config <dir\|osmos.json>` | Pack directory (auto-resolves `osmos.json`) or config path |
+| `--model <first.gguf>` | Serve a supported GGUF directly without `osmos.json` (defaults `--no-slots`; mutually exclusive with `--config`) |
+| `--engram <gguf>` / `--stream-ngram` | Companion `--model` flags for external Engram table and NVMe streaming |
+| `--drafter <inline\|gguf>` / `--overlay <gguf>` / `--vision <mmproj>` | Companion `--model` flags for speculative drafting, weight overlay, and vision projector |
+| `--parallel <1..64>` / `--served-name <id>` | Companion `--model` flags for concurrent lanes and custom `/v1/models` ID |
+| `--q8-dense` \| `--q5k-dense`, `--int4` \| `--int4-dense`, `--kv-q8` \| `--kv-q4` | Companion `--model` flags for on-the-fly dense quantization, W4A4, and quantized KV |
 | `--host <addr\|localhost>` | Bind address (`127.0.0.1` default, `localhost`, IPv4, `::1`, `::`) |
 | `--port <0..65535>` / `--port-file <path>` | TCP port (`8091` default; `0` picks a free port and writes it to `--port-file`) |
 | `--ctx <N\|Nk\|Nm>` | Override `max_context` (`4096`..`1048576`, e.g. `64k`, `512k`, `1m`) |

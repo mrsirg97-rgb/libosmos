@@ -77,6 +77,25 @@ typedef struct Config
   char eng[PATH_MAX];
 } Config;
 
+typedef struct ConfigModelOpts
+{
+  const char *model;
+  const char *engram;
+  const char *drafter;
+  const char *overlay;
+  const char *vision;
+  const char *parallel_arg;
+  const char *served_name;
+  bool stream_ngram;
+  bool q8_dense;
+  bool q5k_dense;
+  bool int4;
+  bool int4_dense;
+  bool kv_q8;
+  bool kv_q4;
+} ConfigModelOpts;
+
 bool config_read(const char *path, Config *c, char err[OSMOS_ERR]);
+bool config_from_model(const ConfigModelOpts *opts, Config *c, char err[OSMOS_ERR]);
 bool config_argv(Config *c, const char *engine, int eos, int eos2, const char *answer_after,
                  char *argv[CONFIG_ARGS_MAX], char err[OSMOS_ERR]);
