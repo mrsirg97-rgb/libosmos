@@ -15,6 +15,7 @@ bool config_key_has_nul(const Json *obj, size_t i, char *err);
 
 bool config_slots(Config *c, const char *cfg_dir, const Json *v, char *err);
 bool config_recur(Config *c, const char *cfg_dir, const Json *v, char *err);
+bool config_set_served_name(Config *c, const char *s, size_t len, const char *what, char *err);
 bool config_served_name(Config *c, const Json *v, char *err);
 bool config_ignore_fields(Config *c, const Json *v, char *err);
 bool config_vision(Config *c, const char *cfg_dir, const Json *v, char *err);

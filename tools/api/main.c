@@ -215,7 +215,7 @@ int main(int argc, char **argv)
     rc = cli.model_path ? cli_tokenize(cli.model_path) : cli_die("usage: osmos-api --tokenize --model <first shard>");
     goto cleanup;
   }
-  if (!cli.cfg_path)
+  if (!cli.cfg_path && !cli.model_path)
   {
     fputs(kApiUsage, stderr), rc = 1;
     goto cleanup;
@@ -233,10 +233,22 @@ int main(int argc, char **argv)
   snprintf(engine, sizeof engine, "%.*s/osmos-serve", slash ? (int)(slash - self) : 1, slash ? self : ".");
   const char *eng_bin = cli.engine_arg ? cli.engine_arg : engine;
   Config c;
-  if (!config_read(cli.cfg_path, &c, err))
+  if (cli.cfg_path)
   {
-    rc = cli_die(err);
-    goto cleanup;
+    if (!config_read(cli.cfg_path, &c, err))
+    {
+      rc = cli_die(err);
+      goto cleanup;
+    }
+  }
+  else
+  {
+    const ConfigModelOpts mopts = cli_model_opts(&cli);
+    if (!config_from_model(&mopts, &c, err))
+    {
+      rc = cli_die(err);
+      goto cleanup;
+    }
   }
   init_model_meta(&api, &c);
   if (!apply_cli_overrides(&cli, &c, &api))

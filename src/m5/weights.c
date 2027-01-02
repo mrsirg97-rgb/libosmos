@@ -12,7 +12,7 @@
 /* Mistral 5 GGUF tensor claiming and expert-unit slicing (osmos/m5/weights.h) */
 
 #define TY(name) (1ull << QTYPE_##name)
-#define NORM_TY (TY(F32) | TY(BF16))
+#define NORM_TY (TY(F32) | TY(F16) | TY(BF16))
 #define F32_TY TY(F32)
 #define MAT_PATH QTYPE_MV
 #define EXP_PATH QTYPE_MV_TOK

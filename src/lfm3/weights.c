@@ -108,12 +108,11 @@ Lfm3Weights *lfm3_weights_create(const Gguf *model, char err[OSMOS_ERR])
   {
     const GgufTensor *e = gguf_tensor(model, "token_embd.weight");
     const uint64_t edims[2] = {D, 1};
-    const uint64_t emask = (1ull << QTYPE_BF16) | (1ull << QTYPE_Q8_0);
     if (!e)
       ok = osmos_fail(err, "token_embd.weight: not in the model");
     else if (e->n_dims == 2 && e->dims[1] > INT_MAX)
       ok = osmos_fail(err, "token_embd.weight: invalid shape (expected %llu x [1..INT_MAX])", (unsigned long long)D);
-    else if (!gguf_check_tensor(e, "token_embd.weight", edims, 2, 1, "vocabulary is empty", 0u, emask, err))
+    else if (!gguf_check_tensor(e, "token_embd.weight", edims, 2, 1, "vocabulary is empty", QTYPE_EMBED, 0ull, err))
       ok = false;
     else
       g->n_vocab = (int)e->dims[1], w->embd = e, taken[e - model->tensors] = true;

@@ -53,20 +53,20 @@ uint32_t osmos_dq_target_type(OsmosDenseQuant mode, uint32_t src_type, uint64_t 
     return 0;
   if (mode == OSMOS_DQ_Q8)
   {
-    if ((src_type == QTYPE_F32 || src_type == QTYPE_BF16) && (cols % QTYPE_Q8_0_VALUES) == 0)
+    if ((src_type == QTYPE_F32 || src_type == QTYPE_F16 || src_type == QTYPE_BF16) && (cols % QTYPE_Q8_0_VALUES) == 0)
       return QTYPE_Q8_0;
     return 0;
   }
   if (mode == OSMOS_DQ_Q5K)
   {
-    const bool above_q5k = src_type == QTYPE_F32 || src_type == QTYPE_BF16 || src_type == QTYPE_MXFP8 ||
-                           src_type == QTYPE_FP8_128 || src_type == QTYPE_F8_E4M3 || src_type == QTYPE_Q8_0 ||
-                           src_type == QTYPE_Q6_K;
+    const bool above_q5k = src_type == QTYPE_F32 || src_type == QTYPE_F16 || src_type == QTYPE_BF16 ||
+                           src_type == QTYPE_MXFP8 || src_type == QTYPE_FP8_128 || src_type == QTYPE_F8_E4M3 ||
+                           src_type == QTYPE_Q8_0 || src_type == QTYPE_Q6_K;
     if (!above_q5k)
       return 0;
     if ((rows % 16u) == 0 && (cols % QTYPE_Q5_K_VALUES) == 0)
       return OSMOS_DQ_TYPE_Q5_KR;
-    if ((src_type == QTYPE_F32 || src_type == QTYPE_BF16) && (cols % QTYPE_Q8_0_VALUES) == 0)
+    if ((src_type == QTYPE_F32 || src_type == QTYPE_F16 || src_type == QTYPE_BF16) && (cols % QTYPE_Q8_0_VALUES) == 0)
       return QTYPE_Q8_0;
   }
   return 0;

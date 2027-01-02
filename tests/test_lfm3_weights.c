@@ -9,10 +9,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
+#define model gw_model
+#include "gguf_writer.h"
+#undef model
 #include "osmos/err.h"
 #include "osmos/lfm3/forward.h"
 #include "osmos/model/gguf.h"
+#include "osmos/model/qtype.h"
 
 #define Q4_0_FILE "Models/osmos1.7b/osmos1.7b-Q4_0.gguf"
 #define BF16_FILE "Models/osmos1.7b/osmos1.7b-BF16.gguf"
@@ -161,6 +166,113 @@ static void test_refusals(void)
   lfm3_weights_destroy(w);
 }
 
+static void test_synthetic_f16_and_embed(void)
+{
+  assert(mkdtemp(dir) != NULL);
+  const uint64_t D = 64, FF = 64, V = 64, H = 2, KV = 2, HD = LFM3_HEAD_DIM, TAPS = 4;
+  Buf kvs = {0};
+  int nk = 0;
+  /* minimal 1-layer attention LFM3 model with F16 matrices + variable embedding qtype */
+  str(&kvs, "general.architecture"), u32(&kvs, GGUF_STRING), str(&kvs, "lfm3"), nk++;
+  str(&kvs, "lfm3.block_count"), u32(&kvs, GGUF_UINT32), u32(&kvs, 1), nk++;
+  str(&kvs, "lfm3.embedding_length"), u32(&kvs, GGUF_UINT32), u32(&kvs, (uint32_t)D), nk++;
+  str(&kvs, "lfm3.feed_forward_length"), u32(&kvs, GGUF_UINT32), u32(&kvs, (uint32_t)FF), nk++;
+  str(&kvs, "lfm3.context_length"), u32(&kvs, GGUF_UINT32), u32(&kvs, 4096), nk++;
+  str(&kvs, "lfm3.attention.head_count"), u32(&kvs, GGUF_UINT32), u32(&kvs, (uint32_t)H), nk++;
+  str(&kvs, "lfm3.attention.key_length"), u32(&kvs, GGUF_UINT32), u32(&kvs, (uint32_t)HD), nk++;
+  str(&kvs, "lfm3.attention.value_length"), u32(&kvs, GGUF_UINT32), u32(&kvs, (uint32_t)HD), nk++;
+  str(&kvs, "lfm3.rope.dimension_count"), u32(&kvs, GGUF_UINT32), u32(&kvs, (uint32_t)HD), nk++;
+  str(&kvs, "lfm3.attention.head_count_kv"), u32(&kvs, GGUF_ARRAY), u32(&kvs, GGUF_UINT32), u64(&kvs, 1),
+      u32(&kvs, (uint32_t)KV), nk++;
+  str(&kvs, "lfm3.attention.sliding_window"), u32(&kvs, GGUF_UINT32), u32(&kvs, 256), nk++;
+  str(&kvs, "lfm3.attention.sliding_window_pattern"), u32(&kvs, GGUF_ARRAY), u32(&kvs, GGUF_BOOL), u64(&kvs, 1),
+      put(&kvs, (const uint8_t[]){0}, 1), nk++;
+  str(&kvs, "lfm3.shortconv.l_cache"), u32(&kvs, GGUF_UINT32), u32(&kvs, (uint32_t)TAPS), nk++;
+  uint32_t fbits = 0;
+  float fv = 1e-5f;
+  memcpy(&fbits, &fv, 4);
+  str(&kvs, "lfm3.attention.layer_norm_rms_epsilon"), u32(&kvs, GGUF_FLOAT32), u32(&kvs, fbits), nk++;
+  fv = 1e6f, memcpy(&fbits, &fv, 4);
+  str(&kvs, "lfm3.rope.freq_base"), u32(&kvs, GGUF_FLOAT32), u32(&kvs, fbits), nk++;
+  fv = 1e4f, memcpy(&fbits, &fv, 4);
+  str(&kvs, "lfm3.rope.freq_base_swa"), u32(&kvs, GGUF_FLOAT32), u32(&kvs, fbits), nk++;
+
+  Spec ts[20];
+  int nt = 0;
+#define ADD(nm, ty, nd, a, b)                                                                                          \
+  ts[nt++] = (Spec){nm, ty, nd, {a, b, 0, 0}, gguf_bytes(ty, (a) * ((nd) > 1 ? (b) : 1))}
+  ADD("token_embd.weight", QTYPE_F16, 2, D, V);
+  ADD("output_norm.weight", QTYPE_F32, 1, D, 0);
+  ADD("rope_freqs.weight", QTYPE_F32, 1, HD / 2, 0);
+  ADD("blk.0.attn_norm.weight", QTYPE_F32, 1, D, 0);
+  ADD("blk.0.post_attention_norm.weight", QTYPE_F32, 1, D, 0);
+  ADD("blk.0.ffn_norm.weight", QTYPE_F32, 1, D, 0);
+  ADD("blk.0.post_ffw_norm.weight", QTYPE_F32, 1, D, 0);
+  ADD("blk.0.ffn_gate.weight", QTYPE_F16, 2, D, FF);
+  ADD("blk.0.ffn_up.weight", QTYPE_F16, 2, D, FF);
+  ADD("blk.0.ffn_down.weight", QTYPE_F16, 2, FF, D);
+  ADD("blk.0.attn_q.weight", QTYPE_F16, 2, D, H * HD);
+  ADD("blk.0.attn_k.weight", QTYPE_F16, 2, D, KV * HD);
+  ADD("blk.0.attn_v.weight", QTYPE_F16, 2, D, KV * HD);
+  ADD("blk.0.attn_q_norm.weight", QTYPE_F32, 1, HD, 0);
+  ADD("blk.0.attn_k_norm.weight", QTYPE_F32, 1, HD, 0);
+  ADD("blk.0.attn_gate.weight", QTYPE_F16, 2, D, H);
+  ADD("blk.0.attn_output.weight", QTYPE_F16, 2, H * HD, D);
+#undef ADD
+
+  Buf b = gw_model(ts, nt, 32, 0, 0, &kvs, (uint64_t)nk);
+  char path[512];
+  snprintf(path, sizeof path, "%s", write_file("lfm3_synth.gguf", &b));
+  free(kvs.b), free(b.b);
+
+  char err[OSMOS_ERR] = "";
+  Gguf *g = gguf_create(path, err);
+  assert(g != NULL);
+  /* write valid rope_freqs = 1.0f into the backing file at rope_freqs.weight offset */
+  const GgufTensor *rf = gguf_tensor(g, "rope_freqs.weight");
+  assert(rf != NULL);
+  FILE *fp = fopen(path, "r+b");
+  assert(fp != NULL);
+  assert(fseek(fp, (long)rf->offset, SEEK_SET) == 0);
+  float ones[LFM3_HEAD_DIM / 2];
+  for (int i = 0; i < LFM3_HEAD_DIM / 2; i++)
+    ones[i] = 1.0f;
+  assert(fwrite(ones, sizeof ones, 1, fp) == 1);
+  fclose(fp);
+
+  /* F16 matrices + F16, Q4_0, Q6_K, F32 embeddings accepted via QTYPE_EMBED */
+  GgufTensor *emb = (GgufTensor *)gguf_tensor(g, "token_embd.weight");
+  assert(emb != NULL);
+  const uint32_t ok_types[] = {QTYPE_F16, QTYPE_Q4_0, QTYPE_F32, QTYPE_IQ4_NL, QTYPE_BF16, QTYPE_Q8_0};
+  for (size_t i = 0; i < sizeof ok_types / sizeof *ok_types; i++)
+  {
+    emb->type = ok_types[i];
+    emb->bytes = gguf_bytes(ok_types[i], D * V);
+    osmos_clear(err);
+    Lfm3Weights *w = lfm3_weights_create(g, err);
+    if (!w)
+    {
+      fprintf(stderr, "synthetic lfm3 embed type %u refused: %s\n", ok_types[i], err);
+      exit(1);
+    }
+    lfm3_weights_destroy(w);
+  }
+  /* Non-QTYPE_EMBED types (NVFP4, I32) refused on token_embd.weight */
+  const uint32_t bad_types[] = {QTYPE_NVFP4, QTYPE_I32};
+  for (size_t i = 0; i < sizeof bad_types / sizeof *bad_types; i++)
+  {
+    emb->type = bad_types[i];
+    emb->bytes = gguf_bytes(bad_types[i], D * V);
+    osmos_clear(err);
+    Lfm3Weights *w = lfm3_weights_create(g, err);
+    assert(w == NULL && err[0] != '\0');
+  }
+  gguf_destroy(g);
+  unlink(path);
+  rmdir(dir);
+  printf("  synthetic lfm3 F16 matrices + QTYPE_EMBED (F16/Q4_0/F32/IQ4_NL/BF16/Q8_0) ok\n");
+}
+
 int main(void)
 {
   printf("[test_lfm3_weights] start\n");
@@ -173,6 +285,7 @@ int main(void)
     assert(!lfm3_weights_create(NULL, nerr) && nerr[0]);
     assert(!lfm3_weights_create(NULL, NULL));
   }
+  test_synthetic_f16_and_embed();
   model = open_file("OSMOS_TEST_LFM3", Q4_0_FILE);
   if (!model)
     return printf("[test_lfm3_weights] ok\n"), 0; /* a host test's skip: its runner takes 0 alone (test_ink2_weights') */

@@ -196,6 +196,7 @@ extern "C" bool quant_known(uint32_t type) { return qtype_paths(type) & QTYPE_DE
 extern "C" bool quant_dequant(uint32_t type, const void* src, uint64_t values, float* dst, void* stream) {
   const hipStream_t s = (hipStream_t) stream;
   switch (type) {
+    case quant::kF16: return launch<quant::kF16>(src, values, dst, s);
     case quant::kQ8_0: return launch<quant::kQ8_0>(src, values, dst, s);
     case quant::kQ5_K: return launch<quant::kQ5_K>(src, values, dst, s);
     case quant::kQ6_K: return launch<quant::kQ6_K>(src, values, dst, s);
@@ -231,7 +232,7 @@ extern "C" bool quant_dequant_f16(uint32_t type, const void* src, uint64_t value
   switch (type) {
 #define H(t) \
   case quant::t: return launch_h<quant::t>(src, values, dst, s);
-    H(kQ8_0) H(kQ5_K) H(kQ6_K) H(kIQ2_XXS) H(kIQ2_XS) H(kIQ4_NL) H(kIQ1_M) H(kBF16) H(kMXFP4) H(kMXFP8) H(kFP8_128) H(kQ4_128) H(kNVFP4) H(kIQ1_S) H(kIQ2_S)
+    H(kF16) H(kQ8_0) H(kQ5_K) H(kQ6_K) H(kIQ2_XXS) H(kIQ2_XS) H(kIQ4_NL) H(kIQ1_M) H(kBF16) H(kMXFP4) H(kMXFP8) H(kFP8_128) H(kQ4_128) H(kNVFP4) H(kIQ1_S) H(kIQ2_S)
     H(kIQ3_XXS) H(kIQ3_S) H(kIQ4_XS) H(kQ4_0) H(kQ4_1) H(kQ2_0) H(kQ2_K) H(kQ3_K) H(kQ4_K) H(kQ5_1) H(kF8_E4M3)
 #undef H
     default: return false;

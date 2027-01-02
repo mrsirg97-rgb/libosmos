@@ -261,10 +261,12 @@ typedef struct Q4xPick
 #define Q4X_FF_TILE 16      /* an expert's width in whole tiles of: q4x_moe's (mm's MM_TILE) */
 #define Q4X_EXPERTS_MAX 1024 /* routed experts at most: moe_tiles / q4x_route LDS limit */
 #define Q4X_USED_MAX 32      /* experts picked per token at most: q4x_route / wave_pick limit */
-/* the types q4x_rows decodes a row of (the n-gram table's and token_embd's) */
+/* the types q4x_rows decodes a row of (the n-gram table's and token_embd's; exact match to QTYPE_EMBED in qtype.h) */
 #define Q4X_ROWS_TYPES                                                                                                 \
-  ((1ull << 7) | (1ull << 8) | (1ull << 12) | (1ull << 13) | (1ull << 14) | (1ull << 20) | (1ull << 30) |              \
-   (1ull << 60)) /* Q5_1, Q8_0, Q4_K, Q5_K, Q6_K, IQ4_NL, BF16, FP8_128 */
+  ((1ull << 0) | (1ull << 1) | (1ull << 2) | (1ull << 3) | (1ull << 7) | (1ull << 8) | (1ull << 10) | (1ull << 11) |   \
+   (1ull << 12) | (1ull << 13) | (1ull << 14) | (1ull << 16) | (1ull << 17) | (1ull << 18) | (1ull << 19) |           \
+   (1ull << 20) | (1ull << 21) | (1ull << 22) | (1ull << 23) | (1ull << 29) | (1ull << 30) | (1ull << 39) |           \
+   (1ull << 42) | (1ull << 43) | (1ull << 60) | (1ull << 61))
 #define Q4X_IX_RUNS_MAX 16 /* q4x_ix_*_runs' most runs in one launch (chunked past it) */
 
 typedef struct Q4xIxQRun

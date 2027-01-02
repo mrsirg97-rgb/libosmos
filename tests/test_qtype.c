@@ -5,6 +5,7 @@
 
 #include "lane.h"
 #include "osmos/cpu/q8.h"
+#include "osmos/gpu/q4x_ops.h"
 #include "osmos/model/gguf.h"
 #include "osmos/model/qtype.h"
 
@@ -53,7 +54,13 @@ static void rows_and_ids(void)
        takes too (the GPU's alone: its own experts - DeepSeek's lane without its CPU half, the other families) */
     check(!(t->paths & QTYPE_CPU_Q8) || (t->paths & QTYPE_Q8), id, "an int8 expert the CPU's alone");
     check(!(t->paths & QTYPE_MV_TOK) || (t->paths & QTYPE_MV), id, "an expert's tokens without the matvec");
+    check(!(t->paths & QTYPE_EMBED) || ((t->paths & QTYPE_FILE) && (t->paths & QTYPE_MV)), id,
+          "an embedding type without file or matvec support");
+    check((id < 64 && ((1ull << id) & Q4X_ROWS_TYPES) != 0) == !!(t->paths & QTYPE_EMBED), id,
+          "Q4X_ROWS_TYPES disagrees with QTYPE_EMBED");
   }
+  check(qtype_paths(QTYPE_F16) == (QTYPE_FILE | QTYPE_DECODE | QTYPE_MV | QTYPE_MV_TOK | QTYPE_MM | QTYPE_EMBED),
+        QTYPE_F16, "QTYPE_F16 paths mismatch");
   check(qtype_info(UINT32_MAX) == NULL, UINT32_MAX, "a row for an id no file holds");
   for (uint32_t id = 0; id < ID_SWEEP; id++) /* each row found by its name, and only it */
     if (qtype_info(id))

@@ -3355,6 +3355,198 @@ static void test_cascade3_api_integration(void)
   printf("  Cascade 3 API integration (Anthropic effort, think_budget refusal, CFG fail-closed, /v1/models) ok\n");
 }
 
+static void write_min_gguf(const char *path, const char *arch, const char *ctx_key, uint32_t ctx_val)
+{
+  FILE *f = fopen(path, "wb");
+  CHECK(f != NULL);
+  const uint64_t n_kv = (arch ? 1u : 0u) + (ctx_key ? 1u : 0u);
+  CHECK(fwrite("GGUF", 1, 4, f) == 4);
+  put_u32(f, 3);
+  put_u64(f, 0);
+  put_u64(f, n_kv);
+  if (arch)
+    put_str(f, "general.architecture"), put_u32(f, GGUF_STRING), put_str(f, arch);
+  if (ctx_key)
+    put_str(f, ctx_key), put_u32(f, GGUF_UINT32), put_u32(f, ctx_val);
+  fclose(f);
+}
+
+static bool argv_has(char *const *argv, const char *flag, const char *val)
+{
+  for (int i = 0; argv[i]; i++)
+    if (!strcmp(argv[i], flag) && (!val || (argv[i + 1] && !strcmp(argv[i + 1], val))))
+      return true;
+  return false;
+}
+
+static void test_0430_byo_model_cli_and_config(void)
+{
+  /* 1. cli_parse accepts --model + all minimal companion flags (--flag val & --flag=val) */
+  {
+    char a0[] = "osmos-api", a1[] = "--model", a2[] = "/m.gguf", a3[] = "--engram", a4[] = "/e.gguf",
+         a5[] = "--stream-ngram", a6[] = "--drafter=inline", a7[] = "--overlay=/ov.gguf", a8[] = "--vision",
+         a9[] = "/v.mmproj", a10[] = "--parallel=4", a11[] = "--q8-dense", a12[] = "--kv-q8",
+         a13[] = "--served-name=my-model";
+    char *argv[] = {a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, NULL};
+    ApiCli cli;
+    CHECK(cli_parse(14, argv, &cli));
+    const ConfigModelOpts o = cli_model_opts(&cli);
+    CHECK(!strcmp(o.model, "/m.gguf") && !strcmp(o.engram, "/e.gguf") && o.stream_ngram);
+    CHECK(!strcmp(o.drafter, "inline") && !strcmp(o.overlay, "/ov.gguf") && !strcmp(o.vision, "/v.mmproj"));
+    CHECK(!strcmp(o.parallel_arg, "4") && o.q8_dense && !o.q5k_dense && o.kv_q8 && !o.kv_q4);
+    CHECK(!strcmp(o.served_name, "my-model"));
+  }
+  {
+    char a0[] = "osmos-api", a1[] = "--model=/m.gguf", a2[] = "--q5k-dense", a3[] = "--int4-dense", a4[] = "--kv-q4";
+    char *argv[] = {a0, a1, a2, a3, a4, NULL};
+    ApiCli cli;
+    CHECK(cli_parse(5, argv, &cli));
+    const ConfigModelOpts o = cli_model_opts(&cli);
+    CHECK(o.q5k_dense && o.int4_dense && !o.int4 && o.kv_q4);
+  }
+
+  /* 2. Adversarial cli_parse conflicts must fail closed AND scrub --api-key */
+  {
+    char a0[] = "osmos-api", a1[] = "--api-key", a2[] = "secret-conflict-1", a3[] = "--config", a4[] = "/dir",
+         a5[] = "--model", a6[] = "/m.gguf";
+    char *argv[] = {a0, a1, a2, a3, a4, a5, a6, NULL};
+    ApiCli cli;
+    CHECK(!cli_parse(7, argv, &cli));
+    CHECK(a2[0] == '\0');
+  }
+  {
+    char a0[] = "osmos-api", a1[] = "--api-key=secret-conflict-2", a2[] = "--config", a3[] = "/dir", a4[] = "--q8-dense";
+    char *argv[] = {a0, a1, a2, a3, a4, NULL};
+    ApiCli cli;
+    CHECK(!cli_parse(5, argv, &cli));
+    CHECK(!strcmp(a1, "--api-key="));
+  }
+  {
+    char a0[] = "osmos-api", a1[] = "--tokenize", a2[] = "--model", a3[] = "/m.gguf", a4[] = "--parallel", a5[] = "2";
+    char *argv[] = {a0, a1, a2, a3, a4, a5, NULL};
+    ApiCli cli;
+    CHECK(!cli_parse(6, argv, &cli));
+  }
+  {
+    char a0[] = "osmos-api", a1[] = "--int4";
+    char *argv[] = {a0, a1, NULL};
+    ApiCli cli;
+    CHECK(!cli_parse(2, argv, &cli));
+  }
+
+  /* 3. config_from_model on synthetic GGUFs across families, stem stripping, context clamping & companion flags */
+  char dir[] = "/tmp/osmos-api-model-XXXXXX";
+  CHECK(mkdtemp(dir) != NULL);
+  char p_q4[PATH_MAX], p_ds[PATH_MAX], p_lfm[PATH_MAX], p_lo[PATH_MAX], p_hi[PATH_MAX], p_c3[PATH_MAX],
+      p_bad[PATH_MAX], p_corrupt[PATH_MAX];
+  snprintf(p_q4, sizeof p_q4, "%s/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf", dir);
+  snprintf(p_ds, sizeof p_ds, "%s/ds4-test.gguf", dir);
+  snprintf(p_lfm, sizeof p_lfm, "%s/weird model (v1)!.gguf", dir);
+  snprintf(p_lo, sizeof p_lo, "%s/ctx_lo.gguf", dir);
+  snprintf(p_hi, sizeof p_hi, "%s/ctx_hi.gguf", dir);
+  snprintf(p_c3, sizeof p_c3, "%s/cascade3-30b.gguf", dir);
+  snprintf(p_bad, sizeof p_bad, "%s/llama-3.gguf", dir);
+  snprintf(p_corrupt, sizeof p_corrupt, "%s/corrupt.gguf", dir);
+
+  write_min_gguf(p_q4, "qwen4exp", "qwen4exp.context_length", 262144);
+  write_min_gguf(p_ds, "deepseek41", "deepseek41.rope.scaling.original_context_length", 16384);
+  write_min_gguf(p_lfm, "lfm3", NULL, 0);
+  write_min_gguf(p_lo, "lfm3", "lfm3.context_length", 2048);
+  write_min_gguf(p_hi, "lfm3", "lfm3.context_length", 2000000);
+  write_min_gguf(p_c3, "nemotron_h_moe", "nemotron_h_moe.context_length", 262144);
+  write_min_gguf(p_bad, "llama", "llama.context_length", 8192);
+  {
+    FILE *f = fopen(p_corrupt, "wb");
+    CHECK(f != NULL);
+    fputs("not-a-gguf", f);
+    fclose(f);
+  }
+
+  Config c;
+  char err[OSMOS_ERR] = "";
+  char *sargv[CONFIG_ARGS_MAX];
+
+  /* Qwen4 sharded stem + companion flags -> config_argv */
+  ConfigModelOpts opts = {.model = p_q4,
+                          .engram = "/engram.gguf",
+                          .drafter = "inline",
+                          .overlay = "/ov.gguf",
+                          .vision = "/mmproj.gguf",
+                          .parallel_arg = "4",
+                          .served_name = "custom-qwen4",
+                          .stream_ngram = true,
+                          .q8_dense = true,
+                          .kv_q8 = true};
+  CHECK(config_from_model(&opts, &c, err));
+  CHECK(!strcmp(c.pack, "Qwen4-35B-A3B-UD-Q4_K_M"));
+  CHECK(!strcmp(c.served_name, "custom-qwen4"));
+  CHECK(c.max_context == 262144u && c.parallel == 4u && c.slots_off && c.top_p == 1.0);
+  CHECK(c.dense_quant == OSMOS_DQ_Q8 && c.kv_q8 && c.stream_ngram && c.stream_ngram_set);
+  CHECK(config_argv(&c, "/bin/true", 1, -1, NULL, sargv, err));
+  CHECK(argv_has(sargv, "--model", p_q4) && argv_has(sargv, "--engram", "/engram.gguf"));
+  CHECK(argv_has(sargv, "--stream-ngram", NULL) && argv_has(sargv, "--dspark", "inline"));
+  CHECK(argv_has(sargv, "--overlay", "/ov.gguf") && argv_has(sargv, "--vision", "/mmproj.gguf"));
+  CHECK(argv_has(sargv, "--parallel", "4") && argv_has(sargv, "--q8-dense", NULL));
+  CHECK(argv_has(sargv, "--kv-q8", NULL) && argv_has(sargv, "--no-slots", NULL) && argv_has(sargv, "--budget", "auto"));
+
+  /* DeepSeek original_context_length fallback */
+  opts = (ConfigModelOpts){.model = p_ds, .q5k_dense = true, .int4 = true, .kv_q4 = true};
+  CHECK(config_from_model(&opts, &c, err));
+  CHECK(!strcmp(c.pack, "ds4-test") && c.max_context == 16384u && c.slots_off);
+  CHECK(c.dense_quant == OSMOS_DQ_Q5K && c.int4 && !c.int4_dense && c.kv_q4);
+
+  /* Missing context_length -> 32768 fallback; odd filename sanitized */
+  opts = (ConfigModelOpts){.model = p_lfm, .int4_dense = true};
+  CHECK(config_from_model(&opts, &c, err));
+  CHECK(!strcmp(c.pack, "weird-model-v1") && c.max_context == 32768u && c.parallel == 1u && c.slots_off);
+  CHECK(c.int4 && c.int4_dense);
+
+  /* Context clamping [4096, 1048576] */
+  opts = (ConfigModelOpts){.model = p_lo};
+  CHECK(config_from_model(&opts, &c, err) && c.max_context == 4096u);
+  opts = (ConfigModelOpts){.model = p_hi};
+  CHECK(config_from_model(&opts, &c, err) && c.max_context == 1048576u);
+
+  /* Cascade 3 leaves slots_off = false so main.c accepts it */
+  opts = (ConfigModelOpts){.model = p_c3};
+  CHECK(config_from_model(&opts, &c, err) && !c.slots_off && c.max_context == 262144u);
+
+  /* 4. Adversarial config_from_model refusals */
+  opts = (ConfigModelOpts){.model = p_bad};
+  osmos_clear(err);
+  CHECK(!config_from_model(&opts, &c, err));
+  CHECK(strstr(err, "llama") != NULL && strstr(err, "qwen4exp") != NULL && strstr(err, "mistral5") != NULL);
+
+  opts = (ConfigModelOpts){.model = p_corrupt};
+  CHECK(!config_from_model(&opts, &c, err));
+  opts = (ConfigModelOpts){.model = "/nonexistent/osmos/missing.gguf"};
+  CHECK(!config_from_model(&opts, &c, err));
+
+  opts = (ConfigModelOpts){.model = p_lfm, .q8_dense = true, .q5k_dense = true};
+  CHECK(!config_from_model(&opts, &c, err));
+  opts = (ConfigModelOpts){.model = p_lfm, .int4 = true, .int4_dense = true};
+  CHECK(!config_from_model(&opts, &c, err));
+  opts = (ConfigModelOpts){.model = p_lfm, .kv_q8 = true, .kv_q4 = true};
+  CHECK(!config_from_model(&opts, &c, err));
+
+  const char *bad_par[] = {"", "0", "65", "-1", "4x", " 2"};
+  for (size_t i = 0; i < sizeof bad_par / sizeof *bad_par; i++)
+  {
+    opts = (ConfigModelOpts){.model = p_lfm, .parallel_arg = bad_par[i]};
+    CHECK(!config_from_model(&opts, &c, err));
+  }
+  const char *bad_name[] = {"", "has space", "has\"quote", "has\\slash"};
+  for (size_t i = 0; i < sizeof bad_name / sizeof *bad_name; i++)
+  {
+    opts = (ConfigModelOpts){.model = p_lfm, .served_name = bad_name[i]};
+    CHECK(!config_from_model(&opts, &c, err));
+  }
+
+  unlink(p_q4), unlink(p_ds), unlink(p_lfm), unlink(p_lo), unlink(p_hi), unlink(p_c3), unlink(p_bad), unlink(p_corrupt);
+  rmdir(dir);
+  printf("  0.43.0 BYO-GGUF --model CLI, config_from_model & fail-closed checks ok\n");
+}
+
 int main(void)
 {
   printf("[test_api_safety] start\n");
@@ -3384,6 +3576,7 @@ int main(void)
   test_anthropic_api();
   test_0387_prefill_step_and_draft_metrics();
   test_cascade3_api_integration();
+  test_0430_byo_model_cli_and_config();
   printf("[test_api_safety] ok\n");
   return 0;
 }

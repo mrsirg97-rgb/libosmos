@@ -125,15 +125,23 @@ bool config_recur(Config *c, const char *cfg_dir, const Json *v, char *err)
   return c->recur[0] && c->recur_passes ? true : config_fail(err, "path and passes are needed", "recur");
 }
 
+bool config_set_served_name(Config *c, const char *s, size_t len, const char *what, char *err)
+{
+  if (!s || !len || len >= sizeof c->served_name || memchr(s, '\0', len))
+    return osmos_fail(err, "%s: a model id (1 to 127 characters)", what);
+  for (size_t i = 0; i < len; i++)
+    if (s[i] <= ' ' || s[i] > '~' || s[i] == '"' || s[i] == '\\')
+      return osmos_fail(err, "%s: a model id of printable ASCII, no space, quote or backslash", what);
+  memcpy(c->served_name, s, len);
+  c->served_name[len] = '\0';
+  return true;
+}
+
 bool config_served_name(Config *c, const Json *v, char *err)
 {
-  if (v->type != JSON_STRING || !v->len || v->len >= sizeof c->served_name || json_has_nul(v))
+  if (v->type != JSON_STRING)
     return config_fail(err, "a model id (1 to 127 characters)", "served_name");
-  for (size_t i = 0; i < v->len; i++)
-    if (v->s[i] <= ' ' || v->s[i] > '~' || v->s[i] == '"' || v->s[i] == '\\')
-      return config_fail(err, "a model id of printable ASCII, no space, quote or backslash", "served_name");
-  memcpy(c->served_name, v->s, v->len + 1);
-  return true;
+  return config_set_served_name(c, v->s, v->len, "osmos.json: served_name", err);
 }
 
 bool config_ignore_fields(Config *c, const Json *v, char *err)

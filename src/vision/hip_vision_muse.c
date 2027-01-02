@@ -15,9 +15,11 @@
 
 #define RUN(call, what) (ok = ok && ((call) || osmos_fail(err, "%s: not launched", what)))
 
+static bool is_fp16_type(uint32_t ty) { return ty == QTYPE_BF16 || ty == QTYPE_F16; }
+
 static uint32_t muse_down_cols(const OsmosVision *v, const GgufTensor *down_w)
 {
-  return down_w->type == QTYPE_BF16 ? v->ffp : v->s.n_ff;
+  return is_fp16_type(down_w->type) ? v->ffp : v->s.n_ff;
 }
 
 static bool check_mat(const GgufTensor *t, uint32_t rows, uint32_t cols, char *err)
@@ -53,7 +55,7 @@ uint64_t vision_muse_weight_bytes(const OsmosVision *v, const Mmproj *m)
   for (uint32_t i = 0; i < v->s.n_layer; i++)
   {
     const MmprojLayer *L = &m->layer[i];
-    const uint64_t down_b = L->down_w->type == QTYPE_BF16 && v->ffp != v->s.n_ff
+    const uint64_t down_b = is_fp16_type(L->down_w->type) && v->ffp != v->s.n_ff
                                 ? (uint64_t)v->s.n_embd * v->ffp * 2u
                                 : L->down_w->bytes;
     const uint64_t lay[] = {L->ln1_w->bytes, L->ln1_b->bytes, L->q_w->bytes,  L->q_b->bytes,  L->k_w->bytes,
@@ -86,7 +88,7 @@ bool vision_muse_upload(OsmosVision *v, const Mmproj *m, const int *fds, uint8_t
     d->q_type = s->q_w->type, d->k_type = s->k_w->type, d->v_type = s->v_w->type;
     d->out_type = s->out_w->type, d->up_type = s->up_w->type, d->down_type = s->down_w->type;
     d->down_cols = muse_down_cols(v, s->down_w);
-    const bool pad_down = s->down_w->type == QTYPE_BF16 && v->ffp != v->s.n_ff;
+    const bool pad_down = is_fp16_type(s->down_w->type) && v->ffp != v->s.n_ff;
     ok = vision_upload(v, fds, s->ln1_w, &d->ln1_w, tmp, err) &&
          vision_upload(v, fds, s->ln1_b, &d->ln1_b, tmp, err) &&
          vision_upload(v, fds, s->q_w, &d->q_w, tmp, err) && vision_upload(v, fds, s->q_b, &d->q_b, tmp, err) &&

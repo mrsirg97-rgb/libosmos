@@ -47,6 +47,7 @@ static Spec qspec(const char *name, uint32_t type, uint32_t nd, uint64_t d0, uin
 typedef struct MuseVariant
 {
   const char *projector, *drop, *extra, *bad_type;
+  uint32_t bad_qtype;
   uint32_t pos_rows, mm1_rows;
   int gelu_mode; /* 0 = true, 1 = omitted (llama.cpp Q8_0 mmproj), -1 = false (refused) */
 } MuseVariant;
@@ -84,7 +85,7 @@ static const char *write_muse_mmproj(const MuseVariant *v)
     char b[64];
 #define T(part, type, nd, a, c)                                                        \
   snprintf(b, sizeof b, "v.blk.%d.%s", l, part);                                       \
-  t[n++] = qspec(b, strcmp(b, v->bad_type ? v->bad_type : "") ? type : QTYPE_F16, nd, a, c, 0, 0);
+  t[n++] = qspec(b, strcmp(b, v->bad_type ? v->bad_type : "") ? type : v->bad_qtype, nd, a, c, 0, 0);
     T("ln1.weight", QTYPE_F32, 1, E, 0) T("ln1.bias", QTYPE_F32, 1, E, 0)
     T("attn_q.weight", QTYPE_Q4_1, 2, E, E) T("attn_q.bias", QTYPE_F32, 1, E, 0)
     T("attn_k.weight", QTYPE_Q4_1, 2, E, E) T("attn_k.bias", QTYPE_F32, 1, E, 0)
@@ -214,7 +215,7 @@ int main(void)
 {
   printf("[test_mmproj_muse] start\n");
   assert(mkdtemp(dir));
-  const MuseVariant good = {MMPROJ_MUSE, NULL, NULL, NULL, SIDE * SIDE, MM_MID, 0};
+  const MuseVariant good = {MMPROJ_MUSE, NULL, NULL, NULL, QTYPE_F32, SIDE * SIDE, MM_MID, 0};
   char err[OSMOS_ERR] = "";
   Mmproj *m = mmproj_create(write_muse_mmproj(&good), err);
   if (!m)
@@ -239,7 +240,14 @@ int main(void)
   v = good, v.drop = "v.pre_ln.bias", refused(v, "v.pre_ln.bias: missing", "missing pre_ln.bias");
   v = good, v.drop = "mm.1.weight", refused(v, "mm.1.weight: missing", "missing mm.1.weight");
   v = good, v.extra = "v.extra.weight", refused(v, "a tensor this projector does not have", "extra tensor");
-  v = good, v.bad_type = "v.blk.0.attn_q.weight", refused(v, "a type its reader does not take", "F16 attn_q");
+  v = good, v.bad_type = "v.blk.0.attn_q.weight", v.bad_qtype = QTYPE_F16;
+  m = mmproj_create(write_muse_mmproj(&v), err);
+  if (!m)
+    printf("  F16 attn_q failed: %s\n", err), assert(0);
+  assert(m->layer[0].q_w->type == QTYPE_F16);
+  mmproj_destroy(m);
+  v = good, v.bad_type = "v.blk.0.attn_q.weight", v.bad_qtype = QTYPE_F32,
+  refused(v, "a type its reader does not take", "F32 attn_q");
   v = good, v.pos_rows = 15, refused(v, "not a square grid", "non-square pos");
   v = good, v.mm1_rows = MM_MID + 16, refused(v, "mm.1.weight", "mismatched mm.1 dims");
   printf("  refusals: ok\n");

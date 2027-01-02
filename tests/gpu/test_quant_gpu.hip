@@ -397,6 +397,44 @@ static void check_bf16r_roundtrip() {
   std::printf("  QUANT_BF16R repack/dequant round-trip (2048/3072/4096/12288) + refusals (incl. 9216): 0-ULP ok\n");
 }
 
+// Exhaustive 0-ULP check of QTYPE_F16 across all 65,536 IEEE-754 binary16 bit patterns (+/-0, subnormals, normals,
+// +/-Inf, sNaN/qNaN) for both quant_dequant (exact half->float) and quant_dequant_f16 (exact 16-bit identity).
+static void check_f16_exhaustive() {
+  constexpr uint64_t n = 65536;
+  std::vector<uint16_t> raw(n);
+  for (uint64_t i = 0; i < n; i++) raw[i] = (uint16_t) i;
+  uint16_t* src = nullptr;
+  float* df = nullptr;
+  uint16_t* dh = nullptr;
+  CHECK(hipMalloc(&src, n * 2) == hipSuccess && hipMalloc(&df, n * 4) == hipSuccess &&
+        hipMalloc(&dh, n * 2) == hipSuccess);
+  CHECK(hipMemcpy(src, raw.data(), n * 2, hipMemcpyHostToDevice) == hipSuccess);
+  CHECK(hipMemset(df, 0xA5, n * 4) == hipSuccess && hipMemset(dh, 0xA5, n * 2) == hipSuccess);
+  CHECK(quant_known(QTYPE_F16));
+  CHECK(quant_dequant(QTYPE_F16, src, n, df, nullptr));
+  CHECK(quant_dequant_f16(QTYPE_F16, src, n, dh, nullptr));
+  CHECK(hipDeviceSynchronize() == hipSuccess);
+  std::vector<float> vf(n);
+  std::vector<uint16_t> vh(n);
+  CHECK(hipMemcpy(vf.data(), df, n * 4, hipMemcpyDeviceToHost) == hipSuccess);
+  CHECK(hipMemcpy(vh.data(), dh, n * 2, hipMemcpyDeviceToHost) == hipSuccess);
+  for (uint64_t i = 0; i < n; i++) {
+    _Float16 h;
+    std::memcpy(&h, &raw[i], 2);
+    const float want = (float) h;
+    uint32_t gb = 0, wb = 0;
+    std::memcpy(&gb, &vf[i], 4);
+    std::memcpy(&wb, &want, 4);
+    if ((raw[i] & 0x7FFFu) > 0x7C00u)
+      CHECK(std::isnan(vf[i]));
+    else
+      CHECK(gb == wb);
+    CHECK(vh[i] == raw[i]);
+  }
+  CHECK(hipFree(src) == hipSuccess && hipFree(df) == hipSuccess && hipFree(dh) == hipSuccess);
+  std::printf("  F16 exhaustive (all 65536 binary16 patterns, F32 + F16 identity): 0-ULP ok\n");
+}
+
 int main() {
   std::printf("[test_quant_gpu] start\n");
   const char* home = std::getenv("HOME");
@@ -411,6 +449,7 @@ int main() {
   CHECK(!quant_dequant_f16(0, nullptr, 8, nullptr, nullptr) && !quant_dequant_f16(16, nullptr, 100, nullptr, nullptr));
   std::printf("  refusals: F32 and unknown types, values not whole blocks\n");
   check_q4_0_f16_exhaustive();
+  check_f16_exhaustive();
   check_quant_pack_q4_0();
   check_bf16r_roundtrip();
   check_q2_0_f16_exhaustive();

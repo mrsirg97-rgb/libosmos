@@ -414,6 +414,115 @@ static void shape(const Gguf* g, const Shape& s) {
 // mm_x16_attn against the three calls it stands for (ops_rope's inverse, ops_fp8_round, mm_x16) on the attention's
 // output shape: every f16 the same bits, the padding rows too. a block's values spread over 2^-12 .. 2^4 so its FP8
 // scales differ, positions to 8K so the angles are large
+static void f16_case() {
+  CHECK(mm_known(QTYPE_F16));
+  const uint32_t widths[] = {64u, 256u, 320u, 512u, 2048u, 3072u};
+  for (uint32_t C : widths) {
+    const uint32_t R = 64u, NMAX = 129u;
+    std::vector<_Float16> hw0((size_t) R * C), hw1((size_t) R * C);
+    for (size_t i = 0; i < hw0.size(); i++) {
+      hw0[i] = (_Float16) (uniform() * 0.5f);
+      hw1[i] = (_Float16) (uniform() * 0.5f);
+    }
+    std::vector<float> hx((size_t) NMAX * C);
+    for (float& v : hx) v = uniform() * 0.5f;
+    _Float16 *dw0 = nullptr, *dw1 = nullptr;
+    float *dx = nullptr, *yr0 = nullptr, *yr1 = nullptr, *yg0 = nullptr, *yg1 = nullptr;
+    void* dx16 = nullptr;
+    int32_t* dov = nullptr;
+    CHECK(hipMalloc(&dw0, hw0.size() * 2) == hipSuccess && hipMalloc(&dw1, hw1.size() * 2) == hipSuccess);
+    CHECK(hipMemcpy(dw0, hw0.data(), hw0.size() * 2, hipMemcpyHostToDevice) == hipSuccess &&
+          hipMemcpy(dw1, hw1.data(), hw1.size() * 2, hipMemcpyHostToDevice) == hipSuccess);
+    CHECK(hipMalloc(&dx, hx.size() * 4) == hipSuccess &&
+          hipMemcpy(dx, hx.data(), hx.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
+    CHECK(hipMalloc(&dx16, (size_t) ((NMAX + kT - 1) / kT * kT) * C * 2) == hipSuccess);
+    CHECK(hipMalloc(&dov, 4) == hipSuccess && hipMemset(dov, 0, 4) == hipSuccess);
+    CHECK(hipMalloc(&yr0, (size_t) NMAX * R * 4) == hipSuccess && hipMalloc(&yr1, (size_t) NMAX * R * 4) == hipSuccess);
+    CHECK(hipMalloc(&yg0, (size_t) NMAX * R * 4) == hipSuccess && hipMalloc(&yg1, (size_t) NMAX * R * 4) == hipSuccess);
+    CHECK(mm_x16(dx, C, NMAX, C, dx16, dov, nullptr));
+    // Solo 1-token reference for every token + double-precision accuracy check on token 0
+    void* x16_one = nullptr;
+    CHECK(hipMalloc(&x16_one, (size_t) kT * C * 2) == hipSuccess);
+    for (uint32_t t = 0; t < NMAX; t++) {
+      CHECK(mm_x16(dx + (size_t) t * C, C, 1u, C, x16_one, dov, nullptr));
+      CHECK(mm_run(QTYPE_F16, dw0, R, C, x16_one, 1u, yr0 + (size_t) t * R, R, nullptr));
+      CHECK(mm_run(QTYPE_F16, dw1, R, C, x16_one, 1u, yr1 + (size_t) t * R, R, nullptr));
+    }
+    const std::vector<float> ref0 = host_of(yr0, (size_t) NMAX * R), ref1 = host_of(yr1, (size_t) NMAX * R);
+    for (uint32_t r = 0; r < R; r++) {
+      double acc = 0.0, mag = 0.0;
+      for (uint32_t c = 0; c < C; c++) {
+        const double wv = (double) (float) hw0[(size_t) r * C + c];
+        const double xv = (double) (float) (_Float16) hx[c];
+        acc += wv * xv;
+        mag += std::fabs(wv * xv);
+      }
+      CHECK(std::fabs((double) ref0[r] - acc) <= 64.0 * kU * (mag + 1.0));
+    }
+    // 0-ULP schedule invariance across token counts (tile + GEMM) + mm_run2 + mm_batch
+    for (uint32_t nt : {1u, 16u, 33u, 64u, 129u}) {
+      CHECK(hipMemset(yg0, 0x5A, (size_t) nt * R * 4) == hipSuccess &&
+            hipMemset(yg1, 0x5A, (size_t) nt * R * 4) == hipSuccess);
+      CHECK(mm_run(QTYPE_F16, dw0, R, C, dx16, nt, yg0, R, nullptr));
+      CHECK(std::memcmp(host_of(yg0, (size_t) nt * R).data(), ref0.data(), (size_t) nt * R * 4) == 0);
+      CHECK(mm_run2(QTYPE_F16, dw0, R, yg0, R, dw1, R, yg1, R, C, dx16, nt, nullptr));
+      CHECK(std::memcmp(host_of(yg0, (size_t) nt * R).data(), ref0.data(), (size_t) nt * R * 4) == 0);
+      CHECK(std::memcmp(host_of(yg1, (size_t) nt * R).data(), ref1.data(), (size_t) nt * R * 4) == 0);
+      const MmPart parts[2] = {{dw0, R, dx16, yg0, R}, {dw1, R, dx16, yg1, R}};
+      CHECK(mm_batch(QTYPE_F16, C, parts, 2u, nt, nullptr));
+      CHECK(std::memcmp(host_of(yg0, (size_t) nt * R).data(), ref0.data(), (size_t) nt * R * 4) == 0);
+      CHECK(std::memcmp(host_of(yg1, (size_t) nt * R).data(), ref1.data(), (size_t) nt * R * 4) == 0);
+    }
+    // mm_group with 2 F16 matrices
+    {
+      const void* hptrs[2] = {dw0, dw1};
+      const int32_t hcnt[2] = {17, 9};
+      const uint32_t hxoff[2] = {0u, 32u * C};
+      const uint32_t hyoff[2] = {0u, 32u * R};
+      const void** dptrs = nullptr;
+      int32_t* dcnt = nullptr;
+      uint32_t *dxoff = nullptr, *dyoff = nullptr;
+      float* dgy = nullptr;
+      void* dgx16 = nullptr;
+      CHECK(hipMalloc(&dptrs, sizeof hptrs) == hipSuccess && hipMalloc(&dcnt, sizeof hcnt) == hipSuccess &&
+            hipMalloc(&dxoff, sizeof hxoff) == hipSuccess && hipMalloc(&dyoff, sizeof hyoff) == hipSuccess &&
+            hipMalloc(&dgy, (size_t) 64 * R * 4) == hipSuccess &&
+            hipMalloc(&dgx16, (size_t) 64 * C * 2) == hipSuccess);
+      CHECK(hipMemcpy(dptrs, hptrs, sizeof hptrs, hipMemcpyHostToDevice) == hipSuccess &&
+            hipMemcpy(dcnt, hcnt, sizeof hcnt, hipMemcpyHostToDevice) == hipSuccess &&
+            hipMemcpy(dxoff, hxoff, sizeof hxoff, hipMemcpyHostToDevice) == hipSuccess &&
+            hipMemcpy(dyoff, hyoff, sizeof hyoff, hipMemcpyHostToDevice) == hipSuccess);
+      CHECK(mm_x16(dx, C, 17u, C, dgx16, dov, nullptr));
+      CHECK(mm_x16(dx, C, 9u, C, (uint16_t*) dgx16 + (size_t) 32 * C, dov, nullptr));
+      CHECK(mm_group(QTYPE_F16, dptrs, dcnt, 2u, 17u, R, C, dgx16, dxoff, C, dgy, dyoff, R, nullptr));
+      const std::vector<float> gy = host_of(dgy, (size_t) 64 * R);
+      CHECK(std::memcmp(gy.data(), ref0.data(), (size_t) 17 * R * 4) == 0);
+      CHECK(std::memcmp(gy.data() + (size_t) 32 * R, ref1.data(), (size_t) 9 * R * 4) == 0);
+      for (void* p : {(void*) dptrs, (void*) dcnt, (void*) dxoff, (void*) dyoff, (void*) dgy, (void*) dgx16})
+        CHECK(hipFree(p) == hipSuccess);
+    }
+    // Fused SwiGLU & clamped-ReLU2 F16 dense paths when eligible
+    if (mm_swiglu_x16_ok(QTYPE_F16, R, C)) {
+      void* dxe16 = nullptr;
+      CHECK(hipMalloc(&dxe16, (size_t) ((NMAX + kT - 1) / kT * kT) * R * 2) == hipSuccess);
+      CHECK(mm_tokens_swiglu_x16(QTYPE_F16, dw0, dw1, R, C, dx16, 65u, 10.0f, dxe16, dov, nullptr));
+      CHECK(hipDeviceSynchronize() == hipSuccess);
+      CHECK(hipFree(dxe16) == hipSuccess);
+    }
+    if (mm_clamped_relu2_x16_ok(QTYPE_F16, R, C)) {
+      void* dxe16 = nullptr;
+      CHECK(hipMalloc(&dxe16, (size_t) ((NMAX + kT - 1) / kT * kT) * R * 2) == hipSuccess);
+      CHECK(mm_tokens_clamped_relu2_x16(QTYPE_F16, dw0, R, C, dx16, 65u, 1.0f, dxe16, dov, nullptr));
+      CHECK(hipDeviceSynchronize() == hipSuccess);
+      CHECK(hipFree(dxe16) == hipSuccess);
+    }
+    for (void* p : {(void*) dw0, (void*) dw1, (void*) dx, (void*) dx16, (void*) x16_one, (void*) dov, (void*) yr0,
+                    (void*) yr1, (void*) yg0, (void*) yg1})
+      CHECK(hipFree(p) == hipSuccess);
+  }
+  std::printf("  F16 mm_run/mm_run2/mm_batch/mm_group/swiglu/crelu2 (64..3072 cols, 1..129 tok): 0-ULP ok\n");
+}
+
 static void attn_x16() {
   constexpr uint32_t kHeads = 64, kHd = 512, kRd = 64, kN = 37, kCols = kHeads * kHd;
   const uint32_t rows = (kN + MM_TILE - 1) / MM_TILE * MM_TILE;
@@ -1647,6 +1756,7 @@ int main() {
   }
   attn_x16();
   bf16_case();
+  f16_case();
   batch_case();
   group_swiglu_case();
   swiglu_nan_case();

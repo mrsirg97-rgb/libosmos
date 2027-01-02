@@ -121,6 +121,7 @@ static double cosine_sim(const std::vector<float>& a, const std::vector<float>& 
 
 static void test_eligibility_and_refusals() {
   std::printf("  testing w4a4_takes & argument refusals...\n");
+  CHECK(w4a4_takes(QTYPE_F16, 16, 32));
   CHECK(w4a4_takes(QTYPE_BF16, 16, 32));
   CHECK(w4a4_takes(QTYPE_Q8_0, 64, 352));
   CHECK(w4a4_takes(QTYPE_Q4_0, 32, 1408));
@@ -129,8 +130,8 @@ static void test_eligibility_and_refusals() {
   CHECK(w4a4_takes(QTYPE_MXFP4, 64, 96));
   // Bad types or unaligned shapes refused
   CHECK(!w4a4_takes(QTYPE_F32, 64, 256));
-  CHECK(!w4a4_takes(QTYPE_F16, 64, 256));
   CHECK(!w4a4_takes(QTYPE_I32, 64, 256));
+  CHECK(!w4a4_takes(QTYPE_I64, 64, 256));
   CHECK(!w4a4_takes(QTYPE_BF16, 15, 256));
   CHECK(!w4a4_takes(QTYPE_BF16, 16, 48));
   CHECK(!w4a4_takes(QTYPE_BF16, 0, 256));
@@ -255,6 +256,17 @@ static void test_repack_and_cpu_parity() {
       wf[i] = bf16_to_f32(b);
     }
     check_type("BF16", QTYPE_BF16, raw, wf);
+  }
+  // 1b. F16
+  {
+    std::vector<uint8_t> raw(R * C * 2);
+    std::vector<float> wf(R * C);
+    for (uint32_t i = 0; i < R * C; i++) {
+      uint16_t h = f32_to_f16_bits(randf());
+      std::memcpy(&raw[i * 2], &h, 2);
+      wf[i] = f16_bits_to_f32(h);
+    }
+    check_type("F16", QTYPE_F16, raw, wf);
   }
   // 2. Q8_0 (34 B per 32 vals: f16 d + 32 int8)
   {

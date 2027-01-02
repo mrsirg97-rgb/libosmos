@@ -36,9 +36,11 @@ template <> struct Short<quant::kQ3_K> { using S = mm::Shape<64, 8, 4>; };
 #define MM_BF16_SHORT 64, 1, 4
 #endif
 template <> struct Short<quant::kBF16> { using S = mm::Shape<MM_BF16_SHORT>; };
+template <> struct Short<quant::kF16> { using S = mm::Shape<64, 4, 4>; };
 // a width the type's slab does not divide (Qwen3.8's mixers' up: 320 columns of Q8_0): 64-value slabs - a shape only
 // such a width takes, so no matrix that tiled before changes
 template <quant::Type T> struct Odd { using S = typename Short<T>::S; };
+template <> struct Odd<quant::kF16> { using S = mm::Shape<64, 4, 4>; };
 template <> struct Odd<quant::kQ8_0> { using S = mm::Shape<64, 2, 4>; };
 template <> struct Odd<quant::kQ4_0> { using S = mm::Shape<64, 4, 4>; };
 template <> struct Odd<quant::kQ4_1> { using S = mm::Shape<64, 4, 4>; };
@@ -94,6 +96,7 @@ template <> struct Tuned<quant::kQ4_128> { using S = mm::Shape<128, 4, 8>; stati
 #endif
 template <> struct Tuned<quant::kBF16> { using S = mm::Shape<MM_BF16_SHAPE>; static constexpr int kMaxCt = 8; };
 template <> struct Tuned<quant::kBF16R> : Tuned<quant::kBF16> {};
+template <> struct Tuned<quant::kF16> { using S = mm::Shape<128, 8, 8>; static constexpr int kMaxCt = 8; };
 // a long BF16 row whose 128-value slabs 9 waves divide evenly (Mini's 2,304 columns: q, gate, k, v, rel, the router,
 // the head; the loop controls' down 4,608): 9 waves, each 2 slabs (4 for down); 3,072 columns (24 slabs: the output)
 // keep 128 x 8 x 8. by its columns alone, so a matrix's every count
@@ -500,7 +503,7 @@ bool group_launch(const void* const* w, const int32_t* cnt, uint32_t n_mat, uint
       }
     }
   }
-  if constexpr (T == quant::kFP8_128 || T == quant::kQ3_K)
+  if constexpr (T == quant::kFP8_128 || T == quant::kQ3_K || T == quant::kF16)
     if (cols < kShortCols)
       return group_launch_shape<T, typename Short<T>::S>(w, cnt, n_mat, max_cnt, rows, cols, x16, xoff, xts, y, yoff,
                                                          ys, s, vram_weights);
@@ -521,7 +524,8 @@ struct Mats {
 // at every count. 64 rows x 256 tokens a block, a wave 32 x 64 (128 x 128: past the LDS)
 template <quant::Type T>
 constexpr bool kGemm =
-    T == quant::kQ6_K || T == quant::kQ8_0 || T == quant::kQ4_0 || T == quant::kQ4_1 || T == quant::kNVFP4 ||
+    T == quant::kF16 || T == quant::kQ6_K || T == quant::kQ8_0 || T == quant::kQ4_0 || T == quant::kQ4_1 ||
+    T == quant::kNVFP4 ||
     T == quant::kBF16 || T == quant::kBF16R || T == quant::kMXFP8 || T == quant::kFP8_128 || T == quant::kQ4_128 ||
     T == quant::kQ5_K ||
     T == quant::kQ5_KR || T == quant::kQ4_K || T == quant::kIQ4_XS || T == quant::kIQ1_M || T == quant::kIQ1_S ||
@@ -542,6 +546,7 @@ template <quant::Type T> struct GemmPlan { static constexpr int Rm = kGemmRm, Rn
 #if defined(__CUDACC__)
 // BF16/BF16R on sm_120: <2,1,2,4> (BM=64, BN=64) drops regs 168->124 (2 CTAs/SM, STACK:0) and pairs with PipeB=true
 // (+26% to +47% across 1024..13824-col dense Hy4.1/Ink2/M5 shapes, 0-ULP identical).
+template <> struct GemmPlan<quant::kF16> { static constexpr int Rm = 2, Rn = 1, Wr = 2, Wc = 4; static constexpr bool Pipe = true; };
 template <> struct GemmPlan<quant::kBF16> { static constexpr int Rm = 2, Rn = 1, Wr = 2, Wc = 4; static constexpr bool Pipe = true; };
 template <> struct GemmPlan<quant::kBF16R> { static constexpr int Rm = 2, Rn = 1, Wr = 2, Wc = 4; static constexpr bool Pipe = true; };
 template <> struct GemmPlan<quant::kFP8_128> { static constexpr int Rm = 2, Rn = 1, Wr = 2, Wc = 4; static constexpr bool Pipe = true; };
@@ -871,8 +876,8 @@ bool batch_x16(mm::PartsX16 px, uint32_t count, uint32_t cols, uint32_t n, hipSt
 }
 
 #define MM_GROUP_TYPES(X)                                                                                    \
-  X(kQ8_0) X(kQ5_K) X(kQ5_KR) X(kQ6_K) X(kIQ1_M) X(kIQ2_XXS) X(kIQ2_XS) X(kIQ1_S) X(kIQ2_S) X(kIQ3_XXS)      \
-      X(kIQ3_S) X(kIQ4_NL) X(kQ4_0) X(kQ4_1) X(kIQ4_XS) X(kQ2_0) X(kQ2_K) X(kQ3_K) X(kQ4_K) X(kQ5_1) X(kMXFP4)        \
+  X(kF16) X(kQ8_0) X(kQ5_K) X(kQ5_KR) X(kQ6_K) X(kIQ1_M) X(kIQ2_XXS) X(kIQ2_XS) X(kIQ1_S) X(kIQ2_S) X(kIQ3_XXS) \
+      X(kIQ3_S) X(kIQ4_NL) X(kQ4_0) X(kQ4_1) X(kIQ4_XS) X(kQ2_0) X(kQ2_K) X(kQ3_K) X(kQ4_K) X(kQ5_1) X(kMXFP4)  \
       X(kMXFP8) X(kFP8_128) X(kQ4_128) X(kNVFP4)
 #define MM_TYPES(X) MM_GROUP_TYPES(X) X(kBF16) X(kBF16R)
 
@@ -1000,12 +1005,13 @@ extern "C" bool mm_run_x16(uint32_t type, const void* w, uint32_t rows, uint32_t
                            float* y, uint32_t ys, void* x16_out, int32_t* overflow, void* stream) {
   if (!w || !x16 || !y || !x16_out || x16_out == x16 || !overflow || !n || n > MM_SILU_MAX_TOKENS || !rows || !cols)
     return false;
-  if (type != quant::kBF16 && type != quant::kBF16R && type != quant::kQ8_0)
+  if (type != quant::kF16 && type != quant::kBF16 && type != quant::kBF16R && type != quant::kQ8_0)
     return false; /* Inkling's control downs' types, so far */
   if (__builtin_expect(g_osmos_calib_tap != nullptr, 0))
     calib_tap_observe_x16(g_osmos_calib_tap, w, x16, n, cols, stream);
   const mm::Silu ep = {1.0f, (_Float16*) x16_out, overflow, rows, true};
   switch (type) {
+    case quant::kF16: return silu_launch<quant::kF16>(w, rows, cols, x16, n, y, ys, ep, (hipStream_t) stream);
     case quant::kBF16: return silu_launch<quant::kBF16>(w, rows, cols, x16, n, y, ys, ep, (hipStream_t) stream);
     case quant::kBF16R: return silu_launch<quant::kBF16R>(w, rows, cols, x16, n, y, ys, ep, (hipStream_t) stream);
     case quant::kQ8_0: return silu_launch<quant::kQ8_0>(w, rows, cols, x16, n, y, ys, ep, (hipStream_t) stream);
@@ -1017,13 +1023,14 @@ extern "C" bool mm_run_silu(uint32_t type, const void* w, uint32_t rows, uint32_
                             float* y, uint32_t ys, float scale, void* x16_out, int32_t* overflow, void* stream) {
   if (!w || !x16 || !y || !x16_out || x16_out == x16 || !overflow || !n || n > MM_SILU_MAX_TOKENS || !rows || !cols)
     return false;
-  if (type != quant::kQ8_0 && type != quant::kBF16 && type != quant::kBF16R)
+  if (type != quant::kQ8_0 && type != quant::kF16 && type != quant::kBF16 && type != quant::kBF16R)
     return false; /* the mixers' down's types */
   if (__builtin_expect(g_osmos_calib_tap != nullptr, 0))
     calib_tap_observe_x16(g_osmos_calib_tap, w, x16, n, cols, stream);
   const mm::Silu ep = {scale, (_Float16*) x16_out, overflow, rows, false};
   switch (type) {
     case quant::kQ8_0: return silu_launch<quant::kQ8_0>(w, rows, cols, x16, n, y, ys, ep, (hipStream_t) stream);
+    case quant::kF16: return silu_launch<quant::kF16>(w, rows, cols, x16, n, y, ys, ep, (hipStream_t) stream);
     case quant::kBF16: return silu_launch<quant::kBF16>(w, rows, cols, x16, n, y, ys, ep, (hipStream_t) stream);
     case quant::kBF16R: return silu_launch<quant::kBF16R>(w, rows, cols, x16, n, y, ys, ep, (hipStream_t) stream);
     default: return false;
@@ -1090,13 +1097,14 @@ extern "C" bool mm_run_gated_mean(uint32_t type, const void* w, uint32_t hc, uin
   if (!w || !x16 || !xn || !out || out16 == x16 || (out16 && !overflow) || !n || n > MM_MAX_TOKENS || !hc ||
       hc > MM_GATED_MEAN_MAX_HC || !dim || dim % mm::kTile || !cols)
     return false;
-  if (type != quant::kQ8_0 && type != quant::kBF16 && type != quant::kBF16R)
+  if (type != quant::kQ8_0 && type != quant::kF16 && type != quant::kBF16 && type != quant::kBF16R)
     return false; /* the mixers' up's types */
   if (__builtin_expect(g_osmos_calib_tap != nullptr, 0))
     calib_tap_observe_x16(g_osmos_calib_tap, w, x16, n, cols, stream);
   const mm::GatedMean gm = {xn, out, (_Float16*) out16, overflow, row0, hc, dim};
   switch (type) {
     case quant::kQ8_0: return gm_launch<quant::kQ8_0>(w, cols, x16, n, gm, (hipStream_t) stream);
+    case quant::kF16: return gm_launch<quant::kF16>(w, cols, x16, n, gm, (hipStream_t) stream);
     case quant::kBF16: return gm_launch<quant::kBF16>(w, cols, x16, n, gm, (hipStream_t) stream);
     case quant::kBF16R: return gm_launch<quant::kBF16R>(w, cols, x16, n, gm, (hipStream_t) stream);
     default: return false;
@@ -1140,7 +1148,7 @@ extern "C" bool mm_batch_x16(uint32_t type, uint32_t cols, const MmPart* parts, 
                              uint32_t n, int32_t* overflow, void* stream) {
   if (!parts || !x16_out || !overflow || !count || count > MM_BATCH_MAX || !cols || !n || n > MM_BATCH_TOKENS)
     return false;
-  if (type != quant::kQ8_0 && type != quant::kBF16 && type != quant::kBF16R)
+  if (type != quant::kQ8_0 && type != quant::kF16 && type != quant::kBF16 && type != quant::kBF16R)
     return false;
   mm::PartsX16 px = {};
   px.overflow = overflow;
@@ -1155,6 +1163,7 @@ extern "C" bool mm_batch_x16(uint32_t type, uint32_t cols, const MmPart* parts, 
   const hipStream_t s = (hipStream_t) stream;
   switch (type) {
     case quant::kQ8_0: return batch_x16<quant::kQ8_0>(px, count, cols, n, s);
+    case quant::kF16: return batch_x16<quant::kF16>(px, count, cols, n, s);
     case quant::kBF16: return batch_x16<quant::kBF16>(px, count, cols, n, s);
     case quant::kBF16R: return batch_x16<quant::kBF16R>(px, count, cols, n, s);
     default: return false;
@@ -1424,7 +1433,7 @@ extern "C" bool mm_group_pair(uint32_t type, const void* const* w0, const void* 
 }
 
 #define MM_GROUP_SWIGLU_TYPES(F)                                                                           \
-  F(kQ8_0) F(kFP8_128) F(kQ4_128) F(kIQ3_XXS) F(kIQ3_S) F(kIQ2_XXS) F(kIQ2_XS) F(kIQ2_S) F(kIQ1_M)        \
+  F(kF16) F(kQ8_0) F(kFP8_128) F(kQ4_128) F(kIQ3_XXS) F(kIQ3_S) F(kIQ2_XXS) F(kIQ2_XS) F(kIQ2_S) F(kIQ1_M) \
   F(kIQ1_S) F(kIQ4_XS) F(kIQ4_NL) F(kQ4_K) F(kQ5_K) F(kQ6_K) F(kQ3_K) F(kQ2_K) F(kNVFP4) F(kMXFP4)        \
   F(kMXFP8) F(kQ2_0)
 #define MM_GROUP_SWIGLU_INK2_TYPES(F)                                                                      \
@@ -1442,7 +1451,7 @@ template <quant::Type T>
 bool group_swiglu_type_ok(uint32_t rows, uint32_t cols) {
   if constexpr (Odd<T>::S::kSlab < Tuned<T>::S::kSlab)
     if (odd<T>(cols)) return false;
-  if constexpr (T == quant::kFP8_128 || T == quant::kQ3_K)
+  if constexpr (T == quant::kFP8_128 || T == quant::kQ3_K || T == quant::kF16)
     if (cols < kShortCols) return group_swiglu_shape_ok<T, typename Short<T>::S>(rows, cols);
   return group_swiglu_shape_ok<T, typename Tuned<T>::S>(rows, cols);
 }
@@ -1589,7 +1598,7 @@ bool group_swiglu_launch(const void* const* wg, const void* const* wu, const int
                          const int32_t* gidx, const float* scale, const float* su_scale, const uint32_t* yoff,
                          float lim, float ucap, void* xe16, int32_t* overflow, hipStream_t s,
                          bool vram_weights = false) {
-  if constexpr (T == quant::kFP8_128 || T == quant::kQ3_K)
+  if constexpr (T == quant::kFP8_128 || T == quant::kQ3_K || T == quant::kF16)
     if (cols < kShortCols)
       return group_swiglu_launch_shape<T, typename Short<T>::S, INK2>(wg, wu, cnt, n_mat, max_cnt, rows, cols, x16,
                                                                       xoff, gidx, scale, su_scale, yoff, lim, ucap,
@@ -1685,8 +1694,8 @@ bool group_crelu2_launch_shape(const void* const* wu, const int32_t* cnt, uint32
   return hipGetLastError() == hipSuccess;
 }
 
-#define MM_DENSE_SWIGLU_TYPES(F) F(kQ8_0) F(kQ5_KR) F(kBF16) F(kBF16R) F(kFP8_128) F(kQ4_0) F(kQ6_K)
-#define MM_DENSE_CRELU2_TYPES(F) F(kMXFP8) F(kQ8_0) F(kQ5_KR) F(kQ5_K) F(kBF16) F(kBF16R)
+#define MM_DENSE_SWIGLU_TYPES(F) F(kF16) F(kQ8_0) F(kQ5_KR) F(kBF16) F(kBF16R) F(kFP8_128) F(kQ4_0) F(kQ6_K)
+#define MM_DENSE_CRELU2_TYPES(F) F(kF16) F(kMXFP8) F(kQ8_0) F(kQ5_KR) F(kQ5_K) F(kBF16) F(kBF16R)
 
 constexpr int kSwiRm = 2, kSwiRn = 2, kSwiWr = 2, kSwiWc = 4;  // BM = 64, BN = 128
 
@@ -1734,7 +1743,7 @@ bool dense_swiglu_launch(const void* wg, const void* wu, uint32_t rows, uint32_t
 #if defined(__CUDACC__)
     // On CUDA, BF16/BF16R/FP8_128/Q8_0 <2,2,2,4> takes 230-246 regs (1 CTA/SM); <1,1,2,4> (BM=32, BN=64, ~90-108 regs,
     // 10 KB SMEM, STACK:0) raises occupancy to 2-3 CTAs/SM (+21% on shared experts, +5.5% on dense L0).
-    if constexpr (T == quant::kBF16 || T == quant::kBF16R || T == quant::kFP8_128 || T == quant::kQ8_0) {
+    if constexpr (T == quant::kF16 || T == quant::kBF16 || T == quant::kBF16R || T == quant::kFP8_128 || T == quant::kQ8_0) {
       constexpr uint32_t BM = mm::kTile * 1 * 2, BN = mm::kTile * 1 * 4;
       mm::gemm_swiglu_kernel<T, S, 1, 1, 2, 4>
           <<<dim3(rows / BM, (n + BN - 1) / BN), 256, 0, s>>>((const uint8_t*) wg, (const uint8_t*) wu, rows, cols,
@@ -1766,7 +1775,7 @@ bool dense_swiglu_launch(const void* wg, const void* wu, uint32_t rows, uint32_t
       }
     }
     // On HIP, <2,1,1,8> (BM=32, BN=128) cuts VGPRs 224 -> 151-156 (0 spills) and doubles B reuse (+9.5% Q8_0, +11.6% BF16R).
-    if constexpr (T == quant::kBF16 || T == quant::kBF16R || T == quant::kFP8_128 || T == quant::kQ8_0 ||
+    if constexpr (T == quant::kF16 || T == quant::kBF16 || T == quant::kBF16R || T == quant::kFP8_128 || T == quant::kQ8_0 ||
                   T == quant::kQ4_0 || T == quant::kQ6_K) {
       constexpr uint32_t BM = mm::kTile * 2 * 1, BN = mm::kTile * 1 * 8;
       mm::gemm_swiglu_kernel<T, S, 2, 1, 1, 8>
