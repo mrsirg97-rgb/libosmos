@@ -1525,6 +1525,13 @@ __device__ __attribute__((always_inline)) inline void decode_hn(const uint8_t* b
 #else
       out[i] = iq1_pick(kIq1sGrid[((qs >> (8 * i)) & 0xFFu) | ((h >> (3 * (c0 + i))) & 0x07u) << 8], v);
 #endif
+  } else if constexpr ((T == kBF16 || T == kBF16R) && N > 1) {
+    static_assert(N == 2 || N == 4, "contiguous BF16/BF16R run within one aligned 128-val slab");
+    uint4 raw[N];
+#pragma unroll
+    for (int i = 0; i < N; i++) raw[i] = *(const uint4*) (b + 16 * i);
+#pragma unroll
+    for (int i = 0; i < N; i++) out[i] = decode_h<kBF16>((const uint8_t*) &raw[i], 0);
   } else {
     #pragma unroll
     for (int i = 0; i < N; i++) out[i] = decode_h<T>(b, k + i);
